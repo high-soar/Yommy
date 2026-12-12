@@ -1205,6 +1205,48 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
     });
   }, [clearBookmarkDebounceTimer, novelRepository, syncEngine]);
 
+  // バックグラウンド更新／目次再取得完了時に作品メタデータのみサイレント同期 (Issue #395, AC-RD-38)
+  useEffect(() => {
+    if (!isReady || !cacheScheduler) {
+      return;
+    }
+    return cacheScheduler.subscribeNovelUpdated((event) => {
+      const currentNovel = novelRef.current;
+      if (!currentNovel || event.novelId !== currentNovel.id) {
+        return;
+      }
+      const targetNovelId = currentNovel.id;
+      void (async () => {
+        try {
+          const latestNovel = await novelRepository.getNovelById(targetNovelId);
+          const latestInMemory = novelRef.current;
+          if (
+            !isMountedRef.current ||
+            !latestNovel ||
+            !latestInMemory ||
+            latestInMemory.id !== targetNovelId
+          ) {
+            return;
+          }
+          const updatedMetaNovel: NovelRecord = {
+            ...latestInMemory,
+            title: latestNovel.title,
+            author: latestNovel.author,
+            synopsis: latestNovel.synopsis,
+            totalChapters: latestNovel.totalChapters,
+            latestEpisodePublishedAt: latestNovel.latestEpisodePublishedAt,
+            lastCheckedAt: latestNovel.lastCheckedAt,
+            hasNewUpdate: latestNovel.hasNewUpdate,
+          };
+          novelRef.current = updatedMetaNovel;
+          setNovel(updatedMetaNovel);
+        } catch {
+          // バックグラウンド更新反映時の DB 読み取り失敗時は既存表示を維持
+        }
+      })();
+    });
+  }, [cacheScheduler, isReady, novelRepository]);
+
   // 前後エピソード遷移
   const goToChapter = useCallback(
     async (
