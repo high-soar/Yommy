@@ -5,10 +5,12 @@ import { composeStories } from "@storybook/react";
 import * as stories from "./BookshelfContainer.stories";
 import { BookshelfContainer } from "./BookshelfContainer";
 import * as BookshelfPageModule from "./BookshelfPage";
+import * as useBookshelfModule from "../hooks/useBookshelf";
 import { ServiceProvider } from "../../../app/ServiceProvider";
 import { RouterProvider, useRouter } from "../../../app/router";
 import { resetTestDb } from "../../../storage/adapter/inMemoryDb";
 import type { NovelRepository, NovelSummary } from "../../../storage/types";
+import type { CacheScheduler } from "../../cache/types";
 
 const { Default, Empty, WithCustomCallbacks } = composeStories(stories);
 
@@ -645,6 +647,113 @@ describe("BookshelfContainer", () => {
       );
 
       pageSpy.mockRestore();
+    });
+  });
+
+  describe("手動更新ボタンの DOM イベント遮断検証 (No. 550, AC-BS-10, TR-17)", () => {
+    it("bookshelf-refresh-button クリック相当の MouseEvent が BookshelfPage.onCheckUpdates に渡されても、checkUpdates(true) のみが呼ばれること", async () => {
+      const pageSpy = vi
+        .spyOn(BookshelfPageModule, "BookshelfPage")
+        .mockImplementation(() => null);
+      const checkUpdatesSpy = vi.fn().mockResolvedValue(undefined);
+      vi.spyOn(useBookshelfModule, "useBookshelf").mockReturnValue({
+        novels: sampleNovels,
+        totalNovelsCount: sampleNovels.length,
+        isLoading: false,
+        isCheckingUpdates: false,
+        updateCheckProgress: null,
+        sortOrder: "unread_first",
+        favoriteOnly: false,
+        error: null,
+        setSortOrder: vi.fn(),
+        setFavoriteOnly: vi.fn(),
+        toggleFavoriteFilter: vi.fn(),
+        toggleFavorite: vi.fn(),
+        checkUpdates: checkUpdatesSpy,
+        reloadNovels: vi.fn(),
+        clearNovelUpdate: vi.fn(),
+      });
+
+      render(
+        <RouterProvider initialPath="/">
+          <BookshelfContainer />
+        </RouterProvider>,
+      );
+
+      const lastProps = pageSpy.mock.calls[pageSpy.mock.calls.length - 1][0];
+      act(() => {
+        (lastProps.onCheckUpdates as unknown as (e: unknown) => void)?.({
+          type: "click",
+        });
+      });
+
+      expect(checkUpdatesSpy).toHaveBeenCalledTimes(1);
+      expect(checkUpdatesSpy).toHaveBeenCalledWith(true);
+    });
+
+    it("実 useBookshelf 接続時に 1 時間以内更新済み作品に対して onCheckUpdates(MouseEvent) が発火しても force: true で enqueueUpdateCheck が呼ばれること", async () => {
+      const pageSpy = vi
+        .spyOn(BookshelfPageModule, "BookshelfPage")
+        .mockImplementation(() => null);
+      const recentNovel: NovelSummary = {
+        ...sampleNovels[0],
+        lastCheckedAt: new Date().toISOString(),
+      };
+      const novelRepo = createMockNovelRepo([recentNovel]);
+      const mockScheduler: CacheScheduler = {
+        enqueuePrefetch: vi.fn().mockResolvedValue(undefined),
+        enqueueBatchCache: vi.fn().mockResolvedValue(undefined),
+        enqueueUpdateCheck: vi.fn().mockResolvedValue(undefined),
+        refreshNovelIndex: vi.fn().mockResolvedValue(null),
+        getUpdateCheckProgress: vi.fn().mockReturnValue({
+          isCheckingUpdates: false,
+          status: "idle",
+          current: 0,
+          total: 0,
+          pausedReason: "none",
+        }),
+        subscribeUpdateCheckProgress: vi.fn().mockReturnValue(() => {}),
+        subscribeNovelUpdated: vi.fn().mockReturnValue(() => {}),
+        pauseNovelTasks: vi.fn().mockResolvedValue(undefined),
+        cancelNovelTasks: vi.fn().mockResolvedValue(undefined),
+        cancelAllTasks: vi.fn().mockResolvedValue(undefined),
+        isNovelBatchCaching: vi.fn().mockReturnValue(false),
+        getNovelProgress: vi.fn().mockReturnValue(null),
+        subscribeProgress: vi.fn().mockReturnValue(() => {}),
+        syncNovelProgress: vi.fn().mockResolvedValue(undefined),
+        dispose: vi.fn(),
+      };
+
+      render(
+        <ServiceProvider
+          services={{
+            novelRepository: novelRepo,
+            cacheScheduler: mockScheduler,
+          }}
+        >
+          <RouterProvider initialPath="/">
+            <RouteObserverWrapper />
+          </RouterProvider>
+        </ServiceProvider>,
+      );
+
+      await waitFor(() => {
+        const currentProps =
+          pageSpy.mock.calls[pageSpy.mock.calls.length - 1]?.[0];
+        expect(currentProps?.novels?.length).toBe(1);
+      });
+
+      const lastProps = pageSpy.mock.calls[pageSpy.mock.calls.length - 1][0];
+      await act(async () => {
+        (lastProps.onCheckUpdates as unknown as (e: unknown) => void)?.({
+          type: "click",
+        });
+      });
+
+      expect(mockScheduler.enqueueUpdateCheck).toHaveBeenCalledWith(
+        [recentNovel.id],
+        { force: true },
+      );
     });
   });
 });
