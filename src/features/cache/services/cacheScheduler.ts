@@ -823,7 +823,14 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
         hasNewUpdate: Boolean(upserted.hasNewUpdate),
         source: "background_update",
       });
-      advanceUpdateProgressAfterStep();
+      if (
+        !disposed &&
+        activeAbortReason !== "cancelled" &&
+        isUpdateActive() &&
+        !activeUpdateSupersededByRefresh
+      ) {
+        advanceUpdateProgressAfterStep();
+      }
     } finally {
       if (shouldRequeueOnPreempt) {
         updateQueue.unshift(entry);
@@ -1185,12 +1192,21 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
 
       updateQueue.push(...validAdded);
 
-      abortActiveIf("preempted", () => activeLowNovelId !== null);
-      syncActiveBatchesStatus(true);
-
       const preempted = hasHigherPriorityForUpdate();
       updateState.status = preempted ? "preempted" : "running";
       updateState.pausedReason = preempted ? "preempted" : "none";
+
+      abortActiveIf("preempted", () => activeLowNovelId !== null);
+      syncActiveBatchesStatus(true);
+
+      if (
+        disposed ||
+        globalCancelEpoch !== startGlobalEpoch ||
+        updateQueue.length === 0
+      ) {
+        return;
+      }
+
       emitUpdateProgress();
       kickWorker();
     })().finally(() => {
@@ -1264,10 +1280,14 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
         );
         const hasRemainingUpdateWork =
           updateQueue.length > 0 ||
-          (activeUpdateNovelId !== null && !removedActive);
+          (activeUpdateNovelId !== null &&
+            !removedActive &&
+            !activeUpdateSupersededByRefresh);
         if (!hasRemainingUpdateWork) {
           updateState.status = "completed";
           updateState.pausedReason = "none";
+          emitUpdateProgress();
+        } else if (updateState.status === "preempted") {
           emitUpdateProgress();
         }
       }
@@ -1466,7 +1486,8 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
     cancelQueuedPrefetches(novelId);
 
     const removedUpdateFromQueue = removeNovelFromUpdateQueue(novelId);
-    const isActiveUpdateMatch = activeUpdateNovelId === novelId;
+    const isActiveUpdateMatch =
+      activeUpdateNovelId === novelId && !activeUpdateSupersededByRefresh;
 
     const batch = batches.get(novelId);
     if (batch) {
@@ -1487,6 +1508,26 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
       activeUpdateNovelId === novelId;
 
     abortActiveIf("cancelled", isMatchingActive);
+
+    const totalRemovedUpdate =
+      removedUpdateFromQueue + (isActiveUpdateMatch ? 1 : 0);
+    if (totalRemovedUpdate > 0 && isUpdateActive()) {
+      updateState.total = Math.max(
+        updateState.current,
+        updateState.total - totalRemovedUpdate,
+      );
+      const hasRemainingUpdate =
+        updateQueue.length > 0 ||
+        (activeUpdateNovelId !== null &&
+          activeUpdateNovelId !== novelId &&
+          !activeUpdateSupersededByRefresh);
+      if (!hasRemainingUpdate) {
+        updateState.status = "cancelled";
+        updateState.pausedReason = "none";
+      }
+      emitUpdateProgress();
+    }
+
     if (isMatchingActive() && activeWorkPromise) {
       await activeWorkPromise;
     }
@@ -1499,21 +1540,8 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
       await Promise.allSettled([pendingUpdateEnqueue]);
     }
 
-    const totalRemovedUpdate =
-      removedUpdateFromQueue + (isActiveUpdateMatch ? 1 : 0);
-    if (totalRemovedUpdate > 0 && isUpdateActive()) {
-      updateState.total = Math.max(
-        updateState.current,
-        updateState.total - totalRemovedUpdate,
-      );
-      const hasRemainingUpdate =
-        updateQueue.length > 0 ||
-        (activeUpdateNovelId !== null && !isActiveUpdateMatch);
-      if (!hasRemainingUpdate) {
-        updateState.status = "cancelled";
-        updateState.pausedReason = "none";
-      }
-      emitUpdateProgress();
+    if (!hasHigherPriorityForUpdate()) {
+      syncUpdateStatus(false);
     }
 
     const shouldClearQueue = options?.clearQueue !== false;
