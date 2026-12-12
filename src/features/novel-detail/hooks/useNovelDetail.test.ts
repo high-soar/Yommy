@@ -7217,6 +7217,9 @@ describe("useNovelDetail", () => {
           }),
         });
         await waitFor(() => expect(hook.result.current.isLoading).toBe(false));
+        await db.execute("UPDATE novels SET has_new_update = 1 WHERE id = ?", [
+          seeded.id,
+        ]);
 
         let resolveClear!: () => void;
         vi.spyOn(novelRepo, "clearNewUpdate").mockImplementationOnce(
@@ -7470,17 +7473,20 @@ describe("useNovelDetail", () => {
       expect(getByIdSpy).not.toHaveBeenCalled();
 
       // 一括キャッシュ中でも background_update は即時サイレント反映する
+      const runningProgress = {
+        novelId: seeded.id,
+        isBatchCaching: true,
+        status: "running" as const,
+        current: 1,
+        total: 2,
+        failedCount: 0,
+        failedChapterIndexes: [],
+        pausedReason: "none" as const,
+      };
+      vi.mocked(scheduler.isNovelBatchCaching).mockReturnValue(true);
+      vi.mocked(scheduler.getNovelProgress).mockReturnValue(runningProgress);
       act(() => {
-        emitProgress({
-          novelId: seeded.id,
-          isBatchCaching: true,
-          status: "running",
-          current: 1,
-          total: 2,
-          failedCount: 0,
-          failedChapterIndexes: [],
-          pausedReason: "none",
-        });
+        emitProgress(runningProgress);
       });
       expect(result.current.isBatchCaching).toBe(true);
 

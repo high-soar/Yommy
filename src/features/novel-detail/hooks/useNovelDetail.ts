@@ -531,6 +531,34 @@ export function useNovelDetail(novelId: string): UseNovelDetailResult {
     });
   }, [isReady, syncEngine, isAnyExclusiveOperationActive, reloadDetail]);
 
+  // バックグラウンド作品更新チェック完了時に表示中作品・目次・既読状態をサイレント更新 (AC-ND-32)
+  useEffect(() => {
+    if (!isReady || !cacheScheduler) {
+      return;
+    }
+    return cacheScheduler.subscribeNovelUpdated((event) => {
+      if (
+        event.novelId !== novelId ||
+        event.source !== "background_update" ||
+        !isMountedRef.current ||
+        isDeletedRef.current
+      ) {
+        return;
+      }
+      if (isAnyExclusiveOperationActive()) {
+        pendingSilentReloadRef.current = true;
+        return;
+      }
+      void reloadDetail({ silent: true });
+    });
+  }, [
+    isReady,
+    cacheScheduler,
+    novelId,
+    isAnyExclusiveOperationActive,
+    reloadDetail,
+  ]);
+
   /**
    * 作品トップ HTML をリモートから再取得して最新目次へ更新する（差分更新）。
    * 既存の本文キャッシュや既読・しおり状態は保持される。
@@ -601,51 +629,62 @@ export function useNovelDetail(novelId: string): UseNovelDetailResult {
         return false;
       }
 
-      const parser = parserRegistry.requireParser(novel.canonicalUrl);
-      const normalizedUrl = parser.normalizeWorkUrl(novel.canonicalUrl);
-      const novelIndex = await fetchFullNovelIndex(
-        httpClient,
-        parser,
-        normalizedUrl,
-      );
+      if (cacheScheduler) {
+        const novelIndex = await cacheScheduler.refreshNovelIndex(novelId);
+        if (!isMountedRef.current || !novelIndex) {
+          return false;
+        }
+      } else {
+        const parser = parserRegistry.requireParser(novel.canonicalUrl);
+        const normalizedUrl = parser.normalizeWorkUrl(novel.canonicalUrl);
+        const novelIndex = await fetchFullNovelIndex(
+          httpClient,
+          parser,
+          normalizedUrl,
+        );
+        if (!isMountedRef.current) {
+          return false;
+        }
 
-      const upserted = await novelRepository.upsertNovelWithToc(
-        novelIndex,
-        new Date().toISOString(),
-        { updateOnly: true },
-      );
-      if (!upserted) {
-        return false;
+        const upserted = await novelRepository.upsertNovelWithToc(
+          novelIndex,
+          new Date().toISOString(),
+          { updateOnly: true },
+        );
+        if (!isMountedRef.current || !upserted) {
+          return false;
+        }
       }
 
       const [updatedNovel, updatedChapters] = await Promise.all([
         novelRepository.getNovelById(novelId),
         chapterRepository.listChaptersByNovelId(novelId),
       ]);
+      if (!isMountedRef.current) {
+        return false;
+      }
 
       if (updatedNovel?.hasNewUpdate) {
         await novelRepository.clearNewUpdate(novelId);
-        runIfMounted(() => {
-          setNovel({ ...updatedNovel, hasNewUpdate: false });
-        });
+        if (!isMountedRef.current) {
+          return false;
+        }
+        setNovel({ ...updatedNovel, hasNewUpdate: false });
       } else {
-        runIfMounted(() => {
-          setNovel(updatedNovel);
-        });
+        setNovel(updatedNovel);
       }
-      runIfMounted(() => {
-        setChapters(updatedChapters);
-      });
+      setChapters(updatedChapters);
       await syncQueueState(novelId, updatedChapters);
+      if (!isMountedRef.current) {
+        return false;
+      }
 
       const addedCount = Math.max(0, updatedChapters.length - prevCount);
-      runIfMounted(() => {
-        if (addedCount > 0) {
-          setRefreshMessage(`目次を更新しました（+${addedCount}話）`);
-        } else {
-          setRefreshMessage("最新の状態です");
-        }
-      });
+      if (addedCount > 0) {
+        setRefreshMessage(`目次を更新しました（+${addedCount}話）`);
+      } else {
+        setRefreshMessage("最新の状態です");
+      }
 
       isSuccess = true;
     } catch (err: unknown) {
