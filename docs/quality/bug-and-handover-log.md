@@ -3,9 +3,10 @@ type: quality-log
 title: 品質記録・バグ記録票 ＆ 申し送り管理シート（Bug & Handover Log）
 description: 製品コードと支援成果物を分離したバグ記録（原因5分類 L/S/D/B/A）および後続タスクへの申し送り事項（HO-xx）を追跡する正本シート。
 status: "Approved"
-updated: "2026-11-20"
+updated: "2026-12-12"
 tags: [quality, bug-log, handover, dre, kaizen]
 related_specs:
+  - docs/specs/changes/issue-394-reader-seekbar-ux.md
   - docs/quality/archive/v1.3-release-automation-and-bookmark-advance-log.md
   - docs/quality/reports/v1.3-release-automation-and-bookmark-advance.md
   - docs/specs/changes/archive/issue-375-bookmark-advance-on-update.md
@@ -136,11 +137,11 @@ related_tests: []
 > - Milestone `v1.2` で解決済みの申し送り（`HO-39`）: [docs/quality/archive/v1.2-non-blocking-priority-cache-scheduler-log.md](archive/v1.2-non-blocking-priority-cache-scheduler-log.md)
 > - Milestone `v1.3` で解決済みの申し送り（`HO-40`, `HO-41`）: [docs/quality/archive/v1.3-release-automation-and-bookmark-advance-log.md](archive/v1.3-release-automation-and-bookmark-advance-log.md)
 
-現在、未解決（`Open`）の申し送り事項は **0 件** です（すべての既存 `HO-xx` は上記アーカイブにて完了精算済み）。
+現在、未解決（`Open`）の申し送り事項は **1 件** です（`HO-01`〜`HO-41` は上記アーカイブにて完了精算済み）。
 
-| ID  | 起票元 Issue / PR | 申し送り事項の内容                       | 解決先（対象 Issue / 成果物） | 完了ゲート | 状態 (`Open` / `Resolved`) |
-| :-: | :---------------: | :--------------------------------------- | :---------------------------- | :--------: | :------------------------: |
-|  -  |         -         | （現在 Open の申し送り事項はありません） | -                             |     -      |             -              |
+|     ID      | 起票元 Issue / PR | 申し送り事項の内容                                                                                                                                                                                                                                                 | 解決先（対象 Issue / 成果物）                    |       完了ゲート        | 状態 (`Open` / `Resolved`) |
+| :---------: | :---------------: | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------- | :---------------------: | :------------------------: |
+| **`HO-42`** |    Issue #394     | Android 実機（OS ライト／ダーク双方）でのリーダー下部オーバーレイ RTL ページシークバー既読領域塗りつぶし視認性（1ページ目・中間・最終ページ・単一ページ無効半透明）、ツマミ白枠/ダーク枠のコントラスト、および 24px タッチ領域での親指ドラッグ操作感のスモーク確認 | Milestone `v1.4` 実機一括検証（#395 と一括実施） | Milestone `v1.4` 完了前 |           `Open`           |
 
 ---
 
