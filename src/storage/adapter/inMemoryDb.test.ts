@@ -391,6 +391,38 @@ describe("InMemoryDatabaseAdapter", () => {
       expect(rows[0].title).toBe("バックアップ作品");
     });
 
+    it("onUpdate で exportBinary が呼ばれた後も PRAGMA foreign_keys = ON と ON DELETE CASCADE が維持されること", async () => {
+      let updateCalls = 0;
+      const holder: { adapter?: InMemoryDatabaseAdapter } = {};
+      const adapter = await resetTestDb(undefined, () => {
+        updateCalls++;
+        holder.adapter!.exportBinary();
+      });
+      holder.adapter = adapter;
+
+      await adapter.execute(
+        `INSERT INTO novels (id, site_type, remote_work_id, canonical_url, title, created_at, updated_at)
+         VALUES ('fk:1', 'kakuyomu', 'fk1', 'https://kakuyomu.jp/works/fk1', 'FKテスト作品', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');`,
+      );
+      await adapter.execute(
+        `INSERT INTO chapters (id, novel_id, chapter_index, remote_chapter_id, title, url)
+         VALUES ('fk:1:1', 'fk:1', 1, 'ep1', '第1話', 'https://kakuyomu.jp/works/fk1/episodes/ep1');`,
+      );
+
+      expect(updateCalls).toBe(2);
+      const fkState = await adapter.query<{ foreign_keys: number }>(
+        "PRAGMA foreign_keys;",
+      );
+      expect(fkState[0].foreign_keys).toBe(1);
+
+      await adapter.execute("DELETE FROM novels WHERE id = 'fk:1';");
+
+      const remainingChapters = await adapter.query(
+        "SELECT * FROM chapters WHERE novel_id = 'fk:1';",
+      );
+      expect(remainingChapters).toHaveLength(0);
+    });
+
     it("execute および runTransaction の成功時に onUpdate コールバックが呼び出されること", async () => {
       let callCount = 0;
       const onUpdate = () => {
