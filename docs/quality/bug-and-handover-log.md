@@ -3,9 +3,10 @@ type: quality-log
 title: 品質記録・バグ記録票 ＆ 申し送り管理シート（Bug & Handover Log）
 description: 製品コードと支援成果物を分離したバグ記録（原因5分類 L/S/D/B/A）および後続タスクへの申し送り事項（HO-xx）を追跡する正本シート。
 status: "Approved"
-updated: "2026-11-20"
+updated: "2026-12-12"
 tags: [quality, bug-log, handover, dre, kaizen]
 related_specs:
+  - docs/specs/changes/issue-394-reader-seekbar-ux.md
   - docs/quality/archive/v1.3-release-automation-and-bookmark-advance-log.md
   - docs/quality/reports/v1.3-release-automation-and-bookmark-advance.md
   - docs/specs/changes/archive/issue-375-bookmark-advance-on-update.md
@@ -109,9 +110,12 @@ related_tests: []
 
 次期作業中の **Milestone `v1.4`** で検出されたバグ記録は、本表へ No. 546 より連番で記入します。
 
-| No. | Issue / PR | 検出フェーズ・手段 | 成果物区分 (`製品コード` / `支援成果物`) | 対象箇所 | 原因 (`L`/`S`/`D`/`B`/`A`) | 不備の概要と是正内容（原因 `D` は設計書同期コミット併記） |
-| :-: | :--------: | :----------------- | :--------------------------------------: | :------- | :------------------------: | :-------------------------------------------------------- |
-| 546 |     -      | -                  |                    -                     | -        |             -              | （Milestone `v1.4` 以降の不備を No. 546 より連番で記入）  |
+| No. |   Issue / PR   | 検出フェーズ・手段                       | 成果物区分 (`製品コード` / `支援成果物`) | 対象箇所                                                                                  | 原因 (`L`/`S`/`D`/`B`/`A`) | 不備の概要と是正内容（原因 `D` は設計書同期コミット併記）                                                                                                                                                                                                              |
+| :-: | :------------: | :--------------------------------------- | :--------------------------------------: | :---------------------------------------------------------------------------------------- | :------------------------: | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 546 | #394 / PR #396 | 独立 AI レビュー (`pr-reviewer` Round 1) |               `支援成果物`               | `docs/specs/changes/issue-394-reader-seekbar-ux.md`, `docs/specs/features/reader-view.md` |            `D`             | `[P2]` `reader-page-seekbar-track` と子要素 `reader-page-seekbar-fill` の DOM 親子階層が未明文化だったため、両設計書へ `track-wrapper` 直下に `track` / `<input>` を並列配置し `fill` を `track` の子要素とする構造および JSX 階層例を同期追記是正（PR #396 にて同期） |
+| 547 | #394 / PR #396 | 独立 AI レビュー (`pr-reviewer` Round 1) |               `支援成果物`               | `docs/specs/features/reader-view.md`, `docs/specs/changes/issue-394-reader-seekbar-ux.md` |            `D`             | `[P2]` `SCN-01` ステップ 7 において `width: 0%` 要素に対する Playwright `isVisible() === false` との整合（「表示され」→`toBeAttached()` で存在確認）および「2ページ目＝中間ページ」表現の齟齬を正本と差分仕様双方で統一是正（PR #396 にて同期）                        |
+| 548 | #394 / PR #396 | 独立 AI レビュー (`pr-reviewer` Round 1) |               `支援成果物`               | `docs/specs/changes/issue-394-reader-seekbar-ux.md`                                       |            `D`             | `[P2]` Sub-issue ②（IT）のアーカイブ作業項目へ、影響正本 3 冊と `docs/quality/bug-and-handover-log.md` の `related_specs` 更新および差分仕様書内相対リンクの `archive/` 階層補正（`npm run lint:okf` PASS 確認含む）を追記是正（PR #396 にて同期）                     |
+| 549 | #394 / PR #396 | 独立 AI レビュー (`pr-reviewer` Round 1) |               `支援成果物`               | `docs/specs/requirements.md`                                                              |            `D`             | `[P3]` §4 ロードマップ（Mermaid 図および表）に含まれていた台帳未登録の `HO-43`（Issue #395）への前方参照を除去し `#395` のみの記載へ是正（`HO-43` は #395 Step 2 で登録と同時に追記、PR #396 にて同期）                                                                |
 
 ---
 
@@ -136,11 +140,11 @@ related_tests: []
 > - Milestone `v1.2` で解決済みの申し送り（`HO-39`）: [docs/quality/archive/v1.2-non-blocking-priority-cache-scheduler-log.md](archive/v1.2-non-blocking-priority-cache-scheduler-log.md)
 > - Milestone `v1.3` で解決済みの申し送り（`HO-40`, `HO-41`）: [docs/quality/archive/v1.3-release-automation-and-bookmark-advance-log.md](archive/v1.3-release-automation-and-bookmark-advance-log.md)
 
-現在、未解決（`Open`）の申し送り事項は **0 件** です（すべての既存 `HO-xx` は上記アーカイブにて完了精算済み）。
+現在、未解決（`Open`）の申し送り事項は **1 件** です（`HO-01`〜`HO-41` は上記アーカイブにて完了精算済み）。
 
-| ID  | 起票元 Issue / PR | 申し送り事項の内容                       | 解決先（対象 Issue / 成果物） | 完了ゲート | 状態 (`Open` / `Resolved`) |
-| :-: | :---------------: | :--------------------------------------- | :---------------------------- | :--------: | :------------------------: |
-|  -  |         -         | （現在 Open の申し送り事項はありません） | -                             |     -      |             -              |
+|     ID      | 起票元 Issue / PR | 申し送り事項の内容                                                                                                                                                                                                                                                 | 解決先（対象 Issue / 成果物）                    |       完了ゲート        | 状態 (`Open` / `Resolved`) |
+| :---------: | :---------------: | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------- | :---------------------: | :------------------------: |
+| **`HO-42`** |    Issue #394     | Android 実機（OS ライト／ダーク双方）でのリーダー下部オーバーレイ RTL ページシークバー既読領域塗りつぶし視認性（1ページ目・中間・最終ページ・単一ページ無効半透明）、ツマミ白枠/ダーク枠のコントラスト、および 24px タッチ領域での親指ドラッグ操作感のスモーク確認 | Milestone `v1.4` 実機一括検証（#395 と一括実施） | Milestone `v1.4` 完了前 |           `Open`           |
 
 ---
 
