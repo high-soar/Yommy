@@ -1760,3 +1760,1290 @@ test.describe("SCN-04: 読書中5話自動先読み・未取得話一括キャ�
     }
   });
 });
+
+interface Scn04UrlLatchEntry {
+  url: string;
+  callNumber: number;
+  resolve: () => void;
+}
+
+type Scn04QueueWindow = LatchWindow & {
+  __scn04PriorityEvents?: string[];
+  __scn04UrlLatches?: {
+    getCallCount: (url: string) => number;
+    releaseNext: (url: string) => void;
+    releaseAll: () => void;
+  };
+  __scn04ChapterCalls?: Record<number, number>;
+};
+
+test.describe("SCN-04 (Issue #395): CacheScheduler 4段階優先度調停（high > medium > update > low）・単体目次更新重複除外・安全停止 E2E", () => {
+  test.beforeEach(async ({ page }) => {
+    await page.goto("/");
+    await waitForServicesReady(page);
+    await page.evaluate(() => localStorage.clear());
+    await page.reload();
+    await waitForServicesReady(page);
+  });
+
+  test("他作品の更新確認（update）進行中および同一作品待機中に SCR-02 で目次更新（refreshToc）を実行すると high 優先度（0ms 割り込み）で優先完了し、update キュー重複除外と total 整合およびアクティブ update 置換が保たれること (AC-ND-32)", async ({
+    page,
+  }) => {
+    const work1Url = "https://kakuyomu.jp/works/16817330658027210412";
+    const work1Id = "kakuyomu:16817330658027210412";
+    const work2Url = "https://kakuyomu.jp/works/16817330658027210001";
+    const work2Id = "kakuyomu:16817330658027210001";
+
+    // 1. 2作品を初期2話構成でシード登録（last_checked_at = now）
+    await page.evaluate(
+      async ({ u1, u2 }) => {
+        const services = window.__yommyServices!;
+        const nowIso = new Date().toISOString();
+
+        const res1 = await services.httpClient.getHtml({ url: u1 });
+        const parser1 = services.parserRegistry.requireParser(u1);
+        const parsed1 = parser1.parseNovelIndex(res1.html, u1);
+        await services.novelRepository.upsertNovelWithToc(
+          { ...parsed1, chapters: parsed1.chapters.slice(0, 2) },
+          nowIso,
+        );
+
+        const res2 = await services.httpClient.getHtml({ url: u2 });
+        const parser2 = services.parserRegistry.requireParser(u2);
+        const parsed2 = parser2.parseNovelIndex(res2.html, u2);
+        await services.novelRepository.upsertNovelWithToc(
+          { ...parsed2, chapters: parsed2.chapters.slice(0, 2) },
+          nowIso,
+        );
+      },
+      { u1: work1Url, u2: work2Url },
+    );
+
+    await page.reload();
+    await waitForServicesReady(page);
+
+    // 2. 作品2の詳細画面（SCR-02）へ遷移
+    await page
+      .getByTestId("novel-card")
+      .filter({ hasText: "転生令嬢の異世界冒険譚" })
+      .getByTestId("novel-card-select")
+      .click();
+    await expect(page).toHaveURL(
+      /\/novels\/kakuyomu(%3A|:)16817330658027210001$/,
+    );
+    await expect(page.getByTestId("episode-item")).toHaveCount(2);
+
+    // 3. 作品1 URL は毎回ラッチ、作品2 URL は1回目・3回目即応（4話/5話）、2回目ラッチに設定
+    await page.evaluate(
+      async ({ u1, u2 }) => {
+        const services = window.__yommyServices!;
+        const res1 = await services.httpClient.getHtml({ url: u1 });
+        const res2 = await services.httpClient.getHtml({ url: u2 });
+
+        const html5ForWork2 = res2.html.replace(
+          `<div class="widget-toc-chapter">
+            <span>第二章 迷宮踏破</span>
+          </div>`,
+          `<div class="widget-toc-chapter">
+            <span>第二章 迷宮踏破</span>
+          </div>
+          <div class="widget-toc-episode">
+            <a href="/works/1177354054881162325/episodes/1177354054881162330">
+              <span>第4話 さらなる奥へ</span>
+            </a>
+            <time datetime="2026-01-05T10:00:00Z">2026年1月5日 10:00</time>
+          </div>`,
+        );
+
+        const callCounts = new Map<string, number>();
+        const latchQueue = new Map<string, Scn04UrlLatchEntry[]>();
+        const client = services.httpClient as unknown as MockHttpClientHandle;
+
+        const addLatch = (
+          url: string,
+          callNumber: number,
+          signal?: AbortSignal,
+        ): Promise<void> =>
+          new Promise<void>((resolve) => {
+            const list = latchQueue.get(url) ?? [];
+            const item: Scn04UrlLatchEntry = { url, callNumber, resolve };
+            list.push(item);
+            latchQueue.set(url, list);
+            signal?.addEventListener(
+              "abort",
+              () => {
+                const current = latchQueue.get(url);
+                if (current) {
+                  const idx = current.indexOf(item);
+                  if (idx >= 0) {
+                    current.splice(idx, 1);
+                  }
+                }
+                resolve();
+              },
+              { once: true },
+            );
+          });
+
+        client.setResponse(u1, async (options) => {
+          const next = (callCounts.get(u1) ?? 0) + 1;
+          callCounts.set(u1, next);
+          await addLatch(u1, next, options.signal);
+          return {
+            status: 200,
+            url: options.url,
+            headers: {},
+            html: res1.html,
+          };
+        });
+
+        client.setResponse(u2, async (options) => {
+          const next = (callCounts.get(u2) ?? 0) + 1;
+          callCounts.set(u2, next);
+          if (next === 2) {
+            await addLatch(u2, next, options.signal);
+          }
+          return {
+            status: 200,
+            url: options.url,
+            headers: {},
+            html: next >= 3 ? html5ForWork2 : res2.html,
+          };
+        });
+
+        (window as Scn04QueueWindow).__scn04UrlLatches = {
+          getCallCount: (url) => callCounts.get(url) ?? 0,
+          releaseNext: (url) => {
+            const list = latchQueue.get(url);
+            if (list && list.length > 0) {
+              const entry = list.shift()!;
+              entry.resolve();
+            }
+          },
+          releaseAll: () => {
+            for (const list of latchQueue.values()) {
+              while (list.length > 0) {
+                list.shift()?.resolve();
+              }
+            }
+          },
+        };
+      },
+      { u1: work1Url, u2: work2Url },
+    );
+
+    try {
+      // 4. [作品1, 作品2] を update キューへ投入（作品1が実行中・作品2が updateQueue 待機中: 0/2）
+      await page.evaluate(
+        async ({ id1, id2 }) => {
+          await window.__yommyServices!.cacheScheduler!.enqueueUpdateCheck(
+            [id1, id2],
+            { force: true },
+          );
+        },
+        { id1: work1Id, id2: work2Id },
+      );
+
+      await expect
+        .poll(
+          async () =>
+            page.evaluate((u1) => {
+              const win = window as Scn04QueueWindow;
+              const prog =
+                window.__yommyServices!.cacheScheduler!.getUpdateCheckProgress();
+              return {
+                work1Calls: win.__scn04UrlLatches?.getCallCount(u1) ?? 0,
+                total: prog.total,
+                status: prog.status,
+              };
+            }, work1Url),
+          { timeout: 10000 },
+        )
+        .toEqual({ work1Calls: 1, total: 2, status: "running" });
+
+      // 5. 作品1がラッチ停止中に作品2の「目次を更新」を押下（high 0ms 割り込み＋updateQueue 重複除外）
+      await page.getByTestId("refresh-toc-button").click();
+
+      // 作品1のラッチを解放する前でも、作品2の目次更新が high 優先度で即座に完了し total が 1 へ補正されること
+      await expect(page.getByTestId("novel-detail-notice")).toHaveText(
+        "目次を更新しました（+2話）",
+      );
+      await expect(page.getByTestId("episode-item")).toHaveCount(4);
+
+      const midState = await page.evaluate(
+        ({ u2 }) => {
+          const win = window as Scn04QueueWindow;
+          const prog =
+            window.__yommyServices!.cacheScheduler!.getUpdateCheckProgress();
+          return {
+            work2Calls: win.__scn04UrlLatches?.getCallCount(u2) ?? 0,
+            current: prog.current,
+            total: prog.total,
+            isCheckingUpdates: prog.isCheckingUpdates,
+          };
+        },
+        { u2: work2Url },
+      );
+      expect(midState).toEqual({
+        work2Calls: 1,
+        current: 0,
+        total: 1,
+        isCheckingUpdates: true,
+      });
+
+      // 6. 作品1のラッチ（再試行分）を解放して update キューを完走させ、作品2が二重実行されないこと（work2Calls === 1）を検証
+      await expect
+        .poll(
+          async () =>
+            page.evaluate(
+              (u1) =>
+                (window as Scn04QueueWindow).__scn04UrlLatches?.getCallCount(
+                  u1,
+                ) ?? 0,
+              work1Url,
+            ),
+          { timeout: 10000 },
+        )
+        .toBe(2);
+
+      await page.evaluate((u1) => {
+        (window as Scn04QueueWindow).__scn04UrlLatches?.releaseNext(u1);
+        (window as Scn04QueueWindow).__scn04UrlLatches?.releaseNext(u1);
+      }, work1Url);
+
+      await expect
+        .poll(
+          async () =>
+            page.evaluate(() =>
+              window.__yommyServices!.cacheScheduler!.getUpdateCheckProgress(),
+            ),
+          { timeout: 15000 },
+        )
+        .toEqual({
+          isCheckingUpdates: false,
+          status: "completed",
+          current: 1,
+          total: 1,
+          pausedReason: "none",
+        });
+
+      const work2CallsAfterQueueDone = await page.evaluate(
+        ({ u2 }) =>
+          (window as Scn04QueueWindow).__scn04UrlLatches?.getCallCount(u2) ?? 0,
+        { u2: work2Url },
+      );
+      expect(work2CallsAfterQueueDone).toBe(1);
+
+      const work1Updated = await page.evaluate(
+        async (id1) =>
+          window.__yommyServices!.novelRepository.getNovelById(id1),
+        work1Id,
+      );
+      expect(work1Updated?.totalChapters).toBe(4);
+      expect(work1Updated?.hasNewUpdate).toBe(true);
+
+      // 7. 同一作品（作品2）が activeUpdateNovelId として実行中（Call 2 ラッチ中）に refreshToc を呼ぶと、先頭戻しせず置換完了すること
+      await page.evaluate(async (id2) => {
+        await window.__yommyServices!.cacheScheduler!.enqueueUpdateCheck(
+          [id2],
+          { force: true },
+        );
+      }, work2Id);
+
+      await expect
+        .poll(
+          async () =>
+            page.evaluate((u2) => {
+              const win = window as Scn04QueueWindow;
+              const prog =
+                window.__yommyServices!.cacheScheduler!.getUpdateCheckProgress();
+              return {
+                work2Calls: win.__scn04UrlLatches?.getCallCount(u2) ?? 0,
+                status: prog.status,
+                total: prog.total,
+              };
+            }, work2Url),
+          { timeout: 10000 },
+        )
+        .toEqual({ work2Calls: 2, status: "running", total: 1 });
+
+      await page.getByTestId("refresh-toc-button").click();
+
+      await expect(page.getByTestId("novel-detail-notice")).toHaveText(
+        "目次を更新しました（+1話）",
+      );
+      await expect(page.getByTestId("episode-item")).toHaveCount(5);
+
+      const supersededProg = await page.evaluate(() =>
+        window.__yommyServices!.cacheScheduler!.getUpdateCheckProgress(),
+      );
+      expect(supersededProg).toEqual({
+        isCheckingUpdates: false,
+        status: "completed",
+        current: 0,
+        total: 0,
+        pausedReason: "none",
+      });
+
+      // Call 2 ラッチ解放後も作品2が再実行されないこと（work2Calls === 3 のまま）
+      await page.evaluate((u2) => {
+        (window as Scn04QueueWindow).__scn04UrlLatches?.releaseNext(u2);
+      }, work2Url);
+      const finalWork2Calls = await page.evaluate(
+        (u2) =>
+          (window as Scn04QueueWindow).__scn04UrlLatches?.getCallCount(u2) ?? 0,
+        work2Url,
+      );
+      expect(finalWork2Calls).toBe(3);
+    } finally {
+      if (!page.isClosed()) {
+        await page.evaluate(() => {
+          (window as Scn04QueueWindow).__scn04UrlLatches?.releaseAll();
+        });
+      }
+    }
+  });
+
+  test("CacheScheduler 4段階優先度調停（high > medium > update > low）：update 実行中に SCR-03 の未キャッシュ話（high 0ms 割り込み）および 5話先読み（medium）が優先完了し、その後 update → low 一括キャッシュの順で自動再開・完了すること (AC-RD-35, AC-BS-17)", async ({
+    page,
+  }) => {
+    test.setTimeout(60000);
+    const novelAUrl = "https://kakuyomu.jp/works/16817330658027210412";
+    const novelAId = "kakuyomu:16817330658027210412";
+    const novelBUrl = "https://kakuyomu.jp/works/16817330658027210001";
+    const novelBId = "kakuyomu:16817330658027210001";
+
+    // 1. 作品A（全8話、未取得）と作品B（初期2話、last_checked_at = now）をシード
+    await page.evaluate(
+      async ({ uA, uB }) => {
+        const services = window.__yommyServices!;
+        const nowIso = new Date().toISOString();
+
+        const resA = await services.httpClient.getHtml({ url: uA });
+        const parserA = services.parserRegistry.requireParser(uA);
+        const parsedA = parserA.parseNovelIndex(resA.html, uA);
+        const chaptersA8 = Array.from({ length: 8 }, (_, idx) => {
+          const i = idx + 1;
+          const epId = String(BigInt("16817330658027210412") + BigInt(i));
+          return {
+            chapterIndex: i,
+            remoteChapterId: epId,
+            partTitle: null,
+            title: `第${i}話 テスト`,
+            url: `${uA}/episodes/${epId}`,
+            publishedAt: "2026-01-01T10:00:00Z",
+          };
+        });
+        await services.novelRepository.upsertNovelWithToc(
+          { ...parsedA, chapters: chaptersA8 },
+          nowIso,
+        );
+
+        const resB = await services.httpClient.getHtml({ url: uB });
+        const parserB = services.parserRegistry.requireParser(uB);
+        const parsedB = parserB.parseNovelIndex(resB.html, uB);
+        await services.novelRepository.upsertNovelWithToc(
+          { ...parsedB, chapters: parsedB.chapters.slice(0, 2) },
+          nowIso,
+        );
+      },
+      { uA: novelAUrl, uB: novelBUrl },
+    );
+
+    await page.reload();
+    await waitForServicesReady(page);
+
+    // 2. 作品A 詳細画面へ遷移
+    await page
+      .getByTestId("novel-card")
+      .filter({ hasText: "境界迷宮と異界の魔術師" })
+      .getByTestId("novel-card-select")
+      .click();
+    await expect(page).toHaveURL(
+      /\/novels\/kakuyomu(%3A|:)16817330658027210412$/,
+    );
+
+    // 3. 優先度実行順序イベントおよび各タスク用 HTTP ラッチを設定
+    await page.evaluate(
+      async ({ idA, uB }) => {
+        const services = window.__yommyServices!;
+        const win = window as Scn04QueueWindow;
+        win.__scn04PriorityEvents = [];
+        win.__scn04ChapterCalls = {};
+
+        const resB = await services.httpClient.getHtml({ url: uB });
+        const chaptersA =
+          await services.chapterRepository.listChaptersByNovelId(idA);
+        const client = services.httpClient as unknown as MockHttpClientHandle;
+
+        const latchQueue = new Map<string, Array<() => void>>();
+        const urlCallCounts = new Map<string, number>();
+
+        const waitLatch = (key: string, signal?: AbortSignal): Promise<void> =>
+          new Promise<void>((resolve) => {
+            const list = latchQueue.get(key) ?? [];
+            const entry = () => {
+              resolve();
+            };
+            list.push(entry);
+            latchQueue.set(key, list);
+            signal?.addEventListener(
+              "abort",
+              () => {
+                const current = latchQueue.get(key);
+                if (current) {
+                  const idx = current.indexOf(entry);
+                  if (idx >= 0) {
+                    current.splice(idx, 1);
+                  }
+                }
+                resolve();
+              },
+              { once: true },
+            );
+          });
+
+        // 作品A 第1話: Call 1 (low) はラッチ保持して退避させ、Call 2 (high) は即応して high:ch1 を記録
+        // 作品A 第2〜6話: 即応して medium:ch2..6 を記録
+        // 作品A 第7話: ラッチ保持し、解放後に low:ch7 を記録
+        // 作品A 第8話: 即応して low:ch8 を記録
+        for (const ch of chaptersA) {
+          client.setResponse(ch.url, async (options) => {
+            const next = (win.__scn04ChapterCalls![ch.chapterIndex] ?? 0) + 1;
+            win.__scn04ChapterCalls![ch.chapterIndex] = next;
+
+            if (ch.chapterIndex === 1 && next === 1) {
+              await waitLatch(`ch:${ch.chapterIndex}`, options.signal);
+            } else if (ch.chapterIndex === 7) {
+              await waitLatch(`ch:${ch.chapterIndex}`, options.signal);
+            }
+
+            if (!options.signal?.aborted) {
+              const label =
+                ch.chapterIndex === 1
+                  ? "high:ch1"
+                  : ch.chapterIndex <= 6
+                    ? `medium:ch${ch.chapterIndex}`
+                    : `low:ch${ch.chapterIndex}`;
+              win.__scn04PriorityEvents!.push(label);
+            }
+
+            return {
+              status: 200,
+              url: options.url,
+              headers: {},
+              html: `<div class="widget-episodeBody js-episode-body"><p>第${ch.chapterIndex}話の優先度調停テスト本文</p></div>`,
+            };
+          });
+        }
+
+        // 作品B URL: Call 1 (初回 update) ＆ Call 2 (medium 後の再開 update) ともにラッチ制御
+        client.setResponse(uB, async (options) => {
+          const next = (urlCallCounts.get(uB) ?? 0) + 1;
+          urlCallCounts.set(uB, next);
+          await waitLatch(uB, options.signal);
+          if (!options.signal?.aborted) {
+            win.__scn04PriorityEvents!.push("update:novelB");
+          }
+          return {
+            status: 200,
+            url: options.url,
+            headers: {},
+            html: resB.html,
+          };
+        });
+
+        win.__scn04UrlLatches = {
+          getCallCount: (key) => urlCallCounts.get(key) ?? 0,
+          releaseNext: (key) => {
+            const list = latchQueue.get(key);
+            if (list && list.length > 0) {
+              list.shift()?.();
+            }
+          },
+          releaseAll: () => {
+            for (const list of latchQueue.values()) {
+              while (list.length > 0) {
+                list.shift()?.();
+              }
+            }
+          },
+        };
+      },
+      { idA: novelAId, uB: novelBUrl },
+    );
+
+    try {
+      // 4. 作品Aで low 一括キャッシュを開始し、第1話ラッチ到達を待機
+      await openNovelDetailMenu(page);
+      await page.getByTestId("batch-cache-button").click();
+      await expect(page.getByTestId("novel-detail-menu")).not.toBeVisible();
+
+      await expect
+        .poll(
+          async () =>
+            page.evaluate(
+              () => (window as Scn04QueueWindow).__scn04ChapterCalls?.[1] ?? 0,
+            ),
+          { timeout: 10000 },
+        )
+        .toBe(1);
+
+      // 5. 作品Bを update 対象（2時間前）にし visibilitychange 経由で自動更新起動 → low 退避・update 実行中（Call 1 ラッチ）を作る
+      await page.evaluate(async (idB) => {
+        const twoHoursAgo = new Date(
+          Date.now() - 2 * 3600 * 1000,
+        ).toISOString();
+        await window.__yommyServices!.databaseAdapter.execute(
+          "UPDATE novels SET last_checked_at = ? WHERE id = ?",
+          [twoHoursAgo, idB],
+        );
+        Object.defineProperty(document, "visibilityState", {
+          configurable: true,
+          get: () => "visible",
+        });
+        document.dispatchEvent(new Event("visibilitychange"));
+      }, novelBId);
+
+      await expect
+        .poll(
+          async () =>
+            page.evaluate(
+              ({ idA, uB }) => {
+                const services = window.__yommyServices!;
+                const win = window as Scn04QueueWindow;
+                return {
+                  updateCalls: win.__scn04UrlLatches?.getCallCount(uB) ?? 0,
+                  updateStatus:
+                    services.cacheScheduler?.getUpdateCheckProgress().status ??
+                    null,
+                  lowStatus:
+                    services.cacheScheduler?.getNovelProgress(idA)?.status ??
+                    null,
+                };
+              },
+              { idA: novelAId, uB: novelBUrl },
+            ),
+          { timeout: 15000 },
+        )
+        .toEqual({
+          updateCalls: 1,
+          updateStatus: "running",
+          lowStatus: "preempted",
+        });
+
+      // 6. update 実行中に「最初から読む（第1話）」をクリック → high (0ms 割り込み) で第1話即時表示＋update 退避確認
+      await page.getByTestId("detail-read-first-button").click();
+      await expect(page).toHaveURL(
+        /\/novels\/kakuyomu(%3A|:)16817330658027210412\/chapters\/1$/,
+      );
+      const readerView = page.getByTestId("reader-view");
+      await expect(readerView).toBeVisible();
+      await expect(readerView).toContainText("第1話の優先度調停テスト本文");
+
+      const afterHighState = await page.evaluate(
+        ({ idA }) => ({
+          updateProg:
+            window.__yommyServices!.cacheScheduler!.getUpdateCheckProgress(),
+          lowStatus:
+            window.__yommyServices!.cacheScheduler!.getNovelProgress(idA)
+              ?.status ?? null,
+        }),
+        { idA: novelAId },
+      );
+      expect(afterHighState).toEqual({
+        updateProg: {
+          isCheckingUpdates: true,
+          status: "preempted",
+          current: 0,
+          total: 1,
+          pausedReason: "preempted",
+        },
+        lowStatus: "preempted",
+      });
+
+      // 7. medium 5話先読み（第2〜6話）が優先完了し、その後に update（作品B Call 2 ラッチ）へ進むことを待機（この時点では low 第7話は未開始）
+      await expect
+        .poll(
+          async () =>
+            page.evaluate(
+              async ({ idA, uB }) => {
+                const services = window.__yommyServices!;
+                const win = window as Scn04QueueWindow;
+                const ch6 = await services.chapterRepository.getChapter(idA, 6);
+                return {
+                  ch6Cached: Boolean(ch6?.bodyHtml),
+                  updateCalls: win.__scn04UrlLatches?.getCallCount(uB) ?? 0,
+                  ch7Calls: win.__scn04ChapterCalls?.[7] ?? 0,
+                  lowStatus:
+                    services.cacheScheduler?.getNovelProgress(idA)?.status ??
+                    null,
+                };
+              },
+              { idA: novelAId, uB: novelBUrl },
+            ),
+          { timeout: 25000 },
+        )
+        .toEqual({
+          ch6Cached: true,
+          updateCalls: 2,
+          ch7Calls: 0,
+          lowStatus: "preempted",
+        });
+
+      // 8. 作品B の update ラッチを解放 → update 完走後に初めて作品Aの low 一括キャッシュ（第7話）が再開することを確認
+      await page.evaluate((uB) => {
+        (window as Scn04QueueWindow).__scn04UrlLatches?.releaseNext(uB);
+      }, novelBUrl);
+
+      await expect
+        .poll(
+          async () =>
+            page.evaluate(
+              async ({ idA, idB }) => {
+                const services = window.__yommyServices!;
+                const win = window as Scn04QueueWindow;
+                const novelB = await services.novelRepository.getNovelById(idB);
+                return {
+                  updateStatus:
+                    services.cacheScheduler!.getUpdateCheckProgress().status,
+                  novelBTotal: novelB?.totalChapters ?? 0,
+                  ch7Calls: win.__scn04ChapterCalls?.[7] ?? 0,
+                  lowStatus:
+                    services.cacheScheduler!.getNovelProgress(idA)?.status ??
+                    null,
+                };
+              },
+              { idA: novelAId, idB: novelBId },
+            ),
+          { timeout: 25000 },
+        )
+        .toEqual({
+          updateStatus: "completed",
+          novelBTotal: 4,
+          ch7Calls: 1,
+          lowStatus: "running",
+        });
+
+      // 9. 第7話ラッチを解放して low 一括キャッシュ（第7〜8話）を完走させ、全体の優先度実行順序配列を検証
+      await page.evaluate(() => {
+        (window as Scn04QueueWindow).__scn04UrlLatches?.releaseNext("ch:7");
+      });
+
+      await expect
+        .poll(
+          async () =>
+            page.evaluate(async (idA) => {
+              const services = window.__yommyServices!;
+              const queue = await services.queueRepository.listByNovelId(idA);
+              const ch8 = await services.chapterRepository.getChapter(idA, 8);
+              return {
+                queueLength: queue.length,
+                ch8Cached: Boolean(ch8?.bodyHtml),
+                lowStatus:
+                  services.cacheScheduler!.getNovelProgress(idA)?.status ??
+                  null,
+              };
+            }, novelAId),
+          { timeout: 15000 },
+        )
+        .toEqual({
+          queueLength: 0,
+          ch8Cached: true,
+          lowStatus: "completed",
+        });
+
+      const executionOrder = await page.evaluate(
+        () => (window as Scn04QueueWindow).__scn04PriorityEvents ?? [],
+      );
+      expect(executionOrder).toEqual([
+        "high:ch1",
+        "medium:ch2",
+        "medium:ch3",
+        "medium:ch4",
+        "medium:ch5",
+        "medium:ch6",
+        "update:novelB",
+        "low:ch7",
+        "low:ch8",
+      ]);
+    } finally {
+      if (!page.isClosed()) {
+        await page.evaluate(() => {
+          (window as Scn04QueueWindow).__scn04UrlLatches?.releaseAll();
+        });
+      }
+    }
+  });
+
+  test("作品削除（confirmDeleteNovel / cancelNovelTasks）実行時に進行中の update および一括キャッシュ（low）が競合・削除後 DB 書き戻しなく安全停止し、他作品の更新確認は完走すること (AC-BS-17, AC-ND-06)", async ({
+    page,
+  }) => {
+    const novel1Url = "https://kakuyomu.jp/works/16817330658027210412";
+    const novel1Id = "kakuyomu:16817330658027210412";
+    const novel2Url = "https://kakuyomu.jp/works/16817330658027210001";
+    const novel2Id = "kakuyomu:16817330658027210001";
+
+    // 1. 2作品を初期2話構成でシード登録
+    await page.evaluate(
+      async ({ u1, u2 }) => {
+        const services = window.__yommyServices!;
+        const nowIso = new Date().toISOString();
+
+        const res1 = await services.httpClient.getHtml({ url: u1 });
+        const parser1 = services.parserRegistry.requireParser(u1);
+        const parsed1 = parser1.parseNovelIndex(res1.html, u1);
+        await services.novelRepository.upsertNovelWithToc(
+          { ...parsed1, chapters: parsed1.chapters.slice(0, 2) },
+          nowIso,
+        );
+
+        const res2 = await services.httpClient.getHtml({ url: u2 });
+        const parser2 = services.parserRegistry.requireParser(u2);
+        const parsed2 = parser2.parseNovelIndex(res2.html, u2);
+        await services.novelRepository.upsertNovelWithToc(
+          { ...parsed2, chapters: parsed2.chapters.slice(0, 2) },
+          nowIso,
+        );
+      },
+      { u1: novel1Url, u2: novel2Url },
+    );
+
+    await page.reload();
+    await waitForServicesReady(page);
+
+    // 2. 作品1 詳細画面へ遷移し、作品1 第1話（low）および作品1/2 URL（update）にラッチを設定
+    await page
+      .getByTestId("novel-card")
+      .filter({ hasText: "境界迷宮と異界の魔術師" })
+      .getByTestId("novel-card-select")
+      .click();
+    await expect(page).toHaveURL(
+      /\/novels\/kakuyomu(%3A|:)16817330658027210412$/,
+    );
+
+    await page.evaluate(
+      async ({ id1, u1, u2 }) => {
+        const services = window.__yommyServices!;
+        const win = window as Scn04QueueWindow;
+        win.__scn04ChapterCalls = {};
+        const res1 = await services.httpClient.getHtml({ url: u1 });
+        const res2 = await services.httpClient.getHtml({ url: u2 });
+        const chs1 =
+          await services.chapterRepository.listChaptersByNovelId(id1);
+        const client = services.httpClient as unknown as MockHttpClientHandle;
+
+        const latchQueue = new Map<string, Array<() => void>>();
+        const urlCallCounts = new Map<string, number>();
+
+        const waitLatch = (key: string, signal?: AbortSignal): Promise<void> =>
+          new Promise<void>((resolve) => {
+            const list = latchQueue.get(key) ?? [];
+            const entry = () => {
+              resolve();
+            };
+            list.push(entry);
+            latchQueue.set(key, list);
+            signal?.addEventListener(
+              "abort",
+              () => {
+                const current = latchQueue.get(key);
+                if (current) {
+                  const idx = current.indexOf(entry);
+                  if (idx >= 0) {
+                    current.splice(idx, 1);
+                  }
+                }
+                resolve();
+              },
+              { once: true },
+            );
+          });
+
+        client.setResponse(chs1[0].url, async (options) => {
+          win.__scn04ChapterCalls![1] = (win.__scn04ChapterCalls![1] ?? 0) + 1;
+          await waitLatch("novel1:ch1", options.signal);
+          return {
+            status: 200,
+            url: options.url,
+            headers: {},
+            html: `<div class="widget-episodeBody js-episode-body"><p>削除される作品1の第1話</p></div>`,
+          };
+        });
+
+        for (const [targetUrl, html] of [
+          [u1, res1.html],
+          [u2, res2.html],
+        ] as const) {
+          client.setResponse(targetUrl, async (options) => {
+            urlCallCounts.set(
+              targetUrl,
+              (urlCallCounts.get(targetUrl) ?? 0) + 1,
+            );
+            await waitLatch(targetUrl, options.signal);
+            return {
+              status: 200,
+              url: options.url,
+              headers: {},
+              html,
+            };
+          });
+        }
+
+        win.__scn04UrlLatches = {
+          getCallCount: (key) => urlCallCounts.get(key) ?? 0,
+          releaseNext: (key) => {
+            const list = latchQueue.get(key);
+            if (list && list.length > 0) {
+              list.shift()?.();
+            }
+          },
+          releaseAll: () => {
+            for (const list of latchQueue.values()) {
+              while (list.length > 0) {
+                list.shift()?.();
+              }
+            }
+          },
+        };
+      },
+      { id1: novel1Id, u1: novel1Url, u2: novel2Url },
+    );
+
+    try {
+      // 3. 作品1で low 一括キャッシュ開始 → update キュー [作品1, 作品2] 投入で作品1 update 実行中状態を作る
+      await openNovelDetailMenu(page);
+      await page.getByTestId("batch-cache-button").click();
+      await expect(page.getByTestId("novel-detail-menu")).not.toBeVisible();
+
+      await expect
+        .poll(
+          async () =>
+            page.evaluate(
+              () => (window as Scn04QueueWindow).__scn04ChapterCalls?.[1] ?? 0,
+            ),
+          { timeout: 10000 },
+        )
+        .toBe(1);
+
+      await page.evaluate(
+        async ({ id1, id2 }) => {
+          await window.__yommyServices!.cacheScheduler!.enqueueUpdateCheck(
+            [id1, id2],
+            { force: true },
+          );
+        },
+        { id1: novel1Id, id2: novel2Id },
+      );
+
+      await expect
+        .poll(
+          async () =>
+            page.evaluate((u1) => {
+              const win = window as Scn04QueueWindow;
+              const prog =
+                window.__yommyServices!.cacheScheduler!.getUpdateCheckProgress();
+              return {
+                u1Calls: win.__scn04UrlLatches?.getCallCount(u1) ?? 0,
+                total: prog.total,
+                status: prog.status,
+              };
+            }, novel1Url),
+          { timeout: 10000 },
+        )
+        .toEqual({ u1Calls: 1, total: 2, status: "running" });
+
+      // 4. 作品1の3点メニューから「作品を削除」を確定（cancelNovelTasks による先行停止）
+      await openNovelDetailMenu(page);
+      await page.getByTestId("open-delete-dialog-button").click();
+      await expect(page.getByTestId("delete-confirm-dialog")).toBeVisible();
+      await page.getByTestId("confirm-delete-button").click();
+
+      // 本棚（SCR-01）へ復帰し、作品1が消去され、update 残件が作品2のみ（total: 1）へ補正されること
+      await expect(page).toHaveURL("/");
+      await expect(page.getByTestId("novel-card")).toHaveCount(1);
+      await expect(page.getByTestId("novel-card-title")).toHaveText(
+        "転生令嬢の異世界冒険譚",
+      );
+
+      // 5. 全ラッチ解放後、作品2の更新確認のみ完了し、削除済み作品1への DB 書き戻しが一切起きないこと
+      await page.evaluate(() => {
+        (window as Scn04QueueWindow).__scn04UrlLatches?.releaseAll();
+      });
+
+      await expect
+        .poll(
+          async () =>
+            page.evaluate(() =>
+              window.__yommyServices!.cacheScheduler!.getUpdateCheckProgress(),
+            ),
+          { timeout: 15000 },
+        )
+        .toEqual({
+          isCheckingUpdates: false,
+          status: "completed",
+          current: 1,
+          total: 1,
+          pausedReason: "none",
+        });
+
+      const work2Card = page
+        .getByTestId("novel-card")
+        .filter({ hasText: "転生令嬢の異世界冒険譚" });
+      await expect(work2Card.getByTestId("novel-card-chapters")).toContainText(
+        "全 4 話",
+      );
+      await expect(work2Card.getByTestId("novel-card-new-badge")).toHaveText(
+        "NEW",
+      );
+
+      const postDeleteIntegrity = await page.evaluate(async (id1) => {
+        const services = window.__yommyServices!;
+        const deletedNovel = await services.novelRepository.getNovelById(id1);
+        const deletedChapters =
+          await services.chapterRepository.listChaptersByNovelId(id1);
+        const deletedQueue = await services.queueRepository.listByNovelId(id1);
+        return {
+          deletedNovel,
+          deletedChaptersLen: deletedChapters.length,
+          deletedQueueLen: deletedQueue.length,
+          isBatchCaching: services.cacheScheduler!.isNovelBatchCaching(id1),
+        };
+      }, novel1Id);
+
+      expect(postDeleteIntegrity).toEqual({
+        deletedNovel: null,
+        deletedChaptersLen: 0,
+        deletedQueueLen: 0,
+        isBatchCaching: false,
+      });
+    } finally {
+      if (!page.isClosed()) {
+        await page.evaluate(() => {
+          (window as Scn04QueueWindow).__scn04UrlLatches?.releaseAll();
+        });
+      }
+    }
+  });
+
+  test("設定画面（SCR-05）の『すべての本文キャッシュを削除（clearCache）』実行時に、進行中の refreshNovelIndex（high）・update・low 一括キャッシュが競合や削除後 DB 書き戻しなく安全停止すること (AC-ST-16, TR-20)", async ({
+    page,
+  }) => {
+    const novelAUrl = "https://kakuyomu.jp/works/16817330658027210412";
+    const novelAId = "kakuyomu:16817330658027210412";
+    const novelBUrl = "https://kakuyomu.jp/works/16817330658027210001";
+    const novelBId = "kakuyomu:16817330658027210001";
+
+    // 1. 作品A（全4話、第1話キャッシュ済み）と作品B（初期2話、全話未取得）をシード
+    await page.evaluate(
+      async ({ idA, uA, uB }) => {
+        const services = window.__yommyServices!;
+        const nowIso = new Date().toISOString();
+
+        const resA = await services.httpClient.getHtml({ url: uA });
+        const parserA = services.parserRegistry.requireParser(uA);
+        const parsedA = parserA.parseNovelIndex(resA.html, uA);
+        await services.novelRepository.upsertNovelWithToc(parsedA, nowIso);
+        const ch1Res = await services.httpClient.getHtml({
+          url: parsedA.chapters[0].url,
+        });
+        const parsedCh1 = parserA.parseChapterContent(
+          ch1Res.html,
+          parsedA.chapters[0].url,
+        );
+        await services.chapterRepository.saveChapterBody(
+          idA,
+          1,
+          parsedCh1,
+          nowIso,
+        );
+
+        const resB = await services.httpClient.getHtml({ url: uB });
+        const parserB = services.parserRegistry.requireParser(uB);
+        const parsedB = parserB.parseNovelIndex(resB.html, uB);
+        await services.novelRepository.upsertNovelWithToc(
+          { ...parsedB, chapters: parsedB.chapters.slice(0, 2) },
+          nowIso,
+        );
+      },
+      { idA: novelAId, uA: novelAUrl, uB: novelBUrl },
+    );
+
+    await page.reload();
+    await waitForServicesReady(page);
+
+    // 2. 作品B 第1話（low）・作品B URL（update）・作品A URL（refreshNovelIndex）にラッチを設定
+    await page.evaluate(
+      async ({ idB, uA, uB }) => {
+        const services = window.__yommyServices!;
+        const win = window as Scn04QueueWindow;
+        win.__scn04ChapterCalls = {};
+
+        const resA = await services.httpClient.getHtml({ url: uA });
+        const resB = await services.httpClient.getHtml({ url: uB });
+        const html5ForA = resA.html.replace(
+          `<div class="widget-toc-chapter">
+            <span>第二章 迷宮踏破</span>
+          </div>`,
+          `<div class="widget-toc-chapter">
+            <span>第二章 迷宮踏破</span>
+          </div>
+          <div class="widget-toc-episode">
+            <a href="/works/1177354054881162325/episodes/1177354054881162330">
+              <span>第4話 停止検証用</span>
+            </a>
+            <time datetime="2026-01-05T10:00:00Z">2026年1月5日 10:00</time>
+          </div>`,
+        );
+
+        const chsB =
+          await services.chapterRepository.listChaptersByNovelId(idB);
+        const client = services.httpClient as unknown as MockHttpClientHandle;
+        const latchQueue = new Map<string, Array<() => void>>();
+        const urlCallCounts = new Map<string, number>();
+
+        const waitLatch = (key: string, signal?: AbortSignal): Promise<void> =>
+          new Promise<void>((resolve) => {
+            const list = latchQueue.get(key) ?? [];
+            const entry = () => {
+              resolve();
+            };
+            list.push(entry);
+            latchQueue.set(key, list);
+            signal?.addEventListener(
+              "abort",
+              () => {
+                const current = latchQueue.get(key);
+                if (current) {
+                  const idx = current.indexOf(entry);
+                  if (idx >= 0) {
+                    current.splice(idx, 1);
+                  }
+                }
+                resolve();
+              },
+              { once: true },
+            );
+          });
+
+        client.setResponse(chsB[0].url, async (options) => {
+          win.__scn04ChapterCalls![1] = (win.__scn04ChapterCalls![1] ?? 0) + 1;
+          await waitLatch("novelB:ch1", options.signal);
+          return {
+            status: 200,
+            url: options.url,
+            headers: {},
+            html: `<div class="widget-episodeBody js-episode-body"><p>停止されるはずの作品B第1話</p></div>`,
+          };
+        });
+
+        client.setResponse(uA, async (options) => {
+          urlCallCounts.set(uA, (urlCallCounts.get(uA) ?? 0) + 1);
+          await waitLatch(uA, options.signal);
+          return {
+            status: 200,
+            url: options.url,
+            headers: {},
+            html: html5ForA,
+          };
+        });
+
+        client.setResponse(uB, async (options) => {
+          urlCallCounts.set(uB, (urlCallCounts.get(uB) ?? 0) + 1);
+          await waitLatch(uB, options.signal);
+          return {
+            status: 200,
+            url: options.url,
+            headers: {},
+            html: resB.html,
+          };
+        });
+
+        win.__scn04UrlLatches = {
+          getCallCount: (key) => urlCallCounts.get(key) ?? 0,
+          releaseNext: (key) => {
+            const list = latchQueue.get(key);
+            if (list && list.length > 0) {
+              list.shift()?.();
+            }
+          },
+          releaseAll: () => {
+            for (const list of latchQueue.values()) {
+              while (list.length > 0) {
+                list.shift()?.();
+              }
+            }
+          },
+        };
+      },
+      { idB: novelBId, uA: novelAUrl, uB: novelBUrl },
+    );
+
+    try {
+      // 3. 作品B 詳細で low 一括キャッシュ開始 → 作品B update 投入（low preempted, update running）
+      await page
+        .getByTestId("novel-card")
+        .filter({ hasText: "転生令嬢の異世界冒険譚" })
+        .getByTestId("novel-card-select")
+        .click();
+      await expect(page).toHaveURL(
+        /\/novels\/kakuyomu(%3A|:)16817330658027210001$/,
+      );
+
+      await openNovelDetailMenu(page);
+      await page.getByTestId("batch-cache-button").click();
+      await expect(page.getByTestId("novel-detail-menu")).not.toBeVisible();
+
+      await expect
+        .poll(
+          async () =>
+            page.evaluate(
+              () => (window as Scn04QueueWindow).__scn04ChapterCalls?.[1] ?? 0,
+            ),
+          { timeout: 10000 },
+        )
+        .toBe(1);
+
+      await page.evaluate(async (idB) => {
+        await window.__yommyServices!.cacheScheduler!.enqueueUpdateCheck(
+          [idB],
+          { force: true },
+        );
+      }, novelBId);
+
+      await expect
+        .poll(
+          async () =>
+            page.evaluate(
+              (uB) =>
+                (window as Scn04QueueWindow).__scn04UrlLatches?.getCallCount(
+                  uB,
+                ) ?? 0,
+              novelBUrl,
+            ),
+          { timeout: 10000 },
+        )
+        .toBe(1);
+
+      // 4. 作品A 詳細へ移動して「目次を更新」（refreshNovelIndex high）を起動 → 3優先度（high / update / low）同時滞留状態を作る
+      await page.getByTestId("tab-bookshelf").click();
+      await page
+        .getByTestId("novel-card")
+        .filter({ hasText: "境界迷宮と異界の魔術師" })
+        .getByTestId("novel-card-select")
+        .click();
+      await expect(page).toHaveURL(
+        /\/novels\/kakuyomu(%3A|:)16817330658027210412$/,
+      );
+
+      await page.getByTestId("refresh-toc-button").click();
+
+      await expect
+        .poll(
+          async () =>
+            page.evaluate(
+              ({ idB, uA }) => {
+                const services = window.__yommyServices!;
+                const win = window as Scn04QueueWindow;
+                return {
+                  refreshCalls: win.__scn04UrlLatches?.getCallCount(uA) ?? 0,
+                  updateStatus:
+                    services.cacheScheduler!.getUpdateCheckProgress().status,
+                  lowStatus:
+                    services.cacheScheduler!.getNovelProgress(idB)?.status ??
+                    null,
+                };
+              },
+              { idB: novelBId, uA: novelAUrl },
+            ),
+          { timeout: 10000 },
+        )
+        .toEqual({
+          refreshCalls: 1,
+          updateStatus: "preempted",
+          lowStatus: "preempted",
+        });
+
+      // 5. refreshNovelIndex / update / low がすべて進行・滞留中のまま設定画面（SCR-05）へ遷移し、すべての本文キャッシュを削除を実行
+      await page.getByTestId("tab-settings").click();
+      await expect(page).toHaveURL("/settings");
+      await expect(page.getByTestId("settings-page")).toBeVisible();
+
+      const storageCacheSummary = page.getByTestId("storage-cache-summary");
+      await expect(storageCacheSummary).toContainText(
+        "キャッシュ済み: 全 1 話",
+      );
+
+      await page.getByTestId("open-global-clear-cache-dialog-button").click();
+      const globalDialog = page.getByTestId("global-clear-cache-dialog");
+      await expect(globalDialog).toBeVisible();
+      await page.getByTestId("confirm-global-clear-all-cache-button").click();
+      await expect(globalDialog).not.toBeVisible();
+
+      await expect(page.getByTestId("storage-cache-notice")).toContainText(
+        "本文キャッシュを一括削除しました（1話）",
+      );
+      await expect(storageCacheSummary).toContainText(
+        "キャッシュ済み: 全 0 話（合計 0 B）",
+      );
+
+      // 6. 全ラッチ解放・マイクロタスク消化後、いずれのタスクからも DB 書き戻しやキュー復活が起きていないことを検証
+      await page.evaluate(async () => {
+        (window as Scn04QueueWindow).__scn04UrlLatches?.releaseAll();
+        await Promise.resolve();
+        await new Promise<void>((resolve) => {
+          queueMicrotask(resolve);
+        });
+      });
+
+      const integrity = await page.evaluate(
+        async ({ idA, idB }) => {
+          const services = window.__yommyServices!;
+          const summary =
+            await services.chapterRepository.getStorageCacheSummary();
+          const queueA = await services.queueRepository.listByNovelId(idA);
+          const queueB = await services.queueRepository.listByNovelId(idB);
+          const novelA = await services.novelRepository.getNovelById(idA);
+          const novelB = await services.novelRepository.getNovelById(idB);
+          return {
+            totalCachedChapters: summary.totalCachedChapters,
+            totalByteSize: summary.totalByteSize,
+            queueALen: queueA.length,
+            queueBLen: queueB.length,
+            novelATotal: novelA?.totalChapters ?? 0,
+            novelBTotal: novelB?.totalChapters ?? 0,
+            updateProgress: services.cacheScheduler!.getUpdateCheckProgress(),
+            batchBStatus:
+              services.cacheScheduler!.getNovelProgress(idB)?.status ?? null,
+            isBatchBCaching: services.cacheScheduler!.isNovelBatchCaching(idB),
+          };
+        },
+        { idA: novelAId, idB: novelBId },
+      );
+
+      expect(integrity).toEqual({
+        totalCachedChapters: 0,
+        totalByteSize: 0,
+        queueALen: 0,
+        queueBLen: 0,
+        novelATotal: 4,
+        novelBTotal: 2,
+        updateProgress: {
+          isCheckingUpdates: false,
+          status: "cancelled",
+          current: 0,
+          total: 1,
+          pausedReason: "none",
+        },
+        batchBStatus: "cancelled",
+        isBatchBCaching: false,
+      });
+    } finally {
+      if (!page.isClosed()) {
+        await page.evaluate(() => {
+          (window as Scn04QueueWindow).__scn04UrlLatches?.releaseAll();
+        });
+      }
+    }
+  });
+});

@@ -2,8 +2,8 @@
 type: spec-requirements
 title: 全体要件定義・機能一覧・ロードマップ（App 全体正本）
 description: "Yommyのターゲット環境、小説サイト対応優先順位、全機能要件（SYS-REQ-01〜20）、およびミニMilestoneロードマップの正本。"
-status: "Review (#395)"
-updated: "2026-12-12"
+status: "Approved"
+updated: "2026-12-13"
 tags:
   - requirements
   - roadmap
@@ -83,7 +83,7 @@ tags:
   - background-update
   - ho-43
 related_specs:
-  - docs/specs/changes/issue-395-background-update-check-queue.md
+  - docs/specs/changes/archive/issue-395-background-update-check-queue.md
   - docs/specs/changes/archive/issue-394-reader-seekbar-ux.md
   - docs/quality/reports/v1.3-release-automation-and-bookmark-advance.md
   - docs/quality/archive/v1.3-release-automation-and-bookmark-advance-log.md

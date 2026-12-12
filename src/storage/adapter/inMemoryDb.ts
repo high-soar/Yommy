@@ -120,7 +120,10 @@ export class InMemoryDatabaseAdapter implements DatabaseAdapter {
    * 現在の SQLite データベースのバイナリ（Uint8Array）をエクスポートする
    */
   exportBinary(): Uint8Array {
-    return this.db.export();
+    const binary = this.db.export();
+    // sql.js の export() は内部で DB をクローズ＆再オープンして PRAGMA を初期化するため、外部キー制約を再有効化する
+    this.db.run("PRAGMA foreign_keys = ON;");
+    return binary;
   }
 }
 

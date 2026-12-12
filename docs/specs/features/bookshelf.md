@@ -2,8 +2,8 @@
 type: spec-feature
 title: "本棚画面仕様書（SCR-01: Bookshelf）"
 description: "登録済み小説カード一覧の表示、お気に入り（★）登録・絞り込みフィルタ、しおり位置からのワンタップ読書再開、および検索・ランキング画面への誘導を提供する本棚画面（SCR-01）の正本仕様。"
-status: "Review (#395)"
-updated: "2026-12-12"
+status: "Approved"
+updated: "2026-12-13"
 tags:
   - bookshelf
   - scr-01
@@ -28,7 +28,7 @@ tags:
   - ho-41
   - ho-43
 related_specs:
-  - docs/specs/changes/issue-395-background-update-check-queue.md
+  - docs/specs/changes/archive/issue-395-background-update-check-queue.md
   - docs/specs/changes/archive/issue-375-bookmark-advance-on-update.md
   - docs/specs/changes/archive/issue-342-cloud-sync-bookmark-protection.md
   - docs/specs/changes/archive/issue-266-bookshelf-favorite-and-sync.md

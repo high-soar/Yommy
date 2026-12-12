@@ -1318,3 +1318,851 @@ test.describe("SCN-03 (Issue #375): 最新話末尾しおり時の新着話更�
     });
   });
 });
+
+interface WorkUrlLatchController {
+  isStarted: (url: string) => boolean;
+  getCallCount: (url: string) => number;
+  release: (url: string) => void;
+  releaseAll: () => void;
+}
+
+type Scn03VirtualClockWindow = Window & {
+  __yommyTimeOffsetMs?: number;
+  __yommyVisibilityState?: DocumentVisibilityState;
+  __yommyWorkLatches?: WorkUrlLatchController;
+  __yommyUpdateBookmarkCalls?: number;
+  __yommyLoadingSpinnerObserved?: boolean;
+};
+
+async function installScn03VirtualClock(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const win = window as Scn03VirtualClockWindow;
+    if (win.__yommyTimeOffsetMs === undefined) {
+      win.__yommyTimeOffsetMs = 0;
+      const RealDate = Date;
+      const MockDate: DateConstructor = new Proxy(RealDate, {
+        construct(
+          target: DateConstructor,
+          argArray: unknown[],
+          newTarget,
+        ): Date {
+          const nextArgs =
+            argArray.length === 0
+              ? [RealDate.now() + (win.__yommyTimeOffsetMs ?? 0)]
+              : argArray;
+          return Reflect.construct(
+            target,
+            nextArgs,
+            newTarget === MockDate ? target : newTarget,
+          ) as Date;
+        },
+        apply(target, _thisArg, argArray) {
+          if (argArray.length === 0) {
+            return new RealDate(
+              RealDate.now() + (win.__yommyTimeOffsetMs ?? 0),
+            ).toString();
+          }
+          return Reflect.apply(target, undefined, argArray) as string;
+        },
+        get(target, prop, receiver) {
+          if (prop === "now") {
+            return () => RealDate.now() + (win.__yommyTimeOffsetMs ?? 0);
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      window.Date = MockDate;
+    }
+    win.__yommyVisibilityState = "visible";
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => win.__yommyVisibilityState ?? "visible",
+    });
+  });
+}
+
+async function triggerScn03VisibilityChange(
+  page: Page,
+  state: DocumentVisibilityState,
+  advanceMs = 0,
+): Promise<void> {
+  await page.evaluate(
+    ({ nextState, ms }) => {
+      const win = window as Scn03VirtualClockWindow;
+      if (ms > 0) {
+        win.__yommyTimeOffsetMs = (win.__yommyTimeOffsetMs ?? 0) + ms;
+      }
+      win.__yommyVisibilityState = nextState;
+      document.dispatchEvent(new Event("visibilitychange"));
+    },
+    { nextState: state, ms: advanceMs },
+  );
+}
+
+test.describe("SCN-03 (Issue #395): CacheScheduler 統合・本棚離脱継続・強制手動更新・他画面サイレント反映 E2E", () => {
+  test.beforeEach(async ({ page }) => {
+    await page.goto("/");
+    await waitForServicesReady(page);
+    await page.evaluate(() => localStorage.clear());
+    await page.reload();
+    await waitForServicesReady(page);
+  });
+
+  test("本棚離脱後のバックグラウンド更新確認継続・復帰時の進捗復元および完了結果（NEW・最新話数・自動進行しおり）の反映が正常に機能する (AC-BS-17, TR-17)", async ({
+    page,
+  }) => {
+    const work1Url = "https://kakuyomu.jp/works/16817330658027210412";
+    const work1Id = "kakuyomu:16817330658027210412";
+    const work2Url = "https://kakuyomu.jp/works/16817330658027210001";
+    const work2Id = "kakuyomu:16817330658027210001";
+
+    // 1. 2作品を初期2話のみでシード登録（last_checked_at = now にして自動起動発火を抑止）
+    await page.evaluate(
+      async ({ u1, id1, u2, id2 }) => {
+        const services = window.__yommyServices!;
+        const nowIso = new Date().toISOString();
+
+        const res1 = await services.httpClient.getHtml({ url: u1 });
+        const parser1 = services.parserRegistry.requireParser(u1);
+        const parsed1 = parser1.parseNovelIndex(res1.html, u1);
+        await services.novelRepository.upsertNovelWithToc(
+          {
+            ...parsed1,
+            chapters: parsed1.chapters.slice(0, 2),
+          },
+          nowIso,
+        );
+        // 作品1は第2話末尾（progress = 1.0）読了済みに設定し、更新時に第3話へ自動進行することを検証
+        await services.chapterRepository.markChapterRead(id1, 1, true);
+        await services.chapterRepository.markChapterRead(id1, 2, true);
+        await services.novelRepository.updateBookmark(id1, 2, 1.0);
+
+        const res2 = await services.httpClient.getHtml({ url: u2 });
+        const parser2 = services.parserRegistry.requireParser(u2);
+        const parsed2 = parser2.parseNovelIndex(res2.html, u2);
+        await services.novelRepository.upsertNovelWithToc(
+          {
+            ...parsed2,
+            chapters: parsed2.chapters.slice(0, 2),
+          },
+          nowIso,
+        );
+        await services.novelRepository.updateBookmark(id2, 1, 0);
+        // unread_first ソートで作品1が必ず先頭に並ぶよう last_read_at に明確な前後関係を設定する
+        const olderReadIso = new Date(Date.now() - 60 * 1000).toISOString();
+        await services.databaseAdapter.execute(
+          "UPDATE novels SET last_read_at = ? WHERE id = ?",
+          [olderReadIso, id2],
+        );
+        await services.databaseAdapter.execute(
+          "UPDATE novels SET last_read_at = ? WHERE id = ?",
+          [nowIso, id1],
+        );
+      },
+      { u1: work1Url, id1: work1Id, u2: work2Url, id2: work2Id },
+    );
+
+    await page.reload();
+    await waitForServicesReady(page);
+    await expect(page.getByTestId("novel-card")).toHaveCount(2);
+
+    // 2. 両作品の更新確認 HTTP 通信にラッチを設定（元の4話 HTML を返却）
+    await page.evaluate(
+      async ({ u1, u2 }) => {
+        const services = window.__yommyServices!;
+        const res1 = await services.httpClient.getHtml({ url: u1 });
+        const res2 = await services.httpClient.getHtml({ url: u2 });
+        const htmlByUrl: Record<string, string> = {
+          [u1]: res1.html,
+          [u2]: res2.html,
+        };
+        const callCounts = new Map<string, number>();
+        const waiters = new Map<string, Array<() => void>>();
+        const released = new Set<string>();
+
+        const client = services.httpClient as unknown as {
+          setResponse: (
+            pattern: string,
+            handler: (options: {
+              url: string;
+              signal?: AbortSignal;
+            }) => Promise<{
+              status: number;
+              url: string;
+              headers: Record<string, string>;
+              html: string;
+            }>,
+          ) => void;
+        };
+
+        for (const targetUrl of [u1, u2]) {
+          client.setResponse(targetUrl, async (options) => {
+            callCounts.set(targetUrl, (callCounts.get(targetUrl) ?? 0) + 1);
+            if (!released.has(targetUrl)) {
+              await new Promise<void>((resolve) => {
+                const queue = waiters.get(targetUrl) ?? [];
+                queue.push(resolve);
+                waiters.set(targetUrl, queue);
+                options.signal?.addEventListener("abort", () => resolve(), {
+                  once: true,
+                });
+              });
+            }
+            return {
+              status: 200,
+              url: options.url,
+              headers: {},
+              html: htmlByUrl[targetUrl],
+            };
+          });
+        }
+
+        (window as Scn03VirtualClockWindow).__yommyWorkLatches = {
+          isStarted: (url: string) => (callCounts.get(url) ?? 0) > 0,
+          getCallCount: (url: string) => callCounts.get(url) ?? 0,
+          release: (url: string) => {
+            released.add(url);
+            const list = waiters.get(url) ?? [];
+            waiters.delete(url);
+            for (const resolve of list) {
+              resolve();
+            }
+          },
+          releaseAll: () => {
+            for (const url of [u1, u2]) {
+              released.add(url);
+              const list = waiters.get(url) ?? [];
+              waiters.delete(url);
+              for (const resolve of list) {
+                resolve();
+              }
+            }
+          },
+        };
+      },
+      { u1: work1Url, u2: work2Url },
+    );
+
+    try {
+      // 3. 本棚で手動更新を開始し、進捗表示および作品1の HTTP リクエスト到達を確認
+      const refreshBtn = page.getByTestId("bookshelf-refresh-button");
+      const refreshProgress = page.getByTestId("bookshelf-refresh-progress");
+      await expect(refreshBtn).toBeEnabled();
+      await refreshBtn.click();
+
+      await expect(refreshProgress).toBeVisible();
+      await expect(refreshProgress).toHaveText("更新中 (0/2)...");
+      await expect(refreshBtn).toBeDisabled();
+
+      await expect
+        .poll(
+          async () =>
+            page.evaluate(
+              (u1) =>
+                (
+                  window as Scn03VirtualClockWindow
+                ).__yommyWorkLatches?.isStarted(u1) ?? false,
+              work1Url,
+            ),
+          { timeout: 10000 },
+        )
+        .toBe(true);
+
+      // 4. 更新確認進行中に作品2の詳細画面（SCR-02）へ離脱遷移（作品1の NEW は解除しない）
+      const work2Card = page
+        .getByTestId("novel-card")
+        .filter({ hasText: "転生令嬢の異世界冒険譚" });
+      await work2Card.getByTestId("novel-card-select").click();
+      await expect(page).toHaveURL(
+        /\/novels\/kakuyomu(%3A|:)16817330658027210001$/,
+      );
+      await expect(page.getByTestId("novel-detail-page")).toBeVisible();
+
+      // 5. SCR-02 滞在中に作品1のラッチを解放し、バックグラウンドで作品1完了・作品2開始（1/2）まで進行することを確認
+      await page.evaluate((u1) => {
+        (window as Scn03VirtualClockWindow).__yommyWorkLatches?.release(u1);
+      }, work1Url);
+
+      await expect
+        .poll(
+          async () =>
+            page.evaluate((u2) => {
+              const services = window.__yommyServices!;
+              const prog = services.cacheScheduler?.getUpdateCheckProgress();
+              const work2Started =
+                (
+                  window as Scn03VirtualClockWindow
+                ).__yommyWorkLatches?.isStarted(u2) ?? false;
+              return {
+                isCheckingUpdates: prog?.isCheckingUpdates ?? false,
+                current: prog?.current ?? -1,
+                total: prog?.total ?? -1,
+                work2Started,
+              };
+            }, work2Url),
+          { timeout: 15000 },
+        )
+        .toEqual({
+          isCheckingUpdates: true,
+          current: 1,
+          total: 2,
+          work2Started: true,
+        });
+
+      // 6. 作品2がラッチで進行中のまま本棚（SCR-01）へ復帰し、進捗復元（1/2）と作品1完了結果が即時反映されていることを検証
+      await page.getByTestId("tab-bookshelf").click();
+      await expect(page).toHaveURL("/");
+      await expect(page.getByTestId("bookshelf-page")).toBeVisible();
+
+      await expect(refreshProgress).toBeVisible();
+      await expect(refreshProgress).toHaveText("更新中 (1/2)...");
+      await expect(refreshBtn).toBeDisabled();
+
+      const work1CardRestored = page
+        .getByTestId("novel-card")
+        .filter({ hasText: "境界迷宮と異界の魔術師" });
+      await expect(
+        work1CardRestored.getByTestId("novel-card-chapters"),
+      ).toContainText("全 4 話");
+      await expect(
+        work1CardRestored.getByTestId("novel-card-new-badge"),
+      ).toHaveText("NEW");
+      await expect(
+        work1CardRestored.getByTestId("novel-card-bookmark"),
+      ).toHaveText("しおり: 第3話");
+      await expect(
+        work1CardRestored.getByTestId("novel-card-resume"),
+      ).toHaveText("第3話から読む");
+
+      // 7. 作品2のラッチを解放して完走させ、進捗非表示・ボタン再活性化・作品2の結果反映を確認
+      await page.evaluate((u2) => {
+        (window as Scn03VirtualClockWindow).__yommyWorkLatches?.release(u2);
+      }, work2Url);
+
+      await expect(refreshProgress).not.toBeVisible({ timeout: 15000 });
+      await expect(refreshBtn).toBeEnabled({ timeout: 15000 });
+
+      const work2CardUpdated = page
+        .getByTestId("novel-card")
+        .filter({ hasText: "転生令嬢の異世界冒険譚" });
+      await expect(
+        work2CardUpdated.getByTestId("novel-card-chapters"),
+      ).toContainText("全 4 話");
+      await expect(
+        work2CardUpdated.getByTestId("novel-card-new-badge"),
+      ).toHaveText("NEW");
+    } finally {
+      if (!page.isClosed()) {
+        await page.evaluate(() => {
+          (window as Scn03VirtualClockWindow).__yommyWorkLatches?.releaseAll();
+        });
+      }
+    }
+  });
+
+  test("last_checked_at が1時間以内の作品に対して更新ボタン押下時に MouseEvent 流入によるスキップを起こさず強制更新（force: true）が実行され last_checked_at が更新される (No. 550, AC-BS-10, TR-17)", async ({
+    page,
+  }) => {
+    const workUrl = "https://kakuyomu.jp/works/16817330658027210412";
+    const workId = "kakuyomu:16817330658027210412";
+
+    // 1. 作品を2話のみでシードし、last_checked_at を5分前（1時間以内: 自動更新対象外）、updated_at を2時間前に設定
+    const seedTimes = await page.evaluate(
+      async ({ url, id }) => {
+        const services = window.__yommyServices!;
+        const nowMs = Date.now();
+        const fiveMinutesAgoIso = new Date(nowMs - 5 * 60 * 1000).toISOString();
+        const twoHoursAgoIso = new Date(nowMs - 2 * 3600 * 1000).toISOString();
+
+        const res = await services.httpClient.getHtml({ url });
+        const parser = services.parserRegistry.requireParser(url);
+        const parsed = parser.parseNovelIndex(res.html, url);
+        await services.novelRepository.upsertNovelWithToc(
+          {
+            ...parsed,
+            chapters: parsed.chapters.slice(0, 2),
+          },
+          fiveMinutesAgoIso,
+        );
+        await services.databaseAdapter.execute(
+          "UPDATE novels SET last_checked_at = ?, updated_at = ?, has_new_update = 0 WHERE id = ?",
+          [fiveMinutesAgoIso, twoHoursAgoIso, id],
+        );
+        return { fiveMinutesAgoIso, twoHoursAgoIso };
+      },
+      { url: workUrl, id: workId },
+    );
+
+    await page.reload();
+    await waitForServicesReady(page);
+
+    // 初回自動更新では1時間以内のためスキップされ、全2話のままであること
+    const card = page
+      .getByTestId("novel-card")
+      .filter({ hasText: "境界迷宮と異界の魔術師" });
+    await expect(card.getByTestId("novel-card-chapters")).toContainText(
+      "全 2 話",
+    );
+    await expect(card.getByTestId("novel-card-new-badge")).toHaveCount(0);
+
+    // 2. 更新対象 URL にラッチとリクエスト回数計測を設定
+    await page.evaluate(async (url) => {
+      const services = window.__yommyServices!;
+      const res = await services.httpClient.getHtml({ url });
+      const callCounts = new Map<string, number>();
+      const waiters: Array<() => void> = [];
+      let released = false;
+
+      const client = services.httpClient as unknown as {
+        setResponse: (
+          pattern: string,
+          handler: (options: { url: string; signal?: AbortSignal }) => Promise<{
+            status: number;
+            url: string;
+            headers: Record<string, string>;
+            html: string;
+          }>,
+        ) => void;
+      };
+      client.setResponse(url, async (options) => {
+        callCounts.set(url, (callCounts.get(url) ?? 0) + 1);
+        if (!released) {
+          await new Promise<void>((resolve) => {
+            waiters.push(resolve);
+            options.signal?.addEventListener("abort", () => resolve(), {
+              once: true,
+            });
+          });
+        }
+        return {
+          status: 200,
+          url: options.url,
+          headers: {},
+          html: res.html,
+        };
+      });
+
+      (window as Scn03VirtualClockWindow).__yommyWorkLatches = {
+        isStarted: (target) => (callCounts.get(target) ?? 0) > 0,
+        getCallCount: (target) => callCounts.get(target) ?? 0,
+        release: () => {
+          released = true;
+          while (waiters.length > 0) {
+            waiters.shift()?.();
+          }
+        },
+        releaseAll: () => {
+          released = true;
+          while (waiters.length > 0) {
+            waiters.shift()?.();
+          }
+        },
+      };
+    }, workUrl);
+
+    try {
+      // 3. ヘッダー更新ボタンをクリック（MouseEvent 流入でも force: true として実行されること）
+      const refreshBtn = page.getByTestId("bookshelf-refresh-button");
+      const refreshProgress = page.getByTestId("bookshelf-refresh-progress");
+      await expect(refreshBtn).toBeEnabled();
+      await refreshBtn.click();
+
+      await expect(refreshProgress).toBeVisible();
+      await expect(refreshProgress).toHaveText("更新中 (0/1)...");
+      await expect(refreshBtn).toBeDisabled();
+
+      await expect
+        .poll(
+          async () =>
+            page.evaluate(
+              (url) =>
+                (
+                  window as Scn03VirtualClockWindow
+                ).__yommyWorkLatches?.getCallCount(url) ?? 0,
+              workUrl,
+            ),
+          { timeout: 10000 },
+        )
+        .toBe(1);
+
+      await page.evaluate((url) => {
+        (window as Scn03VirtualClockWindow).__yommyWorkLatches?.release(url);
+      }, workUrl);
+
+      await expect(refreshProgress).not.toBeVisible({ timeout: 15000 });
+      await expect(refreshBtn).toBeEnabled({ timeout: 15000 });
+
+      // 4. 新着全4話・NEWバッジ反映、last_checked_at 更新、および updated_at 保護を確認
+      await expect(card.getByTestId("novel-card-chapters")).toContainText(
+        "全 4 話",
+      );
+      await expect(card.getByTestId("novel-card-new-badge")).toHaveText("NEW");
+
+      const afterDb = await page.evaluate(async (id) => {
+        const novel =
+          await window.__yommyServices!.novelRepository.getNovelById(id);
+        return {
+          lastCheckedAt: novel?.lastCheckedAt ?? null,
+          updatedAt: novel?.updatedAt ?? null,
+          totalChapters: novel?.totalChapters ?? 0,
+        };
+      }, workId);
+
+      expect(afterDb.totalChapters).toBe(4);
+      expect(afterDb.lastCheckedAt).not.toBeNull();
+      expect(Date.parse(afterDb.lastCheckedAt!)).toBeGreaterThan(
+        Date.parse(seedTimes.fiveMinutesAgoIso),
+      );
+      expect(afterDb.updatedAt).toBe(seedTimes.twoHoursAgoIso);
+    } finally {
+      if (!page.isClosed()) {
+        await page.evaluate(() => {
+          (window as Scn03VirtualClockWindow).__yommyWorkLatches?.releaseAll();
+        });
+      }
+    }
+  });
+
+  test("リーダー画面（SCR-03）で最新話閲覧中に visibilitychange で1時間経過作品の自動更新確認が走り、読書位置・しおり・未操作保護を壊さず totalChapters が反映されその場から次の話へ進める (AC-BS-17, AC-RD-38)", async ({
+    page,
+  }) => {
+    const workUrl = "https://kakuyomu.jp/works/16817330658027210412";
+    const workId = "kakuyomu:16817330658027210412";
+
+    // 1. 作品を2話構成（第2話に複数ページの本文キャッシュ保存、bookmark=2話 進捗0.5、last_read_at=2時間前、last_checked_at=現在）でシード
+    const fixedLastReadAt = await page.evaluate(
+      async ({ url, id }) => {
+        const services = window.__yommyServices!;
+        const nowIso = new Date().toISOString();
+        const twoHoursAgoIso = new Date(
+          Date.now() - 2 * 3600 * 1000,
+        ).toISOString();
+
+        const res = await services.httpClient.getHtml({ url });
+        const parser = services.parserRegistry.requireParser(url);
+        const parsed = parser.parseNovelIndex(res.html, url);
+        await services.novelRepository.upsertNovelWithToc(
+          {
+            ...parsed,
+            chapters: parsed.chapters.slice(0, 2),
+          },
+          nowIso,
+        );
+
+        const ch2Res = await services.httpClient.getHtml({
+          url: parsed.chapters[1].url,
+        });
+        const parsedCh2 = parser.parseChapterContent(
+          ch2Res.html,
+          parsed.chapters[1].url,
+        );
+        const multiPageBodyHtml = `${parsedCh2.bodyHtml}\n${parsedCh2.bodyHtml}\n${parsedCh2.bodyHtml}`;
+        await services.chapterRepository.saveChapterBody(
+          id,
+          2,
+          {
+            ...parsedCh2,
+            title: parsed.chapters[1].title,
+            bodyHtml: multiPageBodyHtml,
+            byteSize: new TextEncoder().encode(multiPageBodyHtml).length,
+          },
+          nowIso,
+        );
+        await services.chapterRepository.markChapterRead(id, 1, true);
+        await services.chapterRepository.markChapterRead(id, 2, true);
+        await services.novelRepository.updateBookmark(id, 2, 0.5);
+        await services.databaseAdapter.execute(
+          "UPDATE novels SET last_read_at = ?, updated_at = ?, last_checked_at = ? WHERE id = ?",
+          [twoHoursAgoIso, twoHoursAgoIso, nowIso, id],
+        );
+        return twoHoursAgoIso;
+      },
+      { url: workUrl, id: workId },
+    );
+
+    // 2. 第2話（当時の最新話）をリーダー画面（SCR-03）で直接開く（起動時スキャンは1時間以内のため抑止）
+    await page.goto(`/novels/${encodeURIComponent(workId)}/chapters/2`);
+    await waitForServicesReady(page);
+
+    const readerView = page.getByTestId("reader-view");
+    await expect(readerView).toBeVisible();
+    await expect(readerView).toHaveAttribute(
+      "data-effective-paging-mode",
+      "paged",
+    );
+    await expect
+      .poll(
+        async () => Number(await readerView.getAttribute("data-total-pages")),
+        { timeout: 10000 },
+      )
+      .toBeGreaterThanOrEqual(3);
+
+    // 初期ページ復元と rAF レイアウト安定完了を待機
+    await readerView.evaluate(async () => {
+      if (document.fonts) {
+        await document.fonts.ready;
+      }
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() =>
+          requestAnimationFrame(() => setTimeout(resolve, 0)),
+        );
+      });
+    });
+
+    const initialCurrentPage = Number(
+      await readerView.getAttribute("data-current-page"),
+    );
+    expect(initialCurrentPage).toBeGreaterThanOrEqual(2);
+
+    // 更新前は第2話が最終話のため「次の話へ」が disabled であることを確認
+    await page.getByTestId("reader-bottom-touch-zone").click();
+    const nextChapterBtn = page.getByTestId("reader-next-chapter");
+    await expect(nextChapterBtn).toBeVisible();
+    await expect(nextChapterBtn).toBeDisabled();
+    // オーバーレイを閉じる（下部タッチゾーン再タップ）
+    await page.getByTestId("reader-bottom-touch-zone").click();
+    await expect(page.getByTestId("reader-bottom-overlay")).not.toHaveClass(
+      /translate-y-0/,
+    );
+
+    // 3. updateBookmark スパイと仮想時計・新着第3話 HTML レスポンスを設定
+    await installScn03VirtualClock(page);
+    await page.evaluate(async (id) => {
+      const services = window.__yommyServices!;
+      const win = window as Scn03VirtualClockWindow;
+      win.__yommyUpdateBookmarkCalls = 0;
+
+      const origUpdateBookmark = services.novelRepository.updateBookmark.bind(
+        services.novelRepository,
+      );
+      services.novelRepository.updateBookmark = async (
+        targetId,
+        chapterIndex,
+        progress,
+      ) => {
+        win.__yommyUpdateBookmarkCalls =
+          (win.__yommyUpdateBookmarkCalls ?? 0) + 1;
+        return origUpdateBookmark(targetId, chapterIndex, progress);
+      };
+
+      const chapters =
+        await services.chapterRepository.listChaptersByNovelId(id);
+      const client = services.httpClient as unknown as {
+        setResponse: (
+          pattern: RegExp | string,
+          response: {
+            status: number;
+            url: string;
+            headers: Record<string, string>;
+            html: string;
+          },
+        ) => void;
+      };
+      // 新着第3話（https://kakuyomu.jp/works/16817330658027210412/episodes/1177354054881162328）用本文を用意
+      const ch3Url =
+        "https://kakuyomu.jp/works/16817330658027210412/episodes/1177354054881162328";
+      client.setResponse(ch3Url, {
+        status: 200,
+        url: ch3Url,
+        headers: {},
+        html: `<!doctype html><html lang="ja"><head><meta charset="utf-8" /></head><body><header class="widget-episode-header"><h1 class="widget-episodeTitle">第2話 初めての魔法</h1></header><div class="widget-episodeBody js-episode-body"><p>裏更新からそのまま遷移できた新着第3話の本文です。</p></div></body></html>`,
+      });
+      void chapters;
+    }, workId);
+
+    // 4. 画面ロック（hidden）→ 61分経過して復帰（visible）を発火させ、全画面自動更新確認を起動
+    await triggerScn03VisibilityChange(page, "hidden");
+    await triggerScn03VisibilityChange(page, "visible", 61 * 60 * 1000);
+
+    await expect
+      .poll(
+        async () =>
+          page.evaluate(async (id) => {
+            const novel =
+              await window.__yommyServices!.novelRepository.getNovelById(id);
+            return novel?.totalChapters ?? 0;
+          }, workId),
+        { timeout: 15000 },
+      )
+      .toBe(4);
+
+    // 5. 読書位置（currentPage）・しおり・lastReadAt・未操作保護が維持され、競合モーダルが誤表示されないこと
+    await expect(page.getByTestId("bookmark-conflict-dialog")).toHaveCount(0);
+    await expect(readerView).toHaveAttribute(
+      "data-current-page",
+      String(initialCurrentPage),
+    );
+
+    const protectedState = await page.evaluate(async (id) => {
+      const win = window as Scn03VirtualClockWindow;
+      const novel =
+        await window.__yommyServices!.novelRepository.getNovelById(id);
+      return {
+        updateBookmarkCalls: win.__yommyUpdateBookmarkCalls ?? -1,
+        bookmarkChapterIndex: novel?.bookmarkChapterIndex ?? null,
+        bookmarkScrollProgress: novel?.bookmarkScrollProgress ?? -1,
+        lastReadAt: novel?.lastReadAt ?? null,
+        totalChapters: novel?.totalChapters ?? 0,
+      };
+    }, workId);
+
+    expect(protectedState).toEqual({
+      updateBookmarkCalls: 0,
+      bookmarkChapterIndex: 2,
+      bookmarkScrollProgress: 0.5,
+      lastReadAt: fixedLastReadAt,
+      totalChapters: 4,
+    });
+
+    // 6. その場で下部オーバーレイを開くと「次の話へ」が有効化されており、新着第3話へ遷移できること (AC-RD-38)
+    await page.getByTestId("reader-bottom-touch-zone").click();
+    await expect(nextChapterBtn).toBeEnabled();
+    await nextChapterBtn.click();
+
+    await expect(page).toHaveURL(
+      /\/novels\/kakuyomu(%3A|:)16817330658027210412\/chapters\/3$/,
+    );
+    await expect(page.getByTestId("reader-chapter-title")).toHaveText(
+      "第2話 初めての魔法",
+    );
+    await expect(readerView).toContainText(
+      "裏更新からそのまま遷移できた新着第3話の本文です。",
+    );
+  });
+
+  test("作品詳細画面（SCR-02）滞在中に裏の background_update が完了するとローディングスピナーなし・スクロール位置維持のまま最新目次・自動進行しおりがサイレント反映される (AC-ND-32)", async ({
+    page,
+  }) => {
+    const workUrl = "https://kakuyomu.jp/works/16817330658027210412";
+    const workId = "kakuyomu:16817330658027210412";
+
+    // 1. スクロール可能な15話構成でシードし、第15話末尾（progress = 1.0）にしおりを置く
+    await page.evaluate(
+      async ({ url, id }) => {
+        const services = window.__yommyServices!;
+        const nowIso = new Date().toISOString();
+
+        const makeHtml = (count: number) => {
+          const episodes = Array.from({ length: count }, (_, idx) => {
+            const epNum = idx + 1;
+            const epId = `168173306580272104${String(epNum).padStart(2, "0")}`;
+            return `<div class="widget-toc-episode"><a href="/works/16817330658027210412/episodes/${epId}"><span>第${epNum}話 エピソード${epNum}</span></a><time datetime="2026-01-01T10:00:00Z">2026年1月1日 10:00</time></div>`;
+          }).join("\n");
+          return `<!doctype html><html lang="ja"><head><meta charset="utf-8" /><title>境界迷宮と異界の魔術師 - カクヨム</title><link rel="canonical" href="${url}" /></head><body><header id="workHeader"><h1 id="workTitle"><a href="/works/16817330658027210412">境界迷宮と異界の魔術師</a></h1><h2 id="workAuthor-activityName"><a href="/users/onozaki">小野崎</a></h2></header><div id="introduction">異世界に召喚された少年の冒険譚。</div><div class="widget-toc-main"><div class="widget-toc-items">${episodes}</div></div></body></html>`;
+        };
+
+        const parser = services.parserRegistry.requireParser(url);
+        const parsed15 = parser.parseNovelIndex(makeHtml(15), url);
+        await services.novelRepository.upsertNovelWithToc(parsed15, nowIso);
+        await services.chapterRepository.markChapterRead(id, 15, true);
+        await services.novelRepository.updateBookmark(id, 15, 1.0);
+      },
+      { url: workUrl, id: workId },
+    );
+
+    // 2. 作品詳細画面（SCR-02）を開き、目次リストをスクロール位置へ移動
+    await page.goto(`/novels/${encodeURIComponent(workId)}`);
+    await waitForServicesReady(page);
+
+    const episodeItems = page.getByTestId("episode-item");
+    await expect(episodeItems).toHaveCount(15);
+    await expect(page.getByTestId("detail-resume-button")).toHaveText(
+      "続きから読む（第15話）",
+    );
+
+    const listContainer = page.getByTestId("episode-list-container");
+    await expect
+      .poll(
+        async () =>
+          listContainer.evaluate((el) => el.scrollHeight - el.clientHeight),
+        { timeout: 10000 },
+      )
+      .toBeGreaterThan(50);
+
+    const savedScrollTop = await listContainer.evaluate((el) => {
+      el.scrollTop = 100;
+      return el.scrollTop;
+    });
+    expect(savedScrollTop).toBeGreaterThan(0);
+
+    // 3. page.goto 後の httpClient に対して次回更新確認レスポンス（17話）を設定し、スピナー非出現監視＋仮想時計を設定
+    await installScn03VirtualClock(page);
+    await page.evaluate((url) => {
+      const services = window.__yommyServices!;
+      const makeHtml = (count: number) => {
+        const episodes = Array.from({ length: count }, (_, idx) => {
+          const epNum = idx + 1;
+          const epId = `168173306580272104${String(epNum).padStart(2, "0")}`;
+          return `<div class="widget-toc-episode"><a href="/works/16817330658027210412/episodes/${epId}"><span>第${epNum}話 エピソード${epNum}</span></a><time datetime="2026-01-01T10:00:00Z">2026年1月1日 10:00</time></div>`;
+        }).join("\n");
+        return `<!doctype html><html lang="ja"><head><meta charset="utf-8" /><title>境界迷宮と異界の魔術師 - カクヨム</title><link rel="canonical" href="${url}" /></head><body><header id="workHeader"><h1 id="workTitle"><a href="/works/16817330658027210412">境界迷宮と異界の魔術師</a></h1><h2 id="workAuthor-activityName"><a href="/users/onozaki">小野崎</a></h2></header><div id="introduction">異世界に召喚された少年の冒険譚。</div><div class="widget-toc-main"><div class="widget-toc-items">${episodes}</div></div></body></html>`;
+      };
+      const client = services.httpClient as unknown as {
+        setResponse: (
+          pattern: string,
+          response: {
+            status: number;
+            url: string;
+            headers: Record<string, string>;
+            html: string;
+          },
+        ) => void;
+      };
+      client.setResponse(url, {
+        status: 200,
+        url,
+        headers: {},
+        html: makeHtml(17),
+      });
+
+      const win = window as Scn03VirtualClockWindow;
+      win.__yommyLoadingSpinnerObserved = false;
+      const root = document.querySelector('[data-testid="novel-detail-page"]');
+      if (root) {
+        const observer = new MutationObserver(() => {
+          if (document.querySelector('[data-testid="novel-detail-loading"]')) {
+            win.__yommyLoadingSpinnerObserved = true;
+          }
+        });
+        observer.observe(root, { childList: true, subtree: true });
+      }
+    }, workUrl);
+
+    await triggerScn03VisibilityChange(page, "hidden");
+    await triggerScn03VisibilityChange(page, "visible", 61 * 60 * 1000);
+
+    // 4. 17話へのサイレント更新、しおり自動進行（第16話）、スクロール位置維持、hasNewUpdate 解除を検証
+    await expect(episodeItems).toHaveCount(17, { timeout: 15000 });
+    await expect(page.getByTestId("detail-resume-button")).toHaveText(
+      "続きから読む（第16話）",
+    );
+    await expect(
+      episodeItems.nth(15).getByTestId("episode-bookmark-badge"),
+    ).toBeVisible();
+    await expect(
+      episodeItems.nth(15).getByTestId("episode-read-badge"),
+    ).toHaveCount(0);
+
+    const afterState = await page.evaluate(async (id) => {
+      const win = window as Scn03VirtualClockWindow;
+      const container = document.querySelector(
+        '[data-testid="episode-list-container"]',
+      );
+      const novel =
+        await window.__yommyServices!.novelRepository.getNovelById(id);
+      return {
+        loadingSpinnerObserved: win.__yommyLoadingSpinnerObserved ?? true,
+        scrollTop: container ? container.scrollTop : -1,
+        hasNewUpdate: novel?.hasNewUpdate ?? true,
+        bookmarkChapterIndex: novel?.bookmarkChapterIndex ?? null,
+      };
+    }, workId);
+
+    expect(afterState.loadingSpinnerObserved).toBe(false);
+    expect(Math.abs(afterState.scrollTop - savedScrollTop)).toBeLessThanOrEqual(
+      2,
+    );
+    expect(afterState.hasNewUpdate).toBe(false);
+    expect(afterState.bookmarkChapterIndex).toBe(16);
+  });
+});

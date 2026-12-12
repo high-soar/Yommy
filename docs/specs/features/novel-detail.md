@@ -2,8 +2,8 @@
 type: spec-feature
 title: "作品詳細・目次画面仕様書（SCR-02: Novel Detail & TOC）"
 description: 登録済み作品のヘッダー情報・あらすじ表示、お気に入り（★）登録・解除、章見出し付きエピソード一覧（キャッシュ済み・既読・しおり状態）、目次更新（再取得）、作品削除、およびリーダー画面への閲覧遷移を提供する作品詳細・目次画面（SCR-02）の正本仕様。
-status: "Review (#395)"
-updated: "2026-12-12"
+status: "Approved"
+updated: "2026-12-13"
 tags:
   [
     novel-detail,
@@ -46,7 +46,7 @@ tags:
     ho-43,
   ]
 related_specs:
-  - docs/specs/changes/issue-395-background-update-check-queue.md
+  - docs/specs/changes/archive/issue-395-background-update-check-queue.md
   - docs/specs/changes/archive/issue-375-bookmark-advance-on-update.md
   - docs/specs/changes/archive/issue-344-priority-cache-scheduler.md
   - docs/specs/changes/archive/issue-342-cloud-sync-bookmark-protection.md

@@ -2,8 +2,8 @@
 type: spec-architecture
 title: 3層アーキテクチャと共通インターフェース契約（App 全体正本）
 description: Http/Bridge、Parser、Storage、Viewer/UIの3層分離構造、ディレクトリ規約、およびTypeScript基底インターフェース契約の正本。
-status: "Review (#395)"
-updated: "2026-12-12"
+status: "Approved"
+updated: "2026-12-13"
 tags:
   - architecture
   - parser
@@ -67,7 +67,7 @@ tags:
   - background-update
   - ho-43
 related_specs:
-  - docs/specs/changes/issue-395-background-update-check-queue.md
+  - docs/specs/changes/archive/issue-395-background-update-check-queue.md
   - docs/specs/changes/archive/issue-375-bookmark-advance-on-update.md
   - docs/specs/changes/archive/issue-371-version-release-automation.md
   - docs/specs/changes/archive/issue-344-priority-cache-scheduler.md
