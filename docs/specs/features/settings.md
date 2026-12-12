@@ -2,8 +2,8 @@
 type: spec-feature
 title: "設定画面仕様書（SCR-05: Settings）"
 description: 小説リーダーの組版設定（縦書き/横書き、ページ送りモード、4カラーテーマ、文字サイズ、行間、フォント種別、画面余白、ハードウェア音量キー送り）の一括カスタマイズ・永続化、ルビ・傍点を含むサンプル文章プレビュー、Google Drive クラウド同期連携、ストレージ・本文キャッシュ管理、および下部タブ・OSバックキー連携を提供する設定画面（SCR-05）の正本仕様。
-status: "Approved"
-updated: "2026-11-20"
+status: "Review (#395)"
+updated: "2026-12-12"
 tags:
   [
     settings,
@@ -18,6 +18,7 @@ tags:
     cache-management,
     cache-scheduler,
     priority-queue,
+    update-check,
     download-queue,
     capacity-visualization,
     paging,
@@ -37,8 +38,10 @@ tags:
     semver,
     release-automation,
     ho-40,
+    ho-43,
   ]
 related_specs:
+  - docs/specs/changes/issue-395-background-update-check-queue.md
   - docs/specs/changes/archive/issue-371-version-release-automation.md
   - docs/specs/changes/archive/issue-344-priority-cache-scheduler.md
   - docs/specs/changes/archive/issue-304-v1-release-readiness.md
@@ -479,7 +482,7 @@ export interface UseStorageCacheResult {
    - `syncEngine?.subscribePullCompleted` を購読し、自動 Pull / 手動同期で `result.pulled === true`（Tombstone 作品削除・差分取り込み等）となった際に `refreshSummary({ silent: true })`（`isLoading` を `true` に切り替えず既存表示を維持）を実行してキャッシュ容量サマリーを自動再集計する。
 2. **全体一括キャッシュ削除（`clearCache`、`v1.2` Issue #344 `CacheScheduler` 停止連携）**:
    - `isClearing = true`, `error = null`, `notice = null` を設定する（多重実行防止ガード `isClearingRef` ＋ アンマウント時状態更新抑止 `isMountedRef`）。
-   - **バックグラウンドタスクの先行停止**: `ServiceProvider` から `cacheScheduler` が注入されている場合、本文削除実行直前に `await cacheScheduler.cancelAllTasks({ clearQueue: !options.onlyRead })` を呼び出し、バックグラウンドで動作中のすべての作品の一括キャッシュ（`low`）・先読み（`medium`）タスクを安全に中断・書き込み完了待機する（削除直後に実行中タスクが `saveChapterBody` を書き戻すレースコンディションを防止。なお `options.onlyRead === true` 時は `clearQueue: false` により未読 `'pending'`/`'failed'` キュー行を保持する `R1-18`）。**`await` 完了後に `isMountedRef.current` を確認し、アンマウント済みの場合は後続 State 更新を行わず終了する（`v1.1 Kaizen` 準拠）。**
+   - **バックグラウンドタスクの先行停止**: `ServiceProvider` から `cacheScheduler` が注入されている場合、本文削除実行直前に `await cacheScheduler.cancelAllTasks({ clearQueue: !options.onlyRead })` を呼び出し、バックグラウンドで動作中のすべての作品の一括キャッシュ（`low`）・作品更新確認（`update`）・先読み（`medium`）・単体目次更新（`high`、`refreshNovelIndex`）タスクを安全に中断・書き込み完了待機する（削除直後に実行中タスクが `saveChapterBody` 等を書き戻すレースコンディションを防止。なお `options.onlyRead === true` 時は `clearQueue: false` により未読 `'pending'`/`'failed'` キュー行を保持する `R1-18`）。**`await` 完了後に `isMountedRef.current` を確認し、アンマウント済みの場合は後続 State 更新を行わず終了する（`v1.1 Kaizen` 準拠）。**
    - `deletedCount = await chapterRepository.deleteAllCachedBodies(options)` を実行する（終了後も `isMountedRef.current` 確認のもとで後続処理へ進む）。
      - `options.onlyRead === true`: 全作品を対象に既読話（`is_read = 1`）のみ本文キャッシュおよび対応する `download_queue` レコードを破棄（`v0.9` Issue #268）。
      - `options.onlyRead === false`: 全作品の全エピソード本文キャッシュおよび全 `download_queue` レコードを一括破棄（`v0.9` Issue #268）。
@@ -509,7 +512,7 @@ export interface UseStorageCacheResult {
 | **`AC-ST-13`** | ページ送りモード切替と永続化                                | ページ送りモードセレクター（`paging-mode-select`）で「ページめくり（縦書き時）」「連続スクロール」の2択を切り替えられ、横書き（`horizontal-tb`）選択時はセレクターが `disabled` となり注記（`paging-mode-note`）が表示されること。選択結果は `reader_settings` テーブルへ永続化され、リロード後およびリーダー画面（`SCR-03`）でも設定が維持・反映されること。                                                                                                                                                                                                                                                                               | `SYS-REQ-11`                                   |
 | **`AC-ST-14`** | ストレージ・キャッシュ管理セクション表示                    | 設定画面に「ストレージ・キャッシュ管理」セクション（`data-testid="storage-cache-section"`）が配置され、アプリ全体の合計キャッシュ話数および合計容量（`data-testid="storage-cache-summary"`）が `formatByteSize` 規約に従って正確にフォーマット表示されること。                                                                                                                                                                                                                                                                                                                                                                              | `SYS-REQ-05` / `TR-01`                         |
 | **`AC-ST-15`** | 一括削除起動ボタンと確認ダイアログ                          | 一括削除起動ボタン（`data-testid="open-global-clear-cache-dialog-button"`）から一括削除確認ダイアログ（`data-testid="global-clear-cache-dialog"`）が開き、「既読話の本文キャッシュのみ削除」（`data-testid="confirm-global-clear-read-cache-button"`）または「すべての本文キャッシュを削除」（`data-testid="confirm-global-clear-all-cache-button"`）を選択できること。また、合計キャッシュ話数が 0 または処理中はボタンが disabled となること。                                                                                                                                                                                            | `SYS-REQ-05` / `TR-20`                         |
-| **`AC-ST-16`** | 一括キャッシュ削除の即時反映・スケジューラ停止と安全性      | 一括削除実行時、事前に `cacheScheduler.cancelAllTasks({ clearQueue: !onlyRead })` により動作中のバックグラウンド一括キャッシュ・先読みタスクが安全に停止された上で（既読のみ削除時は未読キューを保持）、全登録作品の対象話本文キャッシュおよび対応する `download_queue` レコードが削除され、作品登録・目次・既読状態・しおりは保持された状態で、合計キャッシュ話数・合計容量表示が即時再計算されて更新され、完了通知（`data-testid="storage-cache-notice"`）が表示されること。                                                                                                                                                              | `SYS-REQ-05` / `TR-20`, `SCN-04`               |
+| **`AC-ST-16`** | 一括キャッシュ削除の即時反映・スケジューラ停止と安全性      | 一括削除実行時、事前に `cacheScheduler.cancelAllTasks({ clearQueue: !onlyRead })` により動作中のバックグラウンド一括キャッシュ（`low`）・作品更新確認（`update`）・先読み（`medium`）・単体目次更新（`high`）タスクが安全に停止された上で（既読のみ削除時は未読キューを保持）、全登録作品の対象話本文キャッシュおよび対応する `download_queue` レコードが削除され、作品登録・目次・既読状態・しおりは保持された状態で、合計キャッシュ話数・合計容量表示が即時再計算されて更新され、完了通知（`data-testid="storage-cache-notice"`）が表示されること。                                                                                       | `SYS-REQ-05` / `TR-20`, `SCN-04`               |
 | **`AC-ST-17`** | フォント種別切替と永続化（v0.5 Issue #169）                 | フォント種別セレクター（`font-family-select`）で 5 種（UD明朝 / 明朝体 / UDゴシック / ゴシック体 / 教科書体 Klee）から選択でき、プレビュー枠のフォントスタックおよび `reader_settings` へ即時反映・永続化され、リロード後およびリーダー画面（`SCR-03`）でも設定が維持・反映されること。                                                                                                                                                                                                                                                                                                                                                     | `SYS-REQ-09`                                   |
 | **`AC-ST-18`** | 画面余白ステッパー境界制御と永続化（v0.5 Issue #169）       | 画面余白（`8〜48px`、`±4px` 刻み、初期値 `20px`）の `−` / `＋` ボタン（`page-margin-decrease` / `page-margin-increase`）で値が変更でき、上限（`48px`）・下限（`8px`）で各ボタンが `disabled` となり、プレビュー枠のパディングおよび `reader_settings` へ即時反映・永続化され、リロード後およびリーダー画面（`SCR-03`）でも設定が維持・反映されること。                                                                                                                                                                                                                                                                                      | `SYS-REQ-09`                                   |
 | **`AC-ST-19`** | 音量キー送りトグル設定と永続化（v0.6 Issue #203）           | 設定画面（`SCR-05`）の「表示・組版設定」セクションに「音量キーでページ送り」ON/OFF トグル（`data-testid="toggle-volume-key-paging"`, `aria-pressed={enableVolumeKeyPaging}`、初期値 `false`）が表示され、タップで ON/OFF 切替でき、`reader_settings` へ永続化されること。保存失敗時は直前の値へロールバックされ、エラー警告（`settings-error-alert`）が表示されること。                                                                                                                                                                                                                                                                     | `SYS-REQ-11` / `SCR-05`                        |
@@ -523,6 +526,6 @@ export interface UseStorageCacheResult {
 
 - **`SCN-01`（`test/it/scenarios/scn01-poc-vertical-reader.spec.ts`）**: 組版設定（縦書き/横書き、ページ送りモード、フォント種別 5 種、画面余白 8〜48px 等）の変更・永続化とリーダー画面への動的反映、OS バックキーによる直前画面復帰（`TR-12`, `AC-ST-01`〜`07`, `13`, `17`, `18`）、および画面最下部でのアプリバージョン表示（`settings-version-footer` の `package.json` 連動 `Yommy v{version}` 表示、`AC-ST-20`）。
 - **`SCN-02`（`test/it/scenarios/scn02-search-ranking-discovery.spec.ts`）**: 下部タブバーからの設定画面（`/settings`）遷移と、OS バックキーによる本棚画面（`/`）への論理復帰（`TR-01`, `TR-12`, `AC-ST-06`）。
-- **`SCN-04`（`test/it/scenarios/scn04-prefetch-and-cache.spec.ts`）**: ストレージ・キャッシュ管理セクションにおける全体キャッシュ容量表示と本文キャッシュ一括削除（バックグラウンド一括キャッシュ実行中の `CacheScheduler.cancelAllTasks()` 安全停止連携・既読のみ／全話、`TR-20`, `AC-ST-14`〜`16`）。
+- **`SCN-04`（`test/it/scenarios/scn04-prefetch-and-cache.spec.ts`）**: ストレージ・キャッシュ管理セクションにおける全体キャッシュ容量表示と本文キャッシュ一括削除（バックグラウンド一括キャッシュ・作品更新確認 `update`・単体目次更新 `high`・先読み実行中の `CacheScheduler.cancelAllTasks()` 安全停止連携・既読のみ／全話、`TR-20`, `AC-ST-14`〜`16`）。
 - **`SCN-05`（`test/it/scenarios/scn05-cloud-sync.spec.ts`）**: Google Drive クラウド同期セクションでのアカウント連携・手動即時同期・連携解除（`AC-ST-08`〜`12`）。
 - **`SCN-06`（`test/it/scenarios/scn06-volume-key-paging.spec.ts`）**: 「音量キーでページ送り」ON/OFF トグル切替・永続化とリーダー画面での音量キーページ送り・スクロール送り・端 2 段階遷移連携（`AC-ST-19`, `AC-RD-26`, `AC-RD-27`）。
