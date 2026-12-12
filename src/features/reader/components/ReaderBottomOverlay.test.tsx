@@ -15,7 +15,9 @@ const {
   SearchTabActive,
   RankingTabActive,
   SettingsTabActive,
+  PagedFirstPage,
   PagedWithSeekbar,
+  PagedLastPage,
   PagedSinglePage,
   PagedLoading,
   ScrollMode,
@@ -188,10 +190,46 @@ describe("ReaderBottomOverlay", () => {
       expect(settingsTab).toHaveAttribute("aria-selected", "true");
     });
 
-    it("PagedWithSeekbar ストーリーでページシークバー領域・RTLスライダー・ページラベルが表示されること (AC-RD-25)", () => {
+    it("PagedFirstPage ストーリーで1ページ目（0%・右端起点）の既読領域とRTLスライダーが表示されること (AC-RD-37)", () => {
+      render(<PagedFirstPage />);
+      const seekbarSection = screen.getByTestId("reader-page-seekbar-section");
+      expect(seekbarSection).toBeInTheDocument();
+
+      const trackWrapper = screen.getByTestId(
+        "reader-page-seekbar-track-wrapper",
+      );
+      expect(trackWrapper).not.toHaveClass("opacity-40");
+
+      const fill = screen.getByTestId("reader-page-seekbar-fill");
+      expect(fill).toHaveAttribute("data-progress", "0");
+      expect(fill.style.width).toBe("0%");
+
+      const seekbar = screen.getByTestId("reader-page-seekbar");
+      expect(seekbar).toHaveAttribute("dir", "rtl");
+      expect(seekbar).toHaveAttribute("min", "1");
+      expect(seekbar).toHaveAttribute("max", "5");
+      expect(seekbar).toHaveValue("1");
+      expect(seekbar).toHaveAttribute("aria-valuetext", "1 / 5 ページ");
+      expect(seekbar).not.toBeDisabled();
+
+      expect(screen.getByTestId("reader-page-seekbar-label")).toHaveTextContent(
+        "1 / 5 ページ",
+      );
+    });
+
+    it("PagedWithSeekbar ストーリーでページシークバー領域・RTLスライダー・ページラベルが表示されること (AC-RD-25, AC-RD-37)", () => {
       render(<PagedWithSeekbar />);
       const seekbarSection = screen.getByTestId("reader-page-seekbar-section");
       expect(seekbarSection).toBeInTheDocument();
+
+      const trackWrapper = screen.getByTestId(
+        "reader-page-seekbar-track-wrapper",
+      );
+      expect(trackWrapper).not.toHaveClass("opacity-40");
+
+      const fill = screen.getByTestId("reader-page-seekbar-fill");
+      expect(fill).toHaveAttribute("data-progress", "25");
+      expect(fill.style.width).toBe("25%");
 
       const seekbar = screen.getByTestId("reader-page-seekbar");
       expect(seekbar).toBeInTheDocument();
@@ -207,10 +245,46 @@ describe("ReaderBottomOverlay", () => {
       expect(label).toHaveTextContent("2 / 5 ページ");
     });
 
-    it("PagedSinglePage ストーリーで単一ページ（totalPages=1）時にシークバーが無効化されること (AC-RD-25)", () => {
+    it("PagedLastPage ストーリーで最終ページ（100%・左端到達）の既読領域とRTLスライダーが表示されること (AC-RD-37)", () => {
+      render(<PagedLastPage />);
+      const seekbarSection = screen.getByTestId("reader-page-seekbar-section");
+      expect(seekbarSection).toBeInTheDocument();
+
+      const trackWrapper = screen.getByTestId(
+        "reader-page-seekbar-track-wrapper",
+      );
+      expect(trackWrapper).not.toHaveClass("opacity-40");
+
+      const fill = screen.getByTestId("reader-page-seekbar-fill");
+      expect(fill).toHaveAttribute("data-progress", "100");
+      expect(fill.style.width).toBe("100%");
+
+      const seekbar = screen.getByTestId("reader-page-seekbar");
+      expect(seekbar).toHaveAttribute("dir", "rtl");
+      expect(seekbar).toHaveAttribute("min", "1");
+      expect(seekbar).toHaveAttribute("max", "5");
+      expect(seekbar).toHaveValue("5");
+      expect(seekbar).toHaveAttribute("aria-valuetext", "5 / 5 ページ");
+      expect(seekbar).not.toBeDisabled();
+
+      expect(screen.getByTestId("reader-page-seekbar-label")).toHaveTextContent(
+        "5 / 5 ページ",
+      );
+    });
+
+    it("PagedSinglePage ストーリーで単一ページ（totalPages=1）時にシークバーが無効化・全体半透明となること (AC-RD-25, AC-RD-37)", () => {
       render(<PagedSinglePage />);
       const seekbarSection = screen.getByTestId("reader-page-seekbar-section");
       expect(seekbarSection).toBeInTheDocument();
+
+      const trackWrapper = screen.getByTestId(
+        "reader-page-seekbar-track-wrapper",
+      );
+      expect(trackWrapper).toHaveClass("opacity-40");
+
+      const fill = screen.getByTestId("reader-page-seekbar-fill");
+      expect(fill).toHaveAttribute("data-progress", "0");
+      expect(fill.style.width).toBe("0%");
 
       const seekbar = screen.getByTestId("reader-page-seekbar");
       expect(seekbar).toBeInTheDocument();
@@ -224,13 +298,22 @@ describe("ReaderBottomOverlay", () => {
       expect(label).toHaveTextContent("1 / 1 ページ");
     });
 
-    it("PagedLoading ストーリーで通信中にシークバー無効化と ReaderChapterNav への isLoading=true 伝達がされること (AC-RD-25)", () => {
+    it("PagedLoading ストーリーで通信中にシークバー無効化・塗り保持半透明と ReaderChapterNav への isLoading=true 伝達がされること (AC-RD-25, AC-RD-37)", () => {
       const navSpy = vi
         .spyOn(ReaderChapterNavModule, "ReaderChapterNav")
         .mockImplementation(() => null);
       render(<PagedLoading />);
       const seekbarSection = screen.getByTestId("reader-page-seekbar-section");
       expect(seekbarSection).toBeInTheDocument();
+
+      const trackWrapper = screen.getByTestId(
+        "reader-page-seekbar-track-wrapper",
+      );
+      expect(trackWrapper).toHaveClass("opacity-40");
+
+      const fill = screen.getByTestId("reader-page-seekbar-fill");
+      expect(fill).toHaveAttribute("data-progress", "25");
+      expect(fill.style.width).toBe("25%");
 
       const seekbar = screen.getByTestId("reader-page-seekbar");
       expect(seekbar).toBeInTheDocument();
@@ -438,6 +521,281 @@ describe("ReaderBottomOverlay", () => {
 
       const label = screen.getByTestId("reader-page-seekbar-label");
       expect(label).toHaveTextContent("1 / 1 ページ");
+    });
+  });
+
+  describe("RTL ページシークバーの既読領域塗りつぶしと視認性・操作性改善（AC-RD-37）", () => {
+    it("DOM 親子階層（track の子要素に fill がネスト）および各要素の属性・Tailwind クラス契約を満たし、通常有効時に重複半透明が付かないこと (AC-RD-37)", () => {
+      const onPageChange = vi.fn();
+      render(
+        <ReaderBottomOverlay
+          isOpen={true}
+          chapterIndex={2}
+          totalChapters={5}
+          isLoading={false}
+          effectivePagingMode="paged"
+          currentPage={2}
+          totalPages={5}
+          onPrevChapter={vi.fn()}
+          onNextChapter={vi.fn()}
+          onPageChange={onPageChange}
+        />,
+      );
+
+      const trackWrapper = screen.getByTestId(
+        "reader-page-seekbar-track-wrapper",
+      );
+      expect(trackWrapper).toHaveClass(
+        "relative",
+        "flex",
+        "items-center",
+        "h-6",
+        "w-full",
+      );
+      expect(trackWrapper).not.toHaveClass("opacity-40");
+
+      const track = screen.getByTestId("reader-page-seekbar-track");
+      expect(track.parentElement).toBe(trackWrapper);
+      expect(track).toHaveAttribute("aria-hidden", "true");
+      expect(track).toHaveClass(
+        "pointer-events-none",
+        "absolute",
+        "inset-x-0",
+        "top-1/2",
+        "-translate-y-1/2",
+        "h-1.5",
+        "rounded-full",
+        "bg-zinc-200",
+        "dark:bg-zinc-700",
+        "overflow-hidden",
+      );
+
+      const fill = screen.getByTestId("reader-page-seekbar-fill");
+      expect(fill.parentElement).toBe(track);
+      expect(fill).toHaveClass(
+        "absolute",
+        "right-0",
+        "top-0",
+        "bottom-0",
+        "rounded-full",
+        "bg-emerald-600",
+        "dark:bg-emerald-500",
+      );
+      expect(fill).toHaveAttribute("data-progress", "25");
+      expect(fill.style.width).toBe("25%");
+
+      const seekbar = screen.getByTestId("reader-page-seekbar");
+      expect(seekbar.parentElement).toBe(trackWrapper);
+      expect(seekbar).toHaveAttribute("dir", "rtl");
+      expect(seekbar).toHaveAttribute("aria-label", "ページ位置シークバー");
+      expect(seekbar).toHaveAttribute("aria-valuetext", "2 / 5 ページ");
+      expect(seekbar).toHaveClass(
+        "reader-seekbar-input",
+        "relative",
+        "z-10",
+        "w-full",
+        "h-6",
+        "m-0",
+        "bg-transparent",
+        "appearance-none",
+        "cursor-pointer",
+        "disabled:cursor-not-allowed",
+        "focus:outline-none",
+      );
+      expect(seekbar).not.toHaveClass("disabled:opacity-40");
+      expect(seekbar).not.toBeDisabled();
+
+      fireEvent.change(seekbar, { target: { value: "4" } });
+      expect(onPageChange).toHaveBeenCalledTimes(1);
+      expect(onPageChange).toHaveBeenCalledWith(4);
+    });
+
+    it("既読領域塗りつぶし率が 1/5 (0%), 2/5 (25%), 5/5 (100%) で正確に算出されること (AC-RD-37)", () => {
+      const { rerender } = render(
+        <ReaderBottomOverlay
+          isOpen={true}
+          chapterIndex={1}
+          totalChapters={5}
+          effectivePagingMode="paged"
+          currentPage={1}
+          totalPages={5}
+          onPrevChapter={vi.fn()}
+          onNextChapter={vi.fn()}
+        />,
+      );
+
+      let fill = screen.getByTestId("reader-page-seekbar-fill");
+      expect(fill).toHaveAttribute("data-progress", "0");
+      expect(fill.style.width).toBe("0%");
+      expect(screen.getByTestId("reader-page-seekbar")).toHaveAttribute(
+        "aria-valuetext",
+        "1 / 5 ページ",
+      );
+
+      rerender(
+        <ReaderBottomOverlay
+          isOpen={true}
+          chapterIndex={1}
+          totalChapters={5}
+          effectivePagingMode="paged"
+          currentPage={2}
+          totalPages={5}
+          onPrevChapter={vi.fn()}
+          onNextChapter={vi.fn()}
+        />,
+      );
+
+      fill = screen.getByTestId("reader-page-seekbar-fill");
+      expect(fill).toHaveAttribute("data-progress", "25");
+      expect(fill.style.width).toBe("25%");
+      expect(screen.getByTestId("reader-page-seekbar")).toHaveAttribute(
+        "aria-valuetext",
+        "2 / 5 ページ",
+      );
+
+      rerender(
+        <ReaderBottomOverlay
+          isOpen={true}
+          chapterIndex={1}
+          totalChapters={5}
+          effectivePagingMode="paged"
+          currentPage={5}
+          totalPages={5}
+          onPrevChapter={vi.fn()}
+          onNextChapter={vi.fn()}
+        />,
+      );
+
+      fill = screen.getByTestId("reader-page-seekbar-fill");
+      expect(fill).toHaveAttribute("data-progress", "100");
+      expect(fill.style.width).toBe("100%");
+      expect(screen.getByTestId("reader-page-seekbar")).toHaveAttribute(
+        "aria-valuetext",
+        "5 / 5 ページ",
+      );
+    });
+
+    it("単一ページ（totalPages=1 および 0）時は塗りつぶし 0%・disabled・track-wrapper に opacity-40 が適用されること (AC-RD-37)", () => {
+      const { rerender } = render(
+        <ReaderBottomOverlay
+          isOpen={true}
+          chapterIndex={1}
+          totalChapters={5}
+          isLoading={false}
+          effectivePagingMode="paged"
+          currentPage={1}
+          totalPages={1}
+          onPrevChapter={vi.fn()}
+          onNextChapter={vi.fn()}
+        />,
+      );
+
+      expect(screen.getByTestId("reader-page-seekbar-fill")).toHaveAttribute(
+        "data-progress",
+        "0",
+      );
+      expect(screen.getByTestId("reader-page-seekbar-fill").style.width).toBe(
+        "0%",
+      );
+      expect(screen.getByTestId("reader-page-seekbar")).toBeDisabled();
+      expect(screen.getByTestId("reader-page-seekbar")).not.toHaveClass(
+        "disabled:opacity-40",
+      );
+      expect(
+        screen.getByTestId("reader-page-seekbar-track-wrapper"),
+      ).toHaveClass("opacity-40");
+
+      rerender(
+        <ReaderBottomOverlay
+          isOpen={true}
+          chapterIndex={1}
+          totalChapters={5}
+          isLoading={false}
+          effectivePagingMode="paged"
+          currentPage={1}
+          totalPages={0}
+          onPrevChapter={vi.fn()}
+          onNextChapter={vi.fn()}
+        />,
+      );
+
+      expect(screen.getByTestId("reader-page-seekbar-fill")).toHaveAttribute(
+        "data-progress",
+        "0",
+      );
+      expect(screen.getByTestId("reader-page-seekbar-fill").style.width).toBe(
+        "0%",
+      );
+      expect(screen.getByTestId("reader-page-seekbar")).toBeDisabled();
+      expect(
+        screen.getByTestId("reader-page-seekbar-track-wrapper"),
+      ).toHaveClass("opacity-40");
+    });
+
+    it("通信中（isLoading=true かつ 2/5 ページ）時は現在ページの塗り幅 25% を保持したまま disabled と全体半透明（opacity-40）が適用されること (AC-RD-37)", () => {
+      render(
+        <ReaderBottomOverlay
+          isOpen={true}
+          chapterIndex={1}
+          totalChapters={5}
+          isLoading={true}
+          effectivePagingMode="paged"
+          currentPage={2}
+          totalPages={5}
+          onPrevChapter={vi.fn()}
+          onNextChapter={vi.fn()}
+        />,
+      );
+
+      const fill = screen.getByTestId("reader-page-seekbar-fill");
+      expect(fill).toHaveAttribute("data-progress", "25");
+      expect(fill.style.width).toBe("25%");
+
+      const seekbar = screen.getByTestId("reader-page-seekbar");
+      expect(seekbar).toBeDisabled();
+      expect(seekbar).not.toHaveClass("disabled:opacity-40");
+
+      expect(
+        screen.getByTestId("reader-page-seekbar-track-wrapper"),
+      ).toHaveClass("opacity-40");
+    });
+
+    it("範囲外ページ（currentPage=0 および currentPage=10 / totalPages=5）が 0% と 100% にクランプされること (AC-RD-37)", () => {
+      const { rerender } = render(
+        <ReaderBottomOverlay
+          isOpen={true}
+          chapterIndex={1}
+          totalChapters={5}
+          effectivePagingMode="paged"
+          currentPage={0}
+          totalPages={5}
+          onPrevChapter={vi.fn()}
+          onNextChapter={vi.fn()}
+        />,
+      );
+
+      let fill = screen.getByTestId("reader-page-seekbar-fill");
+      expect(fill).toHaveAttribute("data-progress", "0");
+      expect(fill.style.width).toBe("0%");
+      expect(screen.getByTestId("reader-page-seekbar")).not.toBeDisabled();
+
+      rerender(
+        <ReaderBottomOverlay
+          isOpen={true}
+          chapterIndex={1}
+          totalChapters={5}
+          effectivePagingMode="paged"
+          currentPage={10}
+          totalPages={5}
+          onPrevChapter={vi.fn()}
+          onNextChapter={vi.fn()}
+        />,
+      );
+
+      fill = screen.getByTestId("reader-page-seekbar-fill");
+      expect(fill).toHaveAttribute("data-progress", "100");
+      expect(fill.style.width).toBe("100%");
+      expect(screen.getByTestId("reader-page-seekbar")).not.toBeDisabled();
     });
   });
 
