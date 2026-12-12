@@ -431,9 +431,16 @@ test.describe("SCN-01: 小説リーダー縦貫通・組版設定・前後話遷
     await expect(topOverlay).toHaveClass(/translate-y-0/);
     await expect(overlay).toHaveClass(/translate-y-0/);
 
-    // 縦書きページめくり時の RTL ページシークバーの検証（AC-RD-25）
+    // 縦書きページめくり時の RTL ページシークバーおよび既読領域塗りつぶしの検証（AC-RD-25, AC-RD-37）
     const seekbarSection = page.getByTestId("reader-page-seekbar-section");
     await expect(seekbarSection).toBeVisible();
+    const seekbarTrack = page.getByTestId("reader-page-seekbar-track");
+    await expect(seekbarTrack).toBeVisible();
+    const seekbarFill = page.getByTestId("reader-page-seekbar-fill");
+    // width: 0% 時は Playwright 上で isVisible() === false となるため toBeAttached() で存在確認する
+    await expect(seekbarFill).toBeAttached();
+    await expect(seekbarFill).toHaveAttribute("data-progress", "0");
+    await expect(seekbarFill).toHaveAttribute("style", /width:\s*0%/);
     const seekbar = page.getByTestId("reader-page-seekbar");
     await expect(seekbar).toBeVisible();
     await expect(seekbar).toHaveAttribute("dir", "rtl");
@@ -443,21 +450,51 @@ test.describe("SCN-01: 小説リーダー縦貫通・組版設定・前後話遷
     const seekbarLabel = page.getByTestId("reader-page-seekbar-label");
     await expect(seekbarLabel).toHaveText(`1 / ${totalPagesStr} ページ`);
 
-    // シークバー操作によるページ移動とオーバーレイ展開維持の検証（AC-RD-25）
+    // シークバー操作による2ページ目への移動・既読塗りつぶし連動・オーバーレイ展開維持の検証（AC-RD-25, AC-RD-37）
     await seekbar.fill("2");
     await seekbar.dispatchEvent("change");
     await expect(readerView).toHaveAttribute("data-current-page", "2");
     await expect(pageIndicator).toHaveText(`2 / ${totalPagesStr}`);
     await expect(seekbarLabel).toHaveText(`2 / ${totalPagesStr} ページ`);
+    await expect(seekbarFill).not.toHaveAttribute("data-progress", "0");
+    const page2Progress =
+      (await seekbarFill.getAttribute("data-progress")) ?? "";
+    expect(Number(page2Progress)).toBeGreaterThan(0);
+    await expect(seekbarFill).toHaveAttribute(
+      "style",
+      new RegExp(
+        `width:\\s*${page2Progress.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}%`,
+      ),
+    );
     await expect(topOverlay).toHaveClass(/translate-y-0/);
     await expect(overlay).toHaveClass(/translate-y-0/);
 
-    // シークバーを1ページ目に戻す
+    // シークバー操作による最終ページ移動・既読塗りつぶし 100% 連動の検証（AC-RD-37）
+    await seekbar.fill(totalPagesStr);
+    await seekbar.dispatchEvent("change");
+    await expect(readerView).toHaveAttribute(
+      "data-current-page",
+      totalPagesStr,
+    );
+    await expect(pageIndicator).toHaveText(
+      `${totalPagesStr} / ${totalPagesStr}`,
+    );
+    await expect(seekbarLabel).toHaveText(
+      `${totalPagesStr} / ${totalPagesStr} ページ`,
+    );
+    await expect(seekbarFill).toHaveAttribute("data-progress", "100");
+    await expect(seekbarFill).toHaveAttribute("style", /width:\s*100%/);
+    await expect(topOverlay).toHaveClass(/translate-y-0/);
+    await expect(overlay).toHaveClass(/translate-y-0/);
+
+    // シークバーを1ページ目に戻し、既読塗りつぶしが 0% へ戻ることを検証（AC-RD-25, AC-RD-37）
     await seekbar.fill("1");
     await seekbar.dispatchEvent("change");
     await expect(readerView).toHaveAttribute("data-current-page", "1");
     await expect(pageIndicator).toHaveText(`1 / ${totalPagesStr}`);
     await expect(seekbarLabel).toHaveText(`1 / ${totalPagesStr} ページ`);
+    await expect(seekbarFill).toHaveAttribute("data-progress", "0");
+    await expect(seekbarFill).toHaveAttribute("style", /width:\s*0%/);
     await expect(topOverlay).toHaveClass(/translate-y-0/);
     await expect(overlay).toHaveClass(/translate-y-0/);
 
