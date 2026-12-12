@@ -61,6 +61,7 @@ related_tests:
   - test/it/scenarios/scn01-poc-vertical-reader.spec.ts
   - test/it/scenarios/scn02-search-ranking-discovery.spec.ts
   - test/it/scenarios/scn03-bookshelf-update-and-sort.spec.ts
+  - test/it/scenarios/scn04-prefetch-and-cache.spec.ts
   - test/it/scenarios/scn05-cloud-sync.spec.ts
 ---
 
@@ -305,7 +306,7 @@ export interface UseBookshelfResult {
    - `useBookshelf` はマウント時に `cacheScheduler.getUpdateCheckProgress()` を参照して進行中状態（`isCheckingUpdates`, `updateCheckProgress`）を即座に復元し、`subscribeUpdateCheckProgress` で進捗（`更新中 (x/y)...`）をリアルタイム追従するとともに、`subscribeNovelUpdated` を購読して 1 作品更新完了ごとに `reloadNovels({ silent: true })` で一覧（`NEW` バッジ・話数・自動進行済みしおり位置・`unread_first` ソート順）をサイレント最新化する。
    - `SCR-01` から別画面へ遷移（アンマウント）する際は購読解除のみ行い、`CacheScheduler` の更新確認タスクは中断せずバックグラウンドで継続させる。
 3. **手動一括更新チェック（`checkUpdates(forceAll = true)`）**:
-   - 二重起動ガード（`isCheckingUpdatesRef.current || cacheScheduler?.getUpdateCheckProgress().isCheckingUpdates`）通過後、お気に入りフィルタが ON（`favoriteOnly === true`）のときは **お気に入り登録作品のみ** を対象とし、OFF のときは **全登録作品** を対象に、`forceAll` に応じて（`true` 時は経過条件に関わらず全件、`false` 時は 1 時間経過作品のみ）`cacheScheduler.enqueueUpdateCheck(targetIds, { force: forceAll })` を実行する（`updateQueue` に `force: false` で待機中の同一作品がある場合は重複追加せず `force: true` へ昇格）。
+   - 二重起動ガード（`isCheckingUpdatesRef.current || cacheScheduler?.getUpdateCheckProgress().isCheckingUpdates`）通過後、`BookshelfContainer`（`onCheckUpdates={() => { void checkUpdates(true); }}`）および `useBookshelf.checkUpdates` 内での **`const force = forceAll !== false;` 正規化** により `bookshelf-refresh-button` 押下時の React `MouseEvent` 流入による `force !== true` 誤判定を抑止した上で、お気に入りフィルタが ON（`favoriteOnly === true`）のときは **お気に入り登録作品のみ** を対象とし、OFF のときは **全登録作品** を対象に、`force` に応じて（`true` 時は経過条件に関わらず全件、`false` 時は 1 時間経過作品のみ）`cacheScheduler.enqueueUpdateCheck(targetIds, { force })` を実行する（`updateQueue` に `force: false` で待機中の同一作品がある場合は重複追加せず `force: true` へ昇格）。
 4. **ソート順およびお気に入りフィルタ変更と永続化（`setSortOrder` / `setFavoriteOnly` / `toggleFavoriteFilter`）**:
    - ソート順変更時、即時に `appSettingsRepository.setSetting("bookshelf_sort_order", order)` で DB に永続化し、指定順序で `novelRepository.listNovels(order)` を再取得して画面を更新する。
    - お気に入りフィルタ変更時（`setFavoriteOnly` / `toggleFavoriteFilter`）、排他ガード `isTogglingFilterRef` により永続化完了前の連打・重複実行を抑止した上で（R2-08）、まず `appSettingsRepository.setSetting("bookshelf_favorite_only", String(nextFavoriteOnly))` で DB へ永続化し、成功時に State を更新して表示一覧を切り替える。永続化失敗時は State を維持してエラーを設定する（R1-12）。

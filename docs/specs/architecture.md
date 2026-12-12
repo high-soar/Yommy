@@ -948,6 +948,7 @@ export type UpdateCheckStatus =
   "idle" | "running" | "preempted" | "completed" | "cancelled";
 
 export interface UpdateCheckProgress {
+  /** 更新確認が実行中または上位割り込み退避中か（status が "running" | "preempted" のとき true、"idle" | "completed" | "cancelled" のとき false） */
   isCheckingUpdates: boolean;
   status: UpdateCheckStatus;
   current: number;
@@ -1034,7 +1035,7 @@ export interface CacheScheduler {
 
 - **優先度・割り込み・更新確認・キャンセル詳細規則（`v1.4` Issue #395）**:
   - **4 段階優先度順序**: `high`（リーダー現在話即時取得 / `SCR-02` `refreshNovelIndex`）＞ `medium`（リーダー 5 話先読み）＞ `update`（バックグラウンド作品更新確認）＞ `low`（一括キャッシュ）。
-  - **割り込み退避と重複除外**: `high` 割り込み時は進行中の `update` を `AbortSignal` で 0ms 中断し（ただし同一 `novelId` の `refreshNovelIndex` 割り込み時は先頭戻しせず除去し `total` を整合補正）、`'update'` の場合は `updateQueue` 先頭へ再配置（`current` 非加算）して `status: "preempted"`, `pausedReason: "preempted"` を通知する。`medium` 割り込み時は `update` がレート制限ウェイト中（`activeUpdateSleeping === true`）なら即退避・先頭再配置、HTTP 通信中（`activeUpdateSleeping === false`）なら現作品完了後に `medium` を優先実行する。`update` がアクティブな間は `low` 一括キャッシュを `preempted` に維持し、上位キュー（`high`/`medium`/`update`）がすべて空になってから `low` を再開する。
+  - **割り込み退避と重複除外**: `high` 割り込み時は進行中の `update` を `AbortSignal` で 0ms 中断し（ただし同一 `novelId` の `refreshNovelIndex` 割り込み時は先頭戻しせず除去し `total` を整合補正）、`'update'` の場合は `updateQueue` 先頭へ再配置（`current` 非加算）して `isCheckingUpdates: true, status: "preempted", pausedReason: "preempted"` を通知する（`isCheckingUpdates` は `"running"` / `"preempted"` で `true`、`"idle"` / `"completed"` / `"cancelled"` で `false`）。`medium` 割り込み時は `update` がレート制限ウェイト中（`activeUpdateSleeping === true`）なら即退避・先頭再配置、HTTP 通信中（`activeUpdateSleeping === false`）なら現作品完了後に `medium` を優先実行する。`update` がアクティブな間は `low` 一括キャッシュを `preempted` に維持し、上位キュー（`high`/`medium`/`update`）がすべて空になってから `low` を再開する。
   - **更新確認の失敗耐性と Tombstone 保護**: 1 作品の更新確認失敗時はエラーログを出力してスキップ・`current` を加算し、次作品の更新確認を継続する。通信前後に `novelRepository.getNovelById(novelId) !== null` を検証し、`upsertNovelWithToc(..., { updateOnly: true })` と二重で削除済み作品の復活・Tombstone 消去を防止する（`refreshNovelIndex` の通信前後でも同様に Tombstone 検証し、消失時は `null` を返す）。
   - **全画面自動更新トリガー（`useBackgroundUpdateCheck`）**: `src/App.tsx`（`AppContent`）内に `useBackgroundAutoPull()` と並置マウントし、`isReady === true` 到達時および `document.visibilityState === "visible"` 復帰ごと（休止閾値なし：`novels.last_checked_at` 1 時間基準で判定）に `isUpdateCheckTarget` を満たす全作品 ID を `cacheScheduler.enqueueUpdateCheck(staleIds, { force: false })` へ自動投入する（0 件時はスキップ、`isScanningRef` で多重スキャン抑止）。
   - **キャンセル停止範囲**: `pauseNovelTasks(novelId)` は `low` 一括キャッシュのみを停止する一方、`cancelNovelTasks(novelId, options)`（`useBookshelf.deleteNovel` / `useNovelDetail.confirmDeleteNovel` 等）および `cancelAllTasks(options)`（`useStorageCache.clearCache` 等）・`dispose()` は `update`（作品更新確認）および `high` 単体目次更新（`refreshNovelIndex`）を含む待機中・実行中タスクを安全中断・完了待機・除去する。
