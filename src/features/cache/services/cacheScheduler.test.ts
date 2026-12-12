@@ -3804,19 +3804,12 @@ describe("createCacheScheduler", () => {
         prefetchIntervalMs: 0,
       });
       const n4 = await seedStaleKakuyomuNovel("100004", { chapterCount: 3 });
-      const med2 = scheduler2.enqueuePrefetch({
-        novelId: n4.id,
-        chapterIndexes: [1],
-        priority: "medium",
-      });
-      // wait for medium to start ep1 -> let's use 100001 ep2 via n1
-      await med2;
+      await chapterRepo.deleteCachedBodies(lowNovel.id);
       const medBlock = scheduler2.enqueuePrefetch({
         novelId: lowNovel.id,
         chapterIndexes: [2],
         priority: "medium",
       });
-      await chapterRepo.deleteCachedBodies(lowNovel.id);
       await onBlockStarted;
       const r2 = scheduler2.refreshNovelIndex(refreshNovel.id);
       const h2 = scheduler2.enqueuePrefetch({
@@ -4436,13 +4429,17 @@ describe("createCacheScheduler", () => {
         releaseGetNovel = r;
       });
       let getNovelCalls = 0;
-      vi.spyOn(novelRepo, "getNovelById").mockImplementation(async (id) => {
+      vi.spyOn(novelRepo, "getNovelById").mockImplementation(async (id, db) => {
         getNovelCalls += 1;
         if (getNovelCalls === 1) {
           await getNovelGate;
           throw new Error("DB 一時エラー");
         }
-        return SqlNovelRepository.prototype.getNovelById.call(novelRepo, id);
+        return SqlNovelRepository.prototype.getNovelById.call(
+          novelRepo,
+          id,
+          db,
+        );
       });
 
       const failEnqueue = scheduler.enqueueUpdateCheck([stale1.id]);
@@ -4466,12 +4463,16 @@ describe("createCacheScheduler", () => {
         releaseSlowLookup = r;
       });
       let lookupEntered = false;
-      vi.spyOn(novelRepo, "getNovelById").mockImplementation(async (id) => {
+      vi.spyOn(novelRepo, "getNovelById").mockImplementation(async (id, db) => {
         if (id === stale4.id && !lookupEntered) {
           lookupEntered = true;
           await slowLookupGate;
         }
-        return SqlNovelRepository.prototype.getNovelById.call(novelRepo, id);
+        return SqlNovelRepository.prototype.getNovelById.call(
+          novelRepo,
+          id,
+          db,
+        );
       });
 
       const beforeFetchedCount = fetchedUrls.length;
@@ -4496,11 +4497,17 @@ describe("createCacheScheduler", () => {
       const slow2Gate = new Promise<void>((r) => {
         releaseSlow2 = r;
       });
-      vi.spyOn(novelRepo, "getNovelById").mockImplementationOnce(async (id) => {
-        lookupEntered = true;
-        await slow2Gate;
-        return SqlNovelRepository.prototype.getNovelById.call(novelRepo, id);
-      });
+      vi.spyOn(novelRepo, "getNovelById").mockImplementationOnce(
+        async (id, db) => {
+          lookupEntered = true;
+          await slow2Gate;
+          return SqlNovelRepository.prototype.getNovelById.call(
+            novelRepo,
+            id,
+            db,
+          );
+        },
+      );
       const enq2 = scheduler.enqueueUpdateCheck([stale1.id]);
       await vi.waitFor(() => expect(lookupEntered).toBe(true));
       const cancelAllP = scheduler.cancelAllTasks();
@@ -5082,7 +5089,7 @@ describe("createCacheScheduler", () => {
           return origUpsert(idx, fetchedAt, opts);
         },
       );
-      await scheduler.enqueueUpdateCheck([n1.id]);
+      await scheduler.enqueueUpdateCheck([n1.id], { force: true });
       await vi.waitFor(() => expect(slowUpsertEntered).toBe(true));
       const cNovelP = scheduler.cancelNovelTasks(n1.id);
       const cAllP = scheduler.cancelAllTasks();
@@ -5138,6 +5145,357 @@ describe("createCacheScheduler", () => {
 
       schedulerHigh.dispose();
       scheduler.dispose();
+    });
+
+    it("各 await 境界・リスナー発火時・直列化待機中の中断と進行中 refreshNovelIndex 重複排除をすべて安全に処理すること", async () => {
+      const n1 = await seedStaleKakuyomuNovel("280001", { chapterCount: 2 });
+      const n2 = await seedStaleKakuyomuNovel("280002", { chapterCount: 2 });
+
+      // 1. 進行中 refreshNovelIndex への enqueueUpdateCheck 重複排除 + highQueue 待機中 high prefetch の cancelNovelTasks 解除
+      let releaseRefresh!: () => void;
+      const refreshGate = new Promise<void>((r) => {
+        releaseRefresh = r;
+      });
+      let refreshEntered = false;
+      const http1: HttpClientBridge = {
+        getHtml: async (opts) => {
+          if (opts.url === "https://kakuyomu.jp/works/280001") {
+            refreshEntered = true;
+            await refreshGate;
+            return {
+              status: 200,
+              url: opts.url,
+              headers: {},
+              html: buildKakuyomuIndexHtml("280001", 2),
+            };
+          }
+          return {
+            status: 200,
+            url: opts.url,
+            headers: {},
+            html: episodeHtml(1),
+          };
+        },
+      };
+      const sched1 = createCacheScheduler({
+        novelRepository: novelRepo,
+        chapterRepository: chapterRepo,
+        queueRepository: queueRepo,
+        httpClient: http1,
+        parserRegistry: createDefaultParserRegistry(),
+        prefetchIntervalMs: 0,
+      });
+      const r1 = sched1.refreshNovelIndex(n1.id);
+      const queuedHighP = sched1.enqueuePrefetch({
+        novelId: n2.id,
+        chapterIndexes: [1],
+        priority: "high",
+      });
+      await vi.waitFor(() => expect(refreshEntered).toBe(true));
+
+      // refreshNovelIndex 実行中の n1 は enqueueUpdateCheck から除外されること
+      await sched1.enqueueUpdateCheck([n1.id]);
+      expect(sched1.getUpdateCheckProgress().status).toBe("idle");
+
+      // highQueue に待機中の high prefetch は cancelNovelTasks で即解決されること
+      await sched1.cancelNovelTasks(n2.id);
+      await expect(queuedHighP).resolves.toBeUndefined();
+
+      releaseRefresh();
+      await r1;
+      sched1.dispose();
+
+      // 2. enqueueUpdateCheck 直列化待機中 (previousUpdateEnqueue 待機中) の cancelAllTasks 遮断
+      const sched2 = createCacheScheduler({
+        novelRepository: novelRepo,
+        chapterRepository: chapterRepo,
+        queueRepository: queueRepo,
+        httpClient: new MockHttpClient(),
+        parserRegistry: createDefaultParserRegistry(),
+        prefetchIntervalMs: 0,
+      });
+      let releaseLookup1!: () => void;
+      const lookupGate1 = new Promise<void>((r) => {
+        releaseLookup1 = r;
+      });
+      let lookup1Entered = false;
+      const getSpy = vi
+        .spyOn(novelRepo, "getNovelById")
+        .mockImplementationOnce(async (id, db) => {
+          lookup1Entered = true;
+          await lookupGate1;
+          return SqlNovelRepository.prototype.getNovelById.call(
+            novelRepo,
+            id,
+            db,
+          );
+        });
+      const firstQ = sched2.enqueueUpdateCheck([n1.id]);
+      await vi.waitFor(() => expect(lookup1Entered).toBe(true));
+      const secondQ = sched2.enqueueUpdateCheck([n2.id]);
+      const cancelAll2 = sched2.cancelAllTasks();
+      releaseLookup1();
+      await Promise.all([firstQ, secondQ, cancelAll2]);
+      expect(getSpy).toHaveBeenCalledTimes(1);
+      getSpy.mockRestore();
+      sched2.dispose();
+
+      // 3. refreshNovelIndex の preNovel / fetchFullNovelIndex(無視解決) / postNovel / upsertNovelWithToc の各 await 境界中断
+      const mockHttp3 = new MockHttpClient();
+      mockHttp3.setResponse("https://kakuyomu.jp/works/280001", {
+        html: buildKakuyomuIndexHtml("280001", 2),
+      });
+      mockHttp3.setResponse("https://kakuyomu.jp/works/280002", {
+        html: buildKakuyomuIndexHtml("280002", 2),
+      });
+      const sched3 = createCacheScheduler({
+        novelRepository: novelRepo,
+        chapterRepository: chapterRepo,
+        queueRepository: queueRepo,
+        httpClient: mockHttp3,
+        parserRegistry: createDefaultParserRegistry(),
+        prefetchIntervalMs: 0,
+      });
+
+      // refreshNovelIndex の preNovel / fetchFullNovelIndex(無視解決) / postNovel / upsertNovelWithToc の各 await 境界中断
+      const runRefreshBoundary = async (
+        stage: "pre" | "fetch" | "post" | "upsert",
+      ) => {
+        let releaseStage!: () => void;
+        const stageGate = new Promise<void>((r) => {
+          releaseStage = r;
+        });
+        let stageEntered = false;
+
+        if (stage === "pre") {
+          vi.spyOn(novelRepo, "getNovelById").mockImplementationOnce(
+            async (id, db) => {
+              stageEntered = true;
+              await stageGate;
+              return SqlNovelRepository.prototype.getNovelById.call(
+                novelRepo,
+                id,
+                db,
+              );
+            },
+          );
+        } else if (stage === "fetch") {
+          vi.spyOn(mockHttp3, "getHtml").mockImplementationOnce(async () => {
+            stageEntered = true;
+            await stageGate;
+            return {
+              status: 200,
+              url: "https://kakuyomu.jp/works/280001",
+              headers: {},
+              html: buildKakuyomuIndexHtml("280001", 2),
+            };
+          });
+        } else if (stage === "post") {
+          vi.spyOn(novelRepo, "getNovelById")
+            .mockImplementationOnce((id, db) =>
+              SqlNovelRepository.prototype.getNovelById.call(novelRepo, id, db),
+            )
+            .mockImplementationOnce(async (id, db) => {
+              stageEntered = true;
+              await stageGate;
+              return SqlNovelRepository.prototype.getNovelById.call(
+                novelRepo,
+                id,
+                db,
+              );
+            });
+        } else {
+          vi.spyOn(novelRepo, "upsertNovelWithToc").mockImplementationOnce(
+            async (idx, fetchedAt, opts) => {
+              stageEntered = true;
+              await stageGate;
+              return SqlNovelRepository.prototype.upsertNovelWithToc.call(
+                novelRepo,
+                idx,
+                fetchedAt,
+                opts,
+              );
+            },
+          );
+        }
+
+        const p = sched3.refreshNovelIndex(n1.id);
+        await vi.waitFor(() => expect(stageEntered).toBe(true));
+        const cancelP = sched3.cancelNovelTasks(n1.id);
+        releaseStage();
+        expect(await p).toBeNull();
+        await cancelP;
+        vi.restoreAllMocks();
+      };
+
+      await runRefreshBoundary("pre");
+      await runRefreshBoundary("fetch");
+      await runRefreshBoundary("post");
+      await runRefreshBoundary("upsert");
+      sched3.dispose();
+
+      // 3b: カスタム fetchFullNovelIndex が signal 中断を無視して正常解決した場合のポスト await ガード
+      let releaseIgnoredFetch!: () => void;
+      const ignoredFetchGate = new Promise<void>((r) => {
+        releaseIgnoredFetch = r;
+      });
+      let ignoredFetchEntered = false;
+      const upsertShouldNotRun = vi.spyOn(novelRepo, "upsertNovelWithToc");
+      const sched3b = createCacheScheduler({
+        novelRepository: novelRepo,
+        chapterRepository: chapterRepo,
+        queueRepository: queueRepo,
+        httpClient: mockHttp3,
+        parserRegistry: createDefaultParserRegistry(),
+        prefetchIntervalMs: 0,
+        fetchFullNovelIndex: async (_client, _parser, normalizedUrl) => {
+          ignoredFetchEntered = true;
+          await ignoredFetchGate;
+          return {
+            siteType: "kakuyomu",
+            remoteWorkId: "280001",
+            canonicalUrl: normalizedUrl,
+            title: "Ignored Signal Refresh",
+            author: "Tester",
+            synopsis: "",
+            nextTocPageUrl: null,
+            chapters: [
+              {
+                chapterIndex: 1,
+                remoteChapterId: "28000101",
+                partTitle: null,
+                title: "第1話",
+                url: `${normalizedUrl}/episodes/28000101`,
+                publishedAt: null,
+              },
+              {
+                chapterIndex: 2,
+                remoteChapterId: "28000102",
+                partTitle: null,
+                title: "第2話",
+                url: `${normalizedUrl}/episodes/28000102`,
+                publishedAt: null,
+              },
+            ],
+          };
+        },
+      });
+      const ignoredRefreshPromise = sched3b.refreshNovelIndex(n1.id);
+      await vi.waitFor(() => expect(ignoredFetchEntered).toBe(true));
+      const ignoredCancelPromise = sched3b.cancelNovelTasks(n1.id);
+      releaseIgnoredFetch();
+      expect(await ignoredRefreshPromise).toBeNull();
+      await ignoredCancelPromise;
+      expect(upsertShouldNotRun).not.toHaveBeenCalled();
+      sched3b.dispose();
+      vi.restoreAllMocks();
+
+      // 4. runUpdateStep の syncUpdateStatus(false) リスナー中断および preNovel / postNovel 境界中断
+      const sched4 = createCacheScheduler({
+        novelRepository: novelRepo,
+        chapterRepository: chapterRepo,
+        queueRepository: queueRepo,
+        httpClient: mockHttp3,
+        parserRegistry: createDefaultParserRegistry(),
+        prefetchIntervalMs: 0,
+      });
+
+      // 4a: preempted -> running 復帰時の syncUpdateStatus(false) リスナーで cancelNovelTasks
+      await novelRepo.updateLastCheckedAt(
+        n1.id,
+        new Date(Date.now() - UPDATE_CHECK_THRESHOLD_MS - 60_000).toISOString(),
+      );
+      let releaseHighHold4!: () => void;
+      const highHoldGate4 = new Promise<void>((r) => {
+        releaseHighHold4 = r;
+      });
+      let highHold4Entered = false;
+      vi.spyOn(mockHttp3, "getHtml").mockImplementationOnce(async () => {
+        highHold4Entered = true;
+        await highHoldGate4;
+        return {
+          status: 200,
+          url: "https://kakuyomu.jp/works/280002",
+          headers: {},
+          html: buildKakuyomuIndexHtml("280002", 2),
+        };
+      });
+      const holdRefresh4 = sched4.refreshNovelIndex(n2.id);
+      await vi.waitFor(() => expect(highHold4Entered).toBe(true));
+      await sched4.enqueueUpdateCheck([n1.id]);
+      expect(sched4.getUpdateCheckProgress().status).toBe("preempted");
+
+      let didCancelUpdateOnResume = false;
+      const unsubUpdRun = sched4.subscribeUpdateCheckProgress((p) => {
+        if (p.status === "running" && !didCancelUpdateOnResume) {
+          didCancelUpdateOnResume = true;
+          void sched4.cancelNovelTasks(n1.id);
+        }
+      });
+      releaseHighHold4();
+      await holdRefresh4;
+      await vi.waitFor(() => {
+        expect(didCancelUpdateOnResume).toBe(true);
+        expect(sched4.getUpdateCheckProgress().status).toBe("cancelled");
+      });
+      unsubUpdRun();
+      vi.restoreAllMocks();
+
+      // 4b: preNovel 待機中と postNovel 待機中の cancelNovelTasks
+      for (const stage of ["pre", "post"] as const) {
+        await novelRepo.updateLastCheckedAt(
+          n1.id,
+          new Date(
+            Date.now() - UPDATE_CHECK_THRESHOLD_MS - 60_000,
+          ).toISOString(),
+        );
+        let releaseGate!: () => void;
+        const gate = new Promise<void>((r) => {
+          releaseGate = r;
+        });
+        let entered = false;
+        if (stage === "pre") {
+          vi.spyOn(novelRepo, "getNovelById")
+            .mockImplementationOnce((id, db) =>
+              SqlNovelRepository.prototype.getNovelById.call(novelRepo, id, db),
+            )
+            .mockImplementationOnce(async (id, db) => {
+              entered = true;
+              await gate;
+              return SqlNovelRepository.prototype.getNovelById.call(
+                novelRepo,
+                id,
+                db,
+              );
+            });
+        } else {
+          vi.spyOn(novelRepo, "getNovelById")
+            .mockImplementationOnce((id, db) =>
+              SqlNovelRepository.prototype.getNovelById.call(novelRepo, id, db),
+            )
+            .mockImplementationOnce((id, db) =>
+              SqlNovelRepository.prototype.getNovelById.call(novelRepo, id, db),
+            )
+            .mockImplementationOnce(async (id, db) => {
+              entered = true;
+              await gate;
+              return SqlNovelRepository.prototype.getNovelById.call(
+                novelRepo,
+                id,
+                db,
+              );
+            });
+        }
+        await sched4.enqueueUpdateCheck([n1.id]);
+        await vi.waitFor(() => expect(entered).toBe(true));
+        const cancelP = sched4.cancelNovelTasks(n1.id);
+        releaseGate();
+        await cancelP;
+        expect(sched4.getUpdateCheckProgress().status).toBe("cancelled");
+        vi.restoreAllMocks();
+      }
+
+      sched4.dispose();
     });
   });
 });

@@ -1,4 +1,4 @@
-import { CACHE_TTL_MS } from "../constants/cache";
+import { CACHE_TTL_MS, UPDATE_CHECK_THRESHOLD_MS } from "../constants/cache";
 
 /**
  * キャッシュが7日以内（CACHE_TTL_MS）の新鮮な状態かを判定する（AC-RD-13, AC-ND-13）。
@@ -27,10 +27,17 @@ export function isChapterFresh<
  * 作品が自動更新チェックの対象（未確認、不正日付、または前回確認から UPDATE_CHECK_THRESHOLD_MS 以上経過）かを判定する。
  */
 export function isUpdateCheckTarget(
-  _novel: { lastCheckedAt: string | null },
-  _now: number = Date.now(),
+  novel: { lastCheckedAt: string | null },
+  now: number = Date.now(),
 ): boolean {
-  return false;
+  if (novel.lastCheckedAt === null) {
+    return true;
+  }
+  const lastChecked = Date.parse(novel.lastCheckedAt);
+  if (Number.isNaN(lastChecked)) {
+    return true;
+  }
+  return now - lastChecked >= UPDATE_CHECK_THRESHOLD_MS;
 }
 
 /**
