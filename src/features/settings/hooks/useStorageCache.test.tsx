@@ -24,6 +24,13 @@ import type {
   SyncEngine,
 } from "../../cloud-sync/services/syncEngine";
 import type { CacheScheduler } from "../../cache/types";
+import { createCacheScheduler } from "../../cache/services/cacheScheduler";
+import { resetTestDb } from "../../../storage/adapter/inMemoryDb";
+import { SqlNovelRepository } from "../../../storage/repositories/novelRepository";
+import { SqlChapterRepository } from "../../../storage/repositories/chapterRepository";
+import { SqlQueueRepository } from "../../../storage/repositories/queueRepository";
+import { MockHttpClient } from "../../../bridges/http/mockHttpClient";
+import { createDefaultParserRegistry } from "../../../parsers/parserRegistry";
 import { useStorageCache } from "./useStorageCache";
 
 function createMockServices(
@@ -934,6 +941,376 @@ describe("useStorageCache", () => {
 
       expect(deleted).toBe(0);
       expect(deleteMock).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("実 CacheScheduler 連携による update / refreshNovelIndex 停止整合 (Issue #395 MK2)", () => {
+    const seedKakuyomuWork = async (
+      novelRepo: SqlNovelRepository,
+      chapterRepo: SqlChapterRepository,
+      workId: string,
+      cachedCount: number,
+    ) => {
+      const novel = await novelRepo.upsertNovelWithToc(
+        {
+          siteType: "kakuyomu",
+          remoteWorkId: workId,
+          canonicalUrl: `https://kakuyomu.jp/works/${workId}`,
+          title: `テスト作品_${workId}`,
+          author: "テスト著者",
+          synopsis: "テストあらすじ",
+          chapters: [1, 2, 3].map((idx) => ({
+            chapterIndex: idx,
+            remoteChapterId: `${workId}-ep-${idx}`,
+            partTitle: null,
+            title: `第${idx}話`,
+            url: `https://kakuyomu.jp/works/${workId}/episodes/${workId}-ep-${idx}`,
+            publishedAt: "2026-01-01T00:00:00Z",
+          })),
+          nextTocPageUrl: null,
+        },
+        "2026-01-01T00:00:00Z",
+      );
+
+      for (let idx = 1; idx <= cachedCount; idx++) {
+        await chapterRepo.saveChapterBody(
+          novel.id,
+          idx,
+          {
+            remoteChapterId: `${workId}-ep-${idx}`,
+            title: `第${idx}話`,
+            bodyHtml: `<p>本文${idx}</p>`,
+            byteSize: 120,
+            prevChapterUrl: null,
+            nextChapterUrl: null,
+          },
+          "2026-01-01T00:00:00Z",
+        );
+      }
+
+      return novel;
+    };
+
+    it("clearCache({ onlyRead: false }): 進行中 enqueueUpdateCheck (update) を cancelAllTasks({ clearQueue: true }) で停止して cancelled 状態・キュー全削除・削除後書き込み抑止のうえで全本文削除すること", async () => {
+      const db = await resetTestDb();
+      const novelRepo = new SqlNovelRepository(db);
+      const chapterRepo = new SqlChapterRepository(db);
+      const queueRepo = new SqlQueueRepository(db);
+
+      const novel1 = await seedKakuyomuWork(
+        novelRepo,
+        chapterRepo,
+        "1177354054881162325",
+        2,
+      );
+      const novel2 = await seedKakuyomuWork(
+        novelRepo,
+        chapterRepo,
+        "1177354054881162326",
+        1,
+      );
+      await queueRepo.enqueueChapters(novel1.id, [
+        {
+          chapterIndex: 3,
+          targetUrl:
+            "https://kakuyomu.jp/works/1177354054881162325/episodes/1177354054881162325-ep-3",
+        },
+      ]);
+
+      let updateSignal: AbortSignal | undefined;
+      const httpClient = new MockHttpClient();
+      httpClient.setResponse(
+        `https://kakuyomu.jp/works/1177354054881162325`,
+        (options) => {
+          updateSignal = options.signal;
+          return new Promise(() => {
+            // cancelAllTasks からの AbortSignal で中断されるまで待機
+          });
+        },
+      );
+
+      const parserRegistry = createDefaultParserRegistry();
+      const scheduler = createCacheScheduler({
+        novelRepository: novelRepo,
+        chapterRepository: chapterRepo,
+        queueRepository: queueRepo,
+        httpClient,
+        parserRegistry,
+        prefetchIntervalMs: 0,
+      });
+
+      try {
+        const events: string[] = [];
+        const origCancelAll = scheduler.cancelAllTasks.bind(scheduler);
+        const cancelAllSpy = vi
+          .spyOn(scheduler, "cancelAllTasks")
+          .mockImplementation(async (opts) => {
+            events.push("cancelAllTasks:start");
+            await origCancelAll(opts);
+            events.push("cancelAllTasks:done");
+          });
+        const origDeleteAll =
+          chapterRepo.deleteAllCachedBodies.bind(chapterRepo);
+        vi.spyOn(chapterRepo, "deleteAllCachedBodies").mockImplementation(
+          async (opts) => {
+            events.push("deleteAllCachedBodies");
+            return await origDeleteAll(opts);
+          },
+        );
+        const upsertSpy = vi.spyOn(novelRepo, "upsertNovelWithToc");
+
+        const services = createMockServices({
+          novelRepository: novelRepo,
+          chapterRepository: chapterRepo,
+          queueRepository: queueRepo,
+          databaseAdapter: db,
+          httpClient,
+          parserRegistry,
+          cacheScheduler: scheduler,
+        });
+        const wrapper = ({ children }: { children: React.ReactNode }) => (
+          <ServiceContext.Provider value={services}>
+            {children}
+          </ServiceContext.Provider>
+        );
+
+        const { result, unmount } = renderHook(() => useStorageCache(), {
+          wrapper,
+        });
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+        expect(result.current.summary?.totalCachedChapters).toBe(3);
+
+        await scheduler.enqueueUpdateCheck([novel1.id, novel2.id], {
+          force: true,
+        });
+        await waitFor(() => expect(updateSignal).toBeDefined());
+
+        let deleted = 0;
+        await act(async () => {
+          deleted = await result.current.clearCache({ onlyRead: false });
+        });
+
+        expect(deleted).toBe(3);
+        expect(cancelAllSpy).toHaveBeenCalledWith({ clearQueue: true });
+        expect(updateSignal?.aborted).toBe(true);
+        expect(events).toEqual([
+          "cancelAllTasks:start",
+          "cancelAllTasks:done",
+          "deleteAllCachedBodies",
+        ]);
+        expect(scheduler.getUpdateCheckProgress()).toMatchObject({
+          isCheckingUpdates: false,
+          status: "cancelled",
+        });
+        expect(upsertSpy).not.toHaveBeenCalled();
+        expect(await queueRepo.listByNovelId(novel1.id)).toEqual([]);
+        expect(result.current.summary?.totalCachedChapters).toBe(0);
+        unmount();
+      } finally {
+        scheduler.dispose();
+      }
+    });
+
+    it("clearCache({ onlyRead: false }): 進行中 refreshNovelIndex (high) と待機中 update の両方を本文削除前に中断・完了待機し、null 解決後に削除実行すること", async () => {
+      const db = await resetTestDb();
+      const novelRepo = new SqlNovelRepository(db);
+      const chapterRepo = new SqlChapterRepository(db);
+      const queueRepo = new SqlQueueRepository(db);
+
+      const novel1 = await seedKakuyomuWork(
+        novelRepo,
+        chapterRepo,
+        "1177354054881162325",
+        2,
+      );
+      const novel2 = await seedKakuyomuWork(
+        novelRepo,
+        chapterRepo,
+        "1177354054881162326",
+        1,
+      );
+
+      let refreshSignal: AbortSignal | undefined;
+      const httpClient = new MockHttpClient();
+      httpClient.setResponse(
+        `https://kakuyomu.jp/works/1177354054881162325`,
+        (options) => {
+          refreshSignal = options.signal;
+          return new Promise(() => {});
+        },
+      );
+      httpClient.setResponse(
+        `https://kakuyomu.jp/works/1177354054881162326`,
+        () => new Promise(() => {}),
+      );
+
+      const parserRegistry = createDefaultParserRegistry();
+      const scheduler = createCacheScheduler({
+        novelRepository: novelRepo,
+        chapterRepository: chapterRepo,
+        queueRepository: queueRepo,
+        httpClient,
+        parserRegistry,
+        prefetchIntervalMs: 0,
+      });
+
+      try {
+        const events: string[] = [];
+        const origDeleteAll =
+          chapterRepo.deleteAllCachedBodies.bind(chapterRepo);
+        vi.spyOn(chapterRepo, "deleteAllCachedBodies").mockImplementation(
+          async (opts) => {
+            events.push("deleteAllCachedBodies");
+            return await origDeleteAll(opts);
+          },
+        );
+        const upsertSpy = vi.spyOn(novelRepo, "upsertNovelWithToc");
+        const cancelAllSpy = vi.spyOn(scheduler, "cancelAllTasks");
+
+        const services = createMockServices({
+          novelRepository: novelRepo,
+          chapterRepository: chapterRepo,
+          queueRepository: queueRepo,
+          databaseAdapter: db,
+          httpClient,
+          parserRegistry,
+          cacheScheduler: scheduler,
+        });
+        const wrapper = ({ children }: { children: React.ReactNode }) => (
+          <ServiceContext.Provider value={services}>
+            {children}
+          </ServiceContext.Provider>
+        );
+
+        const { result, unmount } = renderHook(() => useStorageCache(), {
+          wrapper,
+        });
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+        const refreshPromise = scheduler
+          .refreshNovelIndex(novel1.id)
+          .then((res) => {
+            events.push(`refreshResolved:${String(res)}`);
+            return res;
+          });
+        await waitFor(() => expect(refreshSignal).toBeDefined());
+        await scheduler.enqueueUpdateCheck([novel2.id], { force: true });
+
+        let deleted = 0;
+        await act(async () => {
+          deleted = await result.current.clearCache({ onlyRead: false });
+        });
+
+        expect(await refreshPromise).toBeNull();
+        expect(deleted).toBe(3);
+        expect(cancelAllSpy).toHaveBeenCalledWith({ clearQueue: true });
+        expect(refreshSignal?.aborted).toBe(true);
+        expect(events).toEqual([
+          "refreshResolved:null",
+          "deleteAllCachedBodies",
+        ]);
+        expect(scheduler.getUpdateCheckProgress()).toMatchObject({
+          isCheckingUpdates: false,
+          status: "cancelled",
+        });
+        expect(upsertSpy).not.toHaveBeenCalled();
+        unmount();
+      } finally {
+        scheduler.dispose();
+      }
+    });
+
+    it("clearCache({ onlyRead: true }): cancelAllTasks({ clearQueue: false }) で進行中 refreshNovelIndex を停止しつつ既読本文のみ削除し、未読の pending キュー行は保持すること", async () => {
+      const db = await resetTestDb();
+      const novelRepo = new SqlNovelRepository(db);
+      const chapterRepo = new SqlChapterRepository(db);
+      const queueRepo = new SqlQueueRepository(db);
+
+      const novel1 = await seedKakuyomuWork(
+        novelRepo,
+        chapterRepo,
+        "1177354054881162325",
+        2,
+      );
+      await chapterRepo.markChapterRead(novel1.id, 1, true);
+      await queueRepo.enqueueChapters(novel1.id, [
+        {
+          chapterIndex: 3,
+          targetUrl:
+            "https://kakuyomu.jp/works/1177354054881162325/episodes/1177354054881162325-ep-3",
+        },
+      ]);
+
+      let refreshSignal: AbortSignal | undefined;
+      const httpClient = new MockHttpClient();
+      httpClient.setResponse(
+        `https://kakuyomu.jp/works/1177354054881162325`,
+        (options) => {
+          refreshSignal = options.signal;
+          return new Promise(() => {});
+        },
+      );
+
+      const parserRegistry = createDefaultParserRegistry();
+      const scheduler = createCacheScheduler({
+        novelRepository: novelRepo,
+        chapterRepository: chapterRepo,
+        queueRepository: queueRepo,
+        httpClient,
+        parserRegistry,
+        prefetchIntervalMs: 0,
+      });
+
+      try {
+        const cancelAllSpy = vi.spyOn(scheduler, "cancelAllTasks");
+        const services = createMockServices({
+          novelRepository: novelRepo,
+          chapterRepository: chapterRepo,
+          queueRepository: queueRepo,
+          databaseAdapter: db,
+          httpClient,
+          parserRegistry,
+          cacheScheduler: scheduler,
+        });
+        const wrapper = ({ children }: { children: React.ReactNode }) => (
+          <ServiceContext.Provider value={services}>
+            {children}
+          </ServiceContext.Provider>
+        );
+
+        const { result, unmount } = renderHook(() => useStorageCache(), {
+          wrapper,
+        });
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+        expect(result.current.summary?.totalCachedChapters).toBe(2);
+
+        const refreshPromise = scheduler.refreshNovelIndex(novel1.id);
+        await waitFor(() => expect(refreshSignal).toBeDefined());
+
+        let deleted = 0;
+        await act(async () => {
+          deleted = await result.current.clearCache({ onlyRead: true });
+        });
+
+        expect(await refreshPromise).toBeNull();
+        expect(cancelAllSpy).toHaveBeenCalledWith({ clearQueue: false });
+        expect(refreshSignal?.aborted).toBe(true);
+        expect(deleted).toBe(1);
+        expect(result.current.summary?.totalCachedChapters).toBe(1);
+
+        // 未読の第2話本文は保持され、未読の pending キュー第3話も保持される
+        const ch1 = await chapterRepo.getChapter(novel1.id, 1);
+        const ch2 = await chapterRepo.getChapter(novel1.id, 2);
+        expect(ch1?.bodyHtml).toBeNull();
+        expect(ch2?.bodyHtml).toBe("<p>本文2</p>");
+        const pendingQueue = await queueRepo.listByNovelId(novel1.id);
+        expect(pendingQueue).toHaveLength(1);
+        expect(pendingQueue[0].chapterIndex).toBe(3);
+        expect(pendingQueue[0].status).toBe("pending");
+        unmount();
+      } finally {
+        scheduler.dispose();
+      }
     });
   });
 });
