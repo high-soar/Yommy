@@ -7485,8 +7485,9 @@ describe("useNovelDetail", () => {
       };
       vi.mocked(scheduler.isNovelBatchCaching).mockReturnValue(true);
       vi.mocked(scheduler.getNovelProgress).mockReturnValue(runningProgress);
-      act(() => {
+      await act(async () => {
         emitProgress(runningProgress);
+        await new Promise((resolve) => setTimeout(resolve, 0));
       });
       expect(result.current.isBatchCaching).toBe(true);
 
@@ -7500,13 +7501,14 @@ describe("useNovelDetail", () => {
         updateOnly: true,
       });
 
-      act(() => {
+      await act(async () => {
         capturedListener?.({
           novelId: seeded.id,
           source: "background_update",
           totalChapters: 4,
           hasNewUpdate: true,
         });
+        await new Promise((resolve) => setTimeout(resolve, 0));
       });
       await waitFor(() => {
         expect(result.current.chapters).toHaveLength(4);
@@ -7523,10 +7525,11 @@ describe("useNovelDetail", () => {
           }),
       );
       let delPromise!: Promise<boolean>;
-      act(() => {
+      await act(async () => {
         delPromise = result.current.confirmDeleteNovel();
+        await new Promise((resolve) => setTimeout(resolve, 0));
       });
-      await waitFor(() => expect(rejectDelete).toBeDefined());
+      expect(rejectDelete).toBeDefined();
 
       const callsDuringDelete = getByIdSpy.mock.calls.length;
       await novelRepo.updateBookmark(seeded.id, 3, 0.9);
@@ -7543,6 +7546,7 @@ describe("useNovelDetail", () => {
       await act(async () => {
         rejectDelete(new Error("削除失敗"));
         expect(await delPromise).toBe(false);
+        await new Promise((resolve) => setTimeout(resolve, 0));
       });
       await waitFor(() => {
         expect(result.current.novel?.bookmarkChapterIndex).toBe(3);
@@ -7557,10 +7561,11 @@ describe("useNovelDetail", () => {
           }),
       );
       let clearPromise!: Promise<number>;
-      act(() => {
+      await act(async () => {
         clearPromise = result.current.confirmClearCache({ onlyRead: true });
+        await new Promise((resolve) => setTimeout(resolve, 0));
       });
-      await waitFor(() => expect(resolveClear).toBeDefined());
+      expect(resolveClear).toBeDefined();
 
       const callsDuringClear = getByIdSpy.mock.calls.length;
       await novelRepo.updateBookmark(seeded.id, 4, 0.2);
@@ -7577,6 +7582,7 @@ describe("useNovelDetail", () => {
       await act(async () => {
         resolveClear(0);
         await clearPromise;
+        await new Promise((resolve) => setTimeout(resolve, 0));
       });
       await waitFor(() => {
         expect(result.current.novel?.bookmarkChapterIndex).toBe(4);

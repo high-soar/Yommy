@@ -560,6 +560,47 @@ export function useNovelDetail(novelId: string): UseNovelDetailResult {
   ]);
 
   /**
+   * 目次取得成功後に DB から最新の作品・目次・キュー状態を再同期し、完了メッセージを設定する。
+   * `cacheScheduler.refreshNovelIndex` 経路と未注入フォールバック経路の共通ヘルパー。
+   */
+  const syncRefreshedDetail = useCallback(
+    async (prevCount: number): Promise<boolean> => {
+      const [updatedNovel, updatedChapters] = await Promise.all([
+        novelRepository.getNovelById(novelId),
+        chapterRepository.listChaptersByNovelId(novelId),
+      ]);
+      if (!isMountedRef.current) {
+        return false;
+      }
+
+      if (updatedNovel?.hasNewUpdate) {
+        await novelRepository.clearNewUpdate(novelId);
+        if (!isMountedRef.current) {
+          return false;
+        }
+        setNovel({ ...updatedNovel, hasNewUpdate: false });
+      } else {
+        setNovel(updatedNovel);
+      }
+      setChapters(updatedChapters);
+      await syncQueueState(novelId, updatedChapters);
+      if (!isMountedRef.current) {
+        return false;
+      }
+
+      const addedCount = Math.max(0, updatedChapters.length - prevCount);
+      if (addedCount > 0) {
+        setRefreshMessage(`目次を更新しました（+${addedCount}話）`);
+      } else {
+        setRefreshMessage("最新の状態です");
+      }
+
+      return true;
+    },
+    [novelId, novelRepository, chapterRepository, syncQueueState],
+  );
+
+  /**
    * 作品トップ HTML をリモートから再取得して最新目次へ更新する（差分更新）。
    * 既存の本文キャッシュや既読・しおり状態は保持される。
    *
@@ -656,37 +697,7 @@ export function useNovelDetail(novelId: string): UseNovelDetailResult {
         }
       }
 
-      const [updatedNovel, updatedChapters] = await Promise.all([
-        novelRepository.getNovelById(novelId),
-        chapterRepository.listChaptersByNovelId(novelId),
-      ]);
-      if (!isMountedRef.current) {
-        return false;
-      }
-
-      if (updatedNovel?.hasNewUpdate) {
-        await novelRepository.clearNewUpdate(novelId);
-        if (!isMountedRef.current) {
-          return false;
-        }
-        setNovel({ ...updatedNovel, hasNewUpdate: false });
-      } else {
-        setNovel(updatedNovel);
-      }
-      setChapters(updatedChapters);
-      await syncQueueState(novelId, updatedChapters);
-      if (!isMountedRef.current) {
-        return false;
-      }
-
-      const addedCount = Math.max(0, updatedChapters.length - prevCount);
-      if (addedCount > 0) {
-        setRefreshMessage(`目次を更新しました（+${addedCount}話）`);
-      } else {
-        setRefreshMessage("最新の状態です");
-      }
-
-      isSuccess = true;
+      isSuccess = await syncRefreshedDetail(prevCount);
     } catch (err: unknown) {
       runIfMounted(() => {
         setError(extractErrorMessage(err, DEFAULT_REFRESH_ERROR_MESSAGE));
@@ -712,7 +723,7 @@ export function useNovelDetail(novelId: string): UseNovelDetailResult {
     novelRepository,
     chapterRepository,
     queueRepository,
-    syncQueueState,
+    syncRefreshedDetail,
     novelId,
     runIfMounted,
     restoreSchedulerProgress,
