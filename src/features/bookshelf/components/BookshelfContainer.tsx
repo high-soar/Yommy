@@ -90,6 +90,10 @@ export const BookshelfContainer: React.FC<BookshelfContainerProps> = ({
     }
   }, [onNavigateRanking, router]);
 
+  const handleCheckUpdates = useCallback(() => {
+    void checkUpdates(true);
+  }, [checkUpdates]);
+
   return (
     <BookshelfPage
       novels={novels}
@@ -102,7 +106,7 @@ export const BookshelfContainer: React.FC<BookshelfContainerProps> = ({
       onSortChange={setSortOrder}
       onToggleFavoriteFilter={toggleFavoriteFilter}
       onToggleFavoriteNovel={toggleFavorite}
-      onCheckUpdates={checkUpdates}
+      onCheckUpdates={handleCheckUpdates}
       onNavigateSearch={handleNavigateSearch}
       onNavigateRanking={handleNavigateRanking}
       onSelectNovel={handleSelectNovel}

@@ -32,8 +32,13 @@ import {
   createDefaultParserRegistry,
 } from "../../../parsers/parserRegistry";
 import type { SyncEngine } from "../../cloud-sync/services/syncEngine";
-import type { CacheNovelProgress, CacheScheduler } from "../../cache/types";
+import type {
+  CacheNovelProgress,
+  CacheScheduler,
+  NovelUpdatedEvent,
+} from "../../cache/types";
 import { createCacheScheduler } from "../../cache/services/cacheScheduler";
+import { fetchFullNovelIndex } from "../../../parsers/fetchFullNovelIndex";
 import workIndexHtml from "../../../parsers/kakuyomu/__fixtures__/work_index.html?raw";
 import episodeContentHtml from "../../../parsers/kakuyomu/__fixtures__/episode_content.html?raw";
 import narouWorkIndexSerializedHtml from "../../../parsers/narou/__fixtures__/work_index_serialized.html?raw";
@@ -84,11 +89,13 @@ describe("useNovelDetail", () => {
   const createMockCacheScheduler = (): {
     scheduler: CacheScheduler;
     emitProgress: (progress: CacheNovelProgress) => void;
+    emitNovelUpdated: (event: NovelUpdatedEvent) => void;
   } => {
     const listeners = new Map<
       string,
       Set<(progress: CacheNovelProgress) => void>
     >();
+    const novelUpdatedListeners = new Set<(event: NovelUpdatedEvent) => void>();
     const scheduler: CacheScheduler = {
       enqueuePrefetch: vi.fn().mockResolvedValue(undefined),
       enqueueBatchCache: vi.fn().mockResolvedValue(undefined),
@@ -102,7 +109,12 @@ describe("useNovelDetail", () => {
         pausedReason: "none",
       }),
       subscribeUpdateCheckProgress: vi.fn().mockReturnValue(() => {}),
-      subscribeNovelUpdated: vi.fn().mockReturnValue(() => {}),
+      subscribeNovelUpdated: vi.fn((listener) => {
+        novelUpdatedListeners.add(listener);
+        return () => {
+          novelUpdatedListeners.delete(listener);
+        };
+      }),
       pauseNovelTasks: vi.fn().mockResolvedValue(undefined),
       cancelNovelTasks: vi.fn().mockResolvedValue(undefined),
       cancelAllTasks: vi.fn().mockResolvedValue(undefined),
@@ -130,7 +142,41 @@ describe("useNovelDetail", () => {
         }
       }
     };
-    return { scheduler, emitProgress };
+    const emitNovelUpdated = (event: NovelUpdatedEvent) => {
+      for (const listener of novelUpdatedListeners) {
+        listener(event);
+      }
+    };
+    return { scheduler, emitProgress, emitNovelUpdated };
+  };
+
+  const delegateRefreshNovelIndex = (
+    scheduler: CacheScheduler,
+    novelRepo: NovelRepository,
+    httpClient: HttpClientBridge,
+  ) => {
+    vi.mocked(scheduler.refreshNovelIndex).mockImplementation(
+      async (targetId) => {
+        const target = await novelRepo.getNovelById(targetId);
+        if (!target) {
+          return null;
+        }
+        const parser = createDefaultParserRegistry().requireParser(
+          target.canonicalUrl,
+        );
+        const parsed = await fetchFullNovelIndex(
+          httpClient,
+          parser,
+          parser.normalizeWorkUrl(target.canonicalUrl),
+        );
+        const upserted = await novelRepo.upsertNovelWithToc(
+          parsed,
+          new Date().toISOString(),
+          { updateOnly: true },
+        );
+        return upserted ? parsed : null;
+      },
+    );
   };
 
   const KAKUYOMU_WORK_ID = "1177354054881162325";
@@ -1809,6 +1855,7 @@ describe("useNovelDetail", () => {
               html: workIndexHtml,
             },
           );
+          delegateRefreshNovelIndex(scheduler, novelRepo, httpClient);
 
           const { result } = renderHook(() => useNovelDetail(seeded.id), {
             wrapper: createWrapper({
@@ -3622,8 +3669,8 @@ describe("useNovelDetail", () => {
         headers: {},
       });
       await pendingRefresh;
-      // refreshToc 自体は 1 回 listChaptersByNovelId を呼ぶが、unmount 後の遅延 reloadDetail は走らない
-      expect(listChaptersSpy).toHaveBeenCalledTimes(listCallsBeforeUnmount + 1);
+      // refreshToc 自体は post-await の isMountedRef ガードで中断され、unmount 後の遅延 reloadDetail も走らない
+      expect(listChaptersSpy).toHaveBeenCalledTimes(listCallsBeforeUnmount);
     });
 
     it("R1-22: confirmDeleteNovel 失敗時は遅延サイレント更新を完了後に実行し、成功（削除完了）時は破棄して reloadDetail を呼ばないこと (AC-ND-28)", async () => {
@@ -4960,6 +5007,7 @@ describe("useNovelDetail", () => {
 
       const httpClient = new MockHttpClient();
       const getHtmlSpy = vi.spyOn(httpClient, "getHtml");
+      delegateRefreshNovelIndex(scheduler, novelRepo, httpClient);
 
       const hookA = renderHook(() => useNovelDetail(seeded.id), {
         wrapper: createWrapper({
@@ -6599,6 +6647,7 @@ describe("useNovelDetail", () => {
       );
 
       const { scheduler, emitProgress } = createMockCacheScheduler();
+      delegateRefreshNovelIndex(scheduler, novelRepo, httpClient);
       const { result } = renderHook(() => useNovelDetail(seeded.id), {
         wrapper: createWrapper({
           novelRepository: novelRepo,
@@ -6879,6 +6928,746 @@ describe("useNovelDetail", () => {
       await waitFor(() => {
         expect(result.current.failedChapterIndexes).toEqual([]);
       });
+    });
+  });
+
+  describe("CacheScheduler 更新・目次取得キュー統合 (Issue #395 MK2)", () => {
+    it("refreshToc: cacheScheduler 注入時は refreshNovelIndex(novelId) に委譲し、直接 httpClient を呼ばず目次と通知・既読新着クリアを同期すること (AC-ND-05)", async () => {
+      const db = await resetTestDb();
+      const novelRepo = new SqlNovelRepository(db);
+      const chapterRepo = new SqlChapterRepository(db);
+      const queueRepo = new SqlQueueRepository(db);
+      const seeded = await seedSampleNovel(novelRepo, 2);
+      await db.execute("UPDATE novels SET has_new_update = 1 WHERE id = ?", [
+        seeded.id,
+      ]);
+
+      const httpClient = new MockHttpClient();
+      const getHtmlSpy = vi.spyOn(httpClient, "getHtml");
+      const { scheduler } = createMockCacheScheduler();
+
+      const callOrder: string[] = [];
+      vi.mocked(scheduler.pauseNovelTasks).mockImplementation(async () => {
+        callOrder.push("pause");
+      });
+      vi.mocked(scheduler.refreshNovelIndex).mockImplementation(
+        async (targetId) => {
+          callOrder.push(`refresh:${targetId}`);
+          const parsed = createDefaultParserRegistry()
+            .requireParser(`https://kakuyomu.jp/works/${KAKUYOMU_WORK_ID}`)
+            .parseNovelIndex(
+              workIndexHtml,
+              `https://kakuyomu.jp/works/${KAKUYOMU_WORK_ID}`,
+            );
+          await novelRepo.upsertNovelWithToc(parsed, "2026-01-02T00:00:00Z", {
+            updateOnly: true,
+          });
+          return parsed;
+        },
+      );
+
+      const { result } = renderHook(() => useNovelDetail(seeded.id), {
+        wrapper: createWrapper({
+          novelRepository: novelRepo,
+          chapterRepository: chapterRepo,
+          queueRepository: queueRepo,
+          httpClient,
+          cacheScheduler: scheduler,
+        }),
+      });
+      await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+      const clearSpy = vi.spyOn(novelRepo, "clearNewUpdate");
+      let ok1 = false;
+      await act(async () => {
+        ok1 = await result.current.refreshToc();
+      });
+
+      expect(ok1).toBe(true);
+      expect(callOrder).toEqual(["pause", `refresh:${seeded.id}`]);
+      expect(getHtmlSpy).not.toHaveBeenCalled();
+      expect(clearSpy).toHaveBeenCalledWith(seeded.id);
+      expect(result.current.novel?.hasNewUpdate).toBe(false);
+      expect(result.current.chapters).toHaveLength(4);
+      expect(result.current.refreshMessage).toBe("目次を更新しました（+2話）");
+
+      // 差分 0 話の場合は「最新の状態です」となる
+      let ok2 = false;
+      await act(async () => {
+        ok2 = await result.current.refreshToc();
+      });
+      expect(ok2).toBe(true);
+      expect(result.current.refreshMessage).toBe("最新の状態です");
+    });
+
+    it("refreshToc: refreshNovelIndex が null（Tombstone / キャンセル）を返した場合は通知やエラーを立てず false で終了し、一時停止していた一括キャッシュの自動再開と保留リロードは維持すること", async () => {
+      const db = await resetTestDb();
+      const novelRepo = new SqlNovelRepository(db);
+      const chapterRepo = new SqlChapterRepository(db);
+      const queueRepo = new SqlQueueRepository(db);
+      const seeded = await seedSampleNovel(novelRepo, 2);
+
+      const { scheduler, emitNovelUpdated } = createMockCacheScheduler();
+      vi.mocked(scheduler.isNovelBatchCaching).mockReturnValue(true);
+
+      let resolveRefresh!: (val: null) => void;
+      vi.mocked(scheduler.refreshNovelIndex).mockImplementationOnce(
+        () =>
+          new Promise<null>((resolve) => {
+            resolveRefresh = resolve;
+          }),
+      );
+
+      const { result } = renderHook(() => useNovelDetail(seeded.id), {
+        wrapper: createWrapper({
+          novelRepository: novelRepo,
+          chapterRepository: chapterRepo,
+          queueRepository: queueRepo,
+          httpClient: new MockHttpClient(),
+          cacheScheduler: scheduler,
+        }),
+      });
+      await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+      let refreshPromise!: Promise<boolean>;
+      act(() => {
+        refreshPromise = result.current.refreshToc();
+      });
+      await waitFor(() => expect(resolveRefresh).toBeDefined());
+
+      // refreshToc 中の background_update は保留され、refreshNovelIndex が null でも finally で回収される
+      await novelRepo.updateBookmark(seeded.id, 2, 0.4);
+      act(() => {
+        emitNovelUpdated({
+          novelId: seeded.id,
+          source: "background_update",
+          totalChapters: 2,
+          hasNewUpdate: false,
+        });
+      });
+
+      let ok = true;
+      await act(async () => {
+        resolveRefresh(null);
+        ok = await refreshPromise;
+      });
+
+      expect(ok).toBe(false);
+      expect(result.current.isRefreshing).toBe(false);
+      expect(result.current.refreshMessage).toBeNull();
+      expect(result.current.error).toBeNull();
+      expect(scheduler.enqueueBatchCache).toHaveBeenCalledWith(
+        seeded.id,
+        [1, 2],
+      );
+      await waitFor(() => {
+        expect(result.current.novel?.bookmarkChapterIndex).toBe(2);
+      });
+    });
+
+    it("refreshToc: refreshNovelIndex が失敗した場合は既存画面を維持してエラーを設定し false を返すこと", async () => {
+      const db = await resetTestDb();
+      const novelRepo = new SqlNovelRepository(db);
+      const chapterRepo = new SqlChapterRepository(db);
+      const queueRepo = new SqlQueueRepository(db);
+      const seeded = await seedSampleNovel(novelRepo, 2);
+
+      const { scheduler } = createMockCacheScheduler();
+      vi.mocked(scheduler.refreshNovelIndex).mockRejectedValueOnce(
+        new Error("Scheduler 目次更新失敗"),
+      );
+
+      const { result } = renderHook(() => useNovelDetail(seeded.id), {
+        wrapper: createWrapper({
+          novelRepository: novelRepo,
+          chapterRepository: chapterRepo,
+          queueRepository: queueRepo,
+          httpClient: new MockHttpClient(),
+          cacheScheduler: scheduler,
+        }),
+      });
+      await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+      let ok = true;
+      await act(async () => {
+        ok = await result.current.refreshToc();
+      });
+
+      expect(ok).toBe(false);
+      expect(result.current.isRefreshing).toBe(false);
+      expect(result.current.error).toBe("Scheduler 目次更新失敗");
+      expect(result.current.chapters).toHaveLength(2);
+    });
+
+    it("refreshToc: 待機中の全 await 境界でアンマウントされた場合は後続 DB 操作と状態更新を抑止すること（cacheScheduler 有無の両経路）", async () => {
+      const parser = createDefaultParserRegistry().requireParser(
+        `https://kakuyomu.jp/works/${KAKUYOMU_WORK_ID}`,
+      );
+      const parsedIndex = parser.parseNovelIndex(
+        workIndexHtml,
+        `https://kakuyomu.jp/works/${KAKUYOMU_WORK_ID}`,
+      );
+
+      // 1) refreshNovelIndex 待機中のアンマウント
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const queueRepo = new SqlQueueRepository(db);
+        const seeded = await seedSampleNovel(novelRepo, 2);
+        const { scheduler } = createMockCacheScheduler();
+
+        let resolveRefresh!: (v: typeof parsedIndex) => void;
+        vi.mocked(scheduler.refreshNovelIndex).mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveRefresh = resolve;
+            }),
+        );
+        const getByIdSpy = vi.spyOn(novelRepo, "getNovelById");
+
+        const hook = renderHook(() => useNovelDetail(seeded.id), {
+          wrapper: createWrapper({
+            novelRepository: novelRepo,
+            chapterRepository: chapterRepo,
+            queueRepository: queueRepo,
+            httpClient: new MockHttpClient(),
+            cacheScheduler: scheduler,
+          }),
+        });
+        await waitFor(() => expect(hook.result.current.isLoading).toBe(false));
+        const callsBefore = getByIdSpy.mock.calls.length;
+
+        let pending!: Promise<boolean>;
+        act(() => {
+          pending = hook.result.current.refreshToc();
+        });
+        await waitFor(() => expect(resolveRefresh).toBeDefined());
+        hook.unmount();
+        resolveRefresh(parsedIndex);
+        expect(await pending).toBe(false);
+        expect(getByIdSpy).toHaveBeenCalledTimes(callsBefore);
+      }
+
+      // 2) getNovelById / listChaptersByNovelId 待機中のアンマウント（共通同期ヘルパー）
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const queueRepo = new SqlQueueRepository(db);
+        const seeded = await seedSampleNovel(novelRepo, 2);
+        const { scheduler } = createMockCacheScheduler();
+        vi.mocked(scheduler.refreshNovelIndex).mockResolvedValueOnce(
+          parsedIndex,
+        );
+
+        const hook = renderHook(() => useNovelDetail(seeded.id), {
+          wrapper: createWrapper({
+            novelRepository: novelRepo,
+            chapterRepository: chapterRepo,
+            queueRepository: queueRepo,
+            httpClient: new MockHttpClient(),
+            cacheScheduler: scheduler,
+          }),
+        });
+        await waitFor(() => expect(hook.result.current.isLoading).toBe(false));
+
+        let resolveGet!: (v: typeof seeded | null) => void;
+        vi.spyOn(novelRepo, "getNovelById").mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveGet = resolve;
+            }),
+        );
+        const clearSpy = vi.spyOn(novelRepo, "clearNewUpdate");
+
+        let pending!: Promise<boolean>;
+        act(() => {
+          pending = hook.result.current.refreshToc();
+        });
+        await waitFor(() => expect(resolveGet).toBeDefined());
+        hook.unmount();
+        resolveGet({ ...seeded, hasNewUpdate: true });
+        expect(await pending).toBe(false);
+        expect(clearSpy).not.toHaveBeenCalled();
+      }
+
+      // 3) clearNewUpdate 待機中のアンマウント
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const queueRepo = new SqlQueueRepository(db);
+        const seeded = await seedSampleNovel(novelRepo, 2);
+        await db.execute("UPDATE novels SET has_new_update = 1 WHERE id = ?", [
+          seeded.id,
+        ]);
+        const { scheduler } = createMockCacheScheduler();
+        vi.mocked(scheduler.refreshNovelIndex).mockResolvedValueOnce(
+          parsedIndex,
+        );
+
+        const hook = renderHook(() => useNovelDetail(seeded.id), {
+          wrapper: createWrapper({
+            novelRepository: novelRepo,
+            chapterRepository: chapterRepo,
+            queueRepository: queueRepo,
+            httpClient: new MockHttpClient(),
+            cacheScheduler: scheduler,
+          }),
+        });
+        await waitFor(() => expect(hook.result.current.isLoading).toBe(false));
+        await db.execute("UPDATE novels SET has_new_update = 1 WHERE id = ?", [
+          seeded.id,
+        ]);
+
+        let resolveClear!: () => void;
+        vi.spyOn(novelRepo, "clearNewUpdate").mockImplementationOnce(
+          () =>
+            new Promise<void>((resolve) => {
+              resolveClear = resolve;
+            }),
+        );
+        const queueListSpy = vi.spyOn(queueRepo, "listByNovelId");
+        const callsBefore = queueListSpy.mock.calls.length;
+
+        let pending!: Promise<boolean>;
+        act(() => {
+          pending = hook.result.current.refreshToc();
+        });
+        await waitFor(() => expect(resolveClear).toBeDefined());
+        hook.unmount();
+        resolveClear();
+        expect(await pending).toBe(false);
+        expect(queueListSpy).toHaveBeenCalledTimes(callsBefore);
+      }
+
+      // 4) syncQueueState 待機中のアンマウント
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const queueRepo = new SqlQueueRepository(db);
+        const seeded = await seedSampleNovel(novelRepo, 2);
+        const { scheduler } = createMockCacheScheduler();
+        vi.mocked(scheduler.refreshNovelIndex).mockResolvedValueOnce(
+          parsedIndex,
+        );
+
+        const hook = renderHook(() => useNovelDetail(seeded.id), {
+          wrapper: createWrapper({
+            novelRepository: novelRepo,
+            chapterRepository: chapterRepo,
+            queueRepository: queueRepo,
+            httpClient: new MockHttpClient(),
+            cacheScheduler: scheduler,
+          }),
+        });
+        await waitFor(() => expect(hook.result.current.isLoading).toBe(false));
+
+        let resolveList!: (v: []) => void;
+        vi.spyOn(queueRepo, "listByNovelId").mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveList = resolve;
+            }),
+        );
+
+        let pending!: Promise<boolean>;
+        act(() => {
+          pending = hook.result.current.refreshToc();
+        });
+        await waitFor(() => expect(resolveList).toBeDefined());
+        hook.unmount();
+        resolveList([]);
+        expect(await pending).toBe(false);
+        expect(hook.result.current.refreshMessage).toBeNull();
+      }
+
+      // 5) cacheScheduler 未注入フォールバック経路: fetchFullNovelIndex / upsertNovelWithToc 待機中アンマウント & 正常・エラー・Tombstone
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const queueRepo = new SqlQueueRepository(db);
+        const seeded = await seedSampleNovel(novelRepo, 2);
+        await db.execute("UPDATE novels SET has_new_update = 1 WHERE id = ?", [
+          seeded.id,
+        ]);
+
+        const httpClient = new MockHttpClient();
+        httpClient.setResponse(
+          `https://kakuyomu.jp/works/${KAKUYOMU_WORK_ID}`,
+          {
+            status: 200,
+            headers: {},
+            html: workIndexHtml,
+          },
+        );
+
+        const hook = renderHook(() => useNovelDetail(seeded.id), {
+          wrapper: createWithoutSchedulerWrapper({
+            novelRepository: novelRepo,
+            chapterRepository: chapterRepo,
+            queueRepository: queueRepo,
+            httpClient,
+          }),
+        });
+        await waitFor(() => expect(hook.result.current.isLoading).toBe(false));
+
+        let okFallback = false;
+        await act(async () => {
+          okFallback = await hook.result.current.refreshToc();
+        });
+        expect(okFallback).toBe(true);
+        expect(hook.result.current.chapters).toHaveLength(4);
+        expect(hook.result.current.refreshMessage).toBe(
+          "目次を更新しました（+2話）",
+        );
+
+        // 差分なし時は「最新の状態です」
+        await act(async () => {
+          okFallback = await hook.result.current.refreshToc();
+        });
+        expect(okFallback).toBe(true);
+        expect(hook.result.current.refreshMessage).toBe("最新の状態です");
+
+        // 外部削除（upsertNovelWithToc -> null）
+        await novelRepo.deleteNovel(seeded.id, 1730000000000);
+        await act(async () => {
+          okFallback = await hook.result.current.refreshToc();
+        });
+        expect(okFallback).toBe(false);
+        hook.unmount();
+      }
+
+      // 6) cacheScheduler 未注入経路: HTTP 待機中・upsertNovelWithToc 待機中アンマウント
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const queueRepo = new SqlQueueRepository(db);
+        const seeded = await seedSampleNovel(novelRepo, 2);
+        const httpClient = new MockHttpClient();
+        let resolveHttp!: (res: HttpResponse) => void;
+        httpClient.setResponse(
+          `https://kakuyomu.jp/works/${KAKUYOMU_WORK_ID}`,
+          () =>
+            new Promise((resolve) => {
+              resolveHttp = resolve;
+            }),
+        );
+
+        const hook1 = renderHook(() => useNovelDetail(seeded.id), {
+          wrapper: createWithoutSchedulerWrapper({
+            novelRepository: novelRepo,
+            chapterRepository: chapterRepo,
+            queueRepository: queueRepo,
+            httpClient,
+          }),
+        });
+        await waitFor(() => expect(hook1.result.current.isLoading).toBe(false));
+        const upsertSpy = vi.spyOn(novelRepo, "upsertNovelWithToc");
+        let pending1!: Promise<boolean>;
+        act(() => {
+          pending1 = hook1.result.current.refreshToc();
+        });
+        await waitFor(() => expect(resolveHttp).toBeDefined());
+        hook1.unmount();
+        resolveHttp({
+          status: 200,
+          headers: {},
+          html: workIndexHtml,
+          url: `https://kakuyomu.jp/works/${KAKUYOMU_WORK_ID}`,
+        });
+        expect(await pending1).toBe(false);
+        expect(upsertSpy).not.toHaveBeenCalled();
+
+        // upsertNovelWithToc 待機中アンマウント
+        const httpClient2 = new MockHttpClient();
+        httpClient2.setResponse(
+          `https://kakuyomu.jp/works/${KAKUYOMU_WORK_ID}`,
+          {
+            status: 200,
+            headers: {},
+            html: workIndexHtml,
+          },
+        );
+        const hook2 = renderHook(() => useNovelDetail(seeded.id), {
+          wrapper: createWithoutSchedulerWrapper({
+            novelRepository: novelRepo,
+            chapterRepository: chapterRepo,
+            queueRepository: queueRepo,
+            httpClient: httpClient2,
+          }),
+        });
+        await waitFor(() => expect(hook2.result.current.isLoading).toBe(false));
+        let resolveUpsert!: (v: typeof seeded | null) => void;
+        vi.spyOn(novelRepo, "upsertNovelWithToc").mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveUpsert = resolve;
+            }),
+        );
+        const getSpy2 = vi.spyOn(novelRepo, "getNovelById");
+        const callsBefore2 = getSpy2.mock.calls.length;
+
+        let pending2!: Promise<boolean>;
+        act(() => {
+          pending2 = hook2.result.current.refreshToc();
+        });
+        await waitFor(() => expect(resolveUpsert).toBeDefined());
+        hook2.unmount();
+        resolveUpsert(seeded);
+        expect(await pending2).toBe(false);
+        expect(getSpy2).toHaveBeenCalledTimes(callsBefore2);
+      }
+    });
+
+    it("subscribeNovelUpdated: background_update のみ購読し、一括キャッシュ中は即時反映・排他操作中は完了後へ遅延・他作品や manual_refresh や削除後は無視すること (AC-ND-32)", async () => {
+      const db = await resetTestDb();
+      const novelRepo = new SqlNovelRepository(db);
+      const chapterRepo = new SqlChapterRepository(db);
+      const queueRepo = new SqlQueueRepository(db);
+      const seeded = await seedSampleNovel(novelRepo, 2);
+
+      const unsubscribeSpy = vi.fn();
+      let capturedListener: ((event: NovelUpdatedEvent) => void) | null = null;
+      const { scheduler, emitProgress } = createMockCacheScheduler();
+      vi.mocked(scheduler.subscribeNovelUpdated).mockImplementation(
+        (listener) => {
+          capturedListener = listener;
+          return unsubscribeSpy;
+        },
+      );
+
+      const { result, unmount } = renderHook(() => useNovelDetail(seeded.id), {
+        wrapper: createWrapper({
+          novelRepository: novelRepo,
+          chapterRepository: chapterRepo,
+          queueRepository: queueRepo,
+          httpClient: new MockHttpClient(),
+          cacheScheduler: scheduler,
+        }),
+      });
+      await waitFor(() => expect(result.current.isLoading).toBe(false));
+      expect(scheduler.subscribeNovelUpdated).toHaveBeenCalledTimes(1);
+
+      const getByIdSpy = vi.spyOn(novelRepo, "getNovelById");
+
+      // manual_refresh と別作品は無視
+      act(() => {
+        capturedListener?.({
+          novelId: seeded.id,
+          source: "manual_refresh",
+          totalChapters: 4,
+          hasNewUpdate: true,
+        });
+        capturedListener?.({
+          novelId: "other-novel",
+          source: "background_update",
+          totalChapters: 4,
+          hasNewUpdate: true,
+        });
+      });
+      expect(getByIdSpy).not.toHaveBeenCalled();
+
+      // 一括キャッシュ中でも background_update は即時サイレント反映する
+      const runningProgress = {
+        novelId: seeded.id,
+        isBatchCaching: true,
+        status: "running" as const,
+        current: 1,
+        total: 2,
+        failedCount: 0,
+        failedChapterIndexes: [],
+        pausedReason: "none" as const,
+      };
+      vi.mocked(scheduler.isNovelBatchCaching).mockReturnValue(true);
+      vi.mocked(scheduler.getNovelProgress).mockReturnValue(runningProgress);
+      await act(async () => {
+        emitProgress(runningProgress);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(result.current.isBatchCaching).toBe(true);
+
+      const parsed3 = createDefaultParserRegistry()
+        .requireParser(`https://kakuyomu.jp/works/${KAKUYOMU_WORK_ID}`)
+        .parseNovelIndex(
+          workIndexHtml,
+          `https://kakuyomu.jp/works/${KAKUYOMU_WORK_ID}`,
+        );
+      await novelRepo.upsertNovelWithToc(parsed3, "2026-01-03T00:00:00Z", {
+        updateOnly: true,
+      });
+
+      await act(async () => {
+        capturedListener?.({
+          novelId: seeded.id,
+          source: "background_update",
+          totalChapters: 4,
+          hasNewUpdate: true,
+        });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      await waitFor(() => {
+        expect(result.current.chapters).toHaveLength(4);
+      });
+      expect(result.current.novel?.totalChapters).toBe(4);
+      expect(result.current.isBatchCaching).toBe(true);
+
+      // confirmDeleteNovel 失敗時は完了後に保留されたサイレントリロードが走る
+      let rejectDelete!: (err: Error) => void;
+      vi.spyOn(novelRepo, "deleteNovel").mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectDelete = reject;
+          }),
+      );
+      let delPromise!: Promise<boolean>;
+      await act(async () => {
+        delPromise = result.current.confirmDeleteNovel();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(rejectDelete).toBeDefined();
+
+      const callsDuringDelete = getByIdSpy.mock.calls.length;
+      await novelRepo.updateBookmark(seeded.id, 3, 0.9);
+      act(() => {
+        capturedListener?.({
+          novelId: seeded.id,
+          source: "background_update",
+          totalChapters: 2,
+          hasNewUpdate: false,
+        });
+      });
+      expect(getByIdSpy).toHaveBeenCalledTimes(callsDuringDelete);
+
+      await act(async () => {
+        rejectDelete(new Error("削除失敗"));
+        expect(await delPromise).toBe(false);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      await waitFor(() => {
+        expect(result.current.novel?.bookmarkChapterIndex).toBe(3);
+      });
+
+      // confirmClearCache 実行中の遅延回収
+      let resolveClear!: (n: number) => void;
+      vi.spyOn(chapterRepo, "deleteCachedBodies").mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveClear = resolve;
+          }),
+      );
+      let clearPromise!: Promise<number>;
+      await act(async () => {
+        clearPromise = result.current.confirmClearCache({ onlyRead: true });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(resolveClear).toBeDefined();
+
+      const callsDuringClear = getByIdSpy.mock.calls.length;
+      await novelRepo.updateBookmark(seeded.id, 4, 0.2);
+      act(() => {
+        capturedListener?.({
+          novelId: seeded.id,
+          source: "background_update",
+          totalChapters: 2,
+          hasNewUpdate: false,
+        });
+      });
+      expect(getByIdSpy).toHaveBeenCalledTimes(callsDuringClear);
+
+      await act(async () => {
+        resolveClear(0);
+        await clearPromise;
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      await waitFor(() => {
+        expect(result.current.novel?.bookmarkChapterIndex).toBe(4);
+      });
+
+      // confirmDeleteNovel 成功後（isDeletedRef.current === true）のイベントは無視
+      await act(async () => {
+        expect(await result.current.confirmDeleteNovel()).toBe(true);
+      });
+      const callsAfterDelete = getByIdSpy.mock.calls.length;
+      act(() => {
+        capturedListener?.({
+          novelId: seeded.id,
+          source: "background_update",
+          totalChapters: 4,
+          hasNewUpdate: true,
+        });
+      });
+      expect(getByIdSpy).toHaveBeenCalledTimes(callsAfterDelete);
+
+      // アンマウント後は購読解除され、仮にリスナーが呼ばれても !isMountedRef.current で無視
+      unmount();
+      expect(unsubscribeSpy).toHaveBeenCalledTimes(1);
+      act(() => {
+        capturedListener?.({
+          novelId: seeded.id,
+          source: "background_update",
+          totalChapters: 4,
+          hasNewUpdate: true,
+        });
+      });
+      expect(getByIdSpy).toHaveBeenCalledTimes(callsAfterDelete);
+    });
+
+    it("実 CacheScheduler 使用時、裏の enqueueUpdateCheck 完了に伴い表示中詳細の目次・全話数がリアルタイム最新化されること (AC-ND-32)", async () => {
+      const db = await resetTestDb();
+      const novelRepo = new SqlNovelRepository(db);
+      const chapterRepo = new SqlChapterRepository(db);
+      const queueRepo = new SqlQueueRepository(db);
+      const seeded = await seedSampleNovel(novelRepo, 2);
+
+      const httpClient = new MockHttpClient();
+      httpClient.setResponse(`https://kakuyomu.jp/works/${KAKUYOMU_WORK_ID}`, {
+        status: 200,
+        headers: {},
+        html: workIndexHtml,
+      });
+
+      const scheduler = createCacheScheduler({
+        novelRepository: novelRepo,
+        chapterRepository: chapterRepo,
+        queueRepository: queueRepo,
+        httpClient,
+        parserRegistry: createDefaultParserRegistry(),
+        prefetchIntervalMs: 0,
+      });
+
+      try {
+        const { result, unmount } = renderHook(
+          () => useNovelDetail(seeded.id),
+          {
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              queueRepository: queueRepo,
+              httpClient,
+              cacheScheduler: scheduler,
+            }),
+          },
+        );
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+        expect(result.current.chapters).toHaveLength(2);
+
+        await act(async () => {
+          await scheduler.enqueueUpdateCheck([seeded.id], { force: true });
+        });
+
+        await waitFor(() => {
+          expect(result.current.chapters).toHaveLength(4);
+          expect(result.current.novel?.totalChapters).toBe(4);
+        });
+        unmount();
+      } finally {
+        scheduler.dispose();
+      }
     });
   });
 });

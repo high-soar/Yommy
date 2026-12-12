@@ -1,16 +1,106 @@
 import { renderHook, act, waitFor } from "@testing-library/react";
-import React from "react";
+import React, { useEffect, useMemo, useRef } from "react";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { ServiceProvider } from "../../../app/ServiceProvider";
+import {
+  ServiceContext,
+  ServiceProvider,
+  useServices,
+  type ServiceContextValue,
+} from "../../../app/ServiceProvider";
+import * as useBookshelfModule from "./useBookshelf";
 import { useBookshelf } from "./useBookshelf";
 import { resetTestDb } from "../../../storage/adapter/inMemoryDb";
 import { SqlNovelRepository } from "../../../storage/repositories/novelRepository";
+import { SqlChapterRepository } from "../../../storage/repositories/chapterRepository";
+import { SqlQueueRepository } from "../../../storage/repositories/queueRepository";
 import { MockHttpClient } from "../../../bridges/http/mockHttpClient";
-import type { NovelRepository, NovelSummary } from "../../../storage/types";
+import type { HttpClientBridge } from "../../../bridges/http/types";
+import {
+  createDefaultParserRegistry,
+  type ParserRegistry,
+} from "../../../parsers/parserRegistry";
+import type {
+  ChapterRepository,
+  NovelRepository,
+  NovelSummary,
+  QueueRepository,
+} from "../../../storage/types";
 import type { SyncEngine } from "../../cloud-sync/services/syncEngine";
+import { createCacheScheduler } from "../../cache/services/cacheScheduler";
+import type {
+  CacheScheduler,
+  NovelUpdatedEvent,
+  UpdateCheckProgress,
+} from "../../cache/types";
+import { UPDATE_CHECK_THRESHOLD_MS } from "../../../shared/constants/cache";
+import { isUpdateCheckTarget } from "../../../shared/utils/cache";
 import workIndexHtml from "../../../parsers/kakuyomu/__fixtures__/work_index.html?raw";
 import narouWorkIndexSerializedHtml from "../../../parsers/narou/__fixtures__/work_index_serialized.html?raw";
 import narouWorkIndexPage2Html from "../../../parsers/narou/__fixtures__/work_index_page2.html?raw";
+
+const FastSchedulerBridge: React.FC<{
+  children: React.ReactNode;
+  prefetchIntervalMs?: number;
+}> = ({ children, prefetchIntervalMs = 0 }) => {
+  const services = useServices();
+  const schedulerRef = useRef<CacheScheduler | null>(null);
+  const lastDepsRef = useRef<{
+    novelRepository: NovelRepository;
+    chapterRepository: ChapterRepository;
+    queueRepository: QueueRepository;
+    httpClient: HttpClientBridge;
+    parserRegistry: ParserRegistry;
+  } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      schedulerRef.current?.dispose();
+      schedulerRef.current = null;
+      lastDepsRef.current = null;
+    };
+  }, []);
+
+  const fastServices = useMemo(() => {
+    if (!services.isReady) {
+      return services;
+    }
+    const depsChanged =
+      !lastDepsRef.current ||
+      lastDepsRef.current.novelRepository !== services.novelRepository ||
+      lastDepsRef.current.chapterRepository !== services.chapterRepository ||
+      lastDepsRef.current.queueRepository !== services.queueRepository ||
+      lastDepsRef.current.httpClient !== services.httpClient ||
+      lastDepsRef.current.parserRegistry !== services.parserRegistry;
+    if (depsChanged) {
+      schedulerRef.current?.dispose();
+      schedulerRef.current = createCacheScheduler({
+        novelRepository: services.novelRepository,
+        chapterRepository: services.chapterRepository,
+        queueRepository: services.queueRepository,
+        httpClient: services.httpClient,
+        parserRegistry: services.parserRegistry,
+        prefetchIntervalMs,
+      });
+      lastDepsRef.current = {
+        novelRepository: services.novelRepository,
+        chapterRepository: services.chapterRepository,
+        queueRepository: services.queueRepository,
+        httpClient: services.httpClient,
+        parserRegistry: services.parserRegistry,
+      };
+    }
+    return {
+      ...services,
+      cacheScheduler: schedulerRef.current ?? undefined,
+    };
+  }, [prefetchIntervalMs, services]);
+
+  return React.createElement(
+    ServiceContext.Provider,
+    { value: fastServices },
+    children,
+  );
+};
 
 describe("useBookshelf", () => {
   afterEach(() => {
@@ -27,7 +117,40 @@ describe("useBookshelf", () => {
   const createWrapper =
     (services?: React.ComponentProps<typeof ServiceProvider>["services"]) =>
     ({ children }: { children: React.ReactNode }) =>
-      React.createElement(ServiceProvider, { services }, children);
+      React.createElement(
+        ServiceProvider,
+        { services },
+        services && "cacheScheduler" in services
+          ? children
+          : React.createElement(FastSchedulerBridge, null, children),
+      );
+
+  const createWithoutSchedulerWrapper =
+    (services: {
+      novelRepository: NovelRepository;
+      chapterRepository?: ChapterRepository;
+      queueRepository?: QueueRepository;
+      appSettingsRepository?: ServiceContextValue["appSettingsRepository"];
+      httpClient?: HttpClientBridge;
+      parserRegistry?: ParserRegistry;
+      syncEngine?: SyncEngine;
+    }) =>
+    ({ children }: { children: React.ReactNode }) => {
+      const value = {
+        ...services,
+        httpClient: services.httpClient ?? new MockHttpClient(),
+        parserRegistry:
+          services.parserRegistry ?? createDefaultParserRegistry(),
+        appSettingsRepository: services.appSettingsRepository ?? {
+          getSetting: vi.fn().mockResolvedValue(null),
+          setSetting: vi.fn().mockResolvedValue(undefined),
+        },
+        cacheScheduler: undefined,
+        isReady: true,
+        error: null,
+      } as unknown as ServiceContextValue;
+      return React.createElement(ServiceContext.Provider, { value }, children);
+    };
 
   describe("初回ロードとソート順復元", () => {
     it("初期化完了後に本棚の作品一覧を取得し、未登録時は空配列・既定ソート順 'unread_first' であること (AC-BS-01, AC-BS-11)", async () => {
@@ -351,6 +474,7 @@ describe("useBookshelf", () => {
       const db = await resetTestDb();
       const repo = new SqlNovelRepository(db);
 
+      const nowMs = Date.now();
       // 初回登録
       await repo.upsertNovelWithToc(
         {
@@ -363,7 +487,7 @@ describe("useBookshelf", () => {
           chapters: [],
           nextTocPageUrl: null,
         },
-        "2026-01-01T00:00:00Z",
+        new Date(nowMs - 1000).toISOString(),
       );
 
       // 新着エピソード追加で hasNewUpdate = true にする
@@ -387,7 +511,7 @@ describe("useBookshelf", () => {
           ],
           nextTocPageUrl: null,
         },
-        "2026-01-02T00:00:00Z",
+        new Date(nowMs).toISOString(),
       );
 
       // 他の作品も登録（三項演算子の false 分岐カバー）
@@ -451,8 +575,10 @@ describe("useBookshelf", () => {
             canonicalUrl: "https://kakuyomu.jp/works/1",
             title: "テスト作品",
             hasNewUpdate: true,
+            lastCheckedAt: new Date().toISOString(),
           } as NovelSummary,
         ]),
+        getNovelById: vi.fn().mockResolvedValue(null),
         clearNewUpdate: vi.fn().mockRejectedValue(new Error("NEW解除エラー")),
         upsertNovelWithToc: vi.fn(),
       } as unknown as SqlNovelRepository;
@@ -676,6 +802,7 @@ describe("useBookshelf", () => {
       // 自動更新チェック完了を待機
       await waitFor(() => {
         expect(result.current.isCheckingUpdates).toBe(false);
+        expect(result.current.novels[0]?.totalChapters).toBe(4);
       });
 
       // 目次再取得（fixtureには4話存在）により新着検知
@@ -739,6 +866,10 @@ describe("useBookshelf", () => {
 
       await waitFor(() => {
         expect(result.current.isCheckingUpdates).toBe(false);
+        const normalNovel = result.current.novels.find(
+          (n) => n.id === "kakuyomu:2",
+        );
+        expect(normalNovel?.totalChapters).toBe(4);
       });
 
       // 正常作品が更新されていること
@@ -748,7 +879,7 @@ describe("useBookshelf", () => {
       expect(normalNovel).toBeDefined();
     });
 
-    it("更新チェック途中でアンマウントされた場合、安全に中断されること", async () => {
+    it("cacheScheduler 未注入時、更新チェック途中でアンマウントされた場合に安全に中断されること", async () => {
       const db = await resetTestDb();
       const repo = new SqlNovelRepository(db);
 
@@ -784,7 +915,7 @@ describe("useBookshelf", () => {
       );
 
       const { unmount } = renderHook(() => useBookshelf({ intervalMs: 100 }), {
-        wrapper: createWrapper({
+        wrapper: createWithoutSchedulerWrapper({
           novelRepository: repo,
           httpClient: mockHttp,
         }),
@@ -802,7 +933,7 @@ describe("useBookshelf", () => {
       });
     });
 
-    it("更新チェックのウェイト待機中（sleep）にアンマウントされた場合、安全に中断されること", async () => {
+    it("cacheScheduler 未注入時、更新チェックのウェイト待機中（sleep）にアンマウントされた場合に安全に中断されること", async () => {
       const db = await resetTestDb();
       const repo = new SqlNovelRepository(db);
 
@@ -851,7 +982,7 @@ describe("useBookshelf", () => {
 
       // 500ms ウェイト
       const { unmount } = renderHook(() => useBookshelf({ intervalMs: 500 }), {
-        wrapper: createWrapper({
+        wrapper: createWithoutSchedulerWrapper({
           novelRepository: repo,
           httpClient: mockHttp,
         }),
@@ -928,6 +1059,7 @@ describe("useBookshelf", () => {
       });
 
       await waitFor(() => {
+        expect(requested).toBe(true);
         expect(result.current.isCheckingUpdates).toBe(false);
         expect(result.current.updateCheckProgress).toBeNull();
       });
@@ -1010,7 +1142,9 @@ describe("useBookshelf", () => {
         await firstPromise!;
       });
 
-      expect(result.current.isCheckingUpdates).toBe(false);
+      await waitFor(() => {
+        expect(result.current.isCheckingUpdates).toBe(false);
+      });
     });
 
     it("checkUpdates(false) 呼び出しで1時間経過作品のみが更新対象となること", async () => {
@@ -1078,6 +1212,7 @@ describe("useBookshelf", () => {
 
       // 自動チェック完了を待機
       await waitFor(() => {
+        expect(requestedUrls).toContain("https://kakuyomu.jp/works/1");
         expect(result.current.isCheckingUpdates).toBe(false);
       });
       requestedUrls.length = 0;
@@ -1303,9 +1438,9 @@ describe("useBookshelf", () => {
         },
       );
 
-      // options なしで初期化（デフォルト 1000ms）
+      // options なしで初期化（デフォルト 1000ms: cacheScheduler 未注入フォールバック）
       const { result } = renderHook(() => useBookshelf(), {
-        wrapper: createWrapper({
+        wrapper: createWithoutSchedulerWrapper({
           novelRepository: repo,
           httpClient: mockHttp,
         }),
@@ -2152,8 +2287,21 @@ describe("useBookshelf", () => {
           { ...novel1Fav, lastCheckedAt: new Date().toISOString() },
           { ...novel2NotFav, lastCheckedAt: new Date().toISOString() },
         ]),
-        getNovelById: vi.fn().mockResolvedValue(null),
-        upsertNovelWithToc: vi.fn().mockResolvedValue({ id: novel1Fav.id }),
+        getNovelById: vi.fn().mockImplementation(async (id: string) =>
+          id === novel1Fav.id
+            ? {
+                ...novel1Fav,
+                synopsis: "あらすじ",
+                lastCheckedAt: new Date().toISOString(),
+              }
+            : null,
+        ),
+        upsertNovelWithToc: vi.fn().mockResolvedValue({
+          ...novel1Fav,
+          synopsis: "あらすじ",
+          totalChapters: 4,
+          hasNewUpdate: true,
+        }),
         updateBookmark: vi.fn(),
         setFavorite: vi.fn(),
         deleteNovel: vi.fn(),
@@ -2181,7 +2329,10 @@ describe("useBookshelf", () => {
       });
 
       // お気に入りの novel1Fav のみ upsertNovelWithToc が呼ばれ、novel2NotFav は呼ばれないこと
-      expect(customNovelRepo.upsertNovelWithToc).toHaveBeenCalledTimes(1);
+      await waitFor(() => {
+        expect(customNovelRepo.upsertNovelWithToc).toHaveBeenCalledTimes(1);
+        expect(result.current.isCheckingUpdates).toBe(false);
+      });
     });
 
     it("setFavoriteOnly で例外が発生した場合、エラー状態がセットされること", async () => {
@@ -2393,6 +2544,806 @@ describe("useBookshelf", () => {
       });
       expect(customAppSettingsRepo.setSetting).toHaveBeenCalledTimes(2);
       expect(result.current.favoriteOnly).toBe(false);
+    });
+  });
+
+  describe("CacheScheduler 4段階優先度更新キュー統合 (Issue #395 MK2)", () => {
+    const createMockCacheScheduler = (): {
+      scheduler: CacheScheduler;
+      emitUpdateProgress: (progress: UpdateCheckProgress) => void;
+      emitNovelUpdated: (event: NovelUpdatedEvent) => void;
+    } => {
+      const updateProgressListeners = new Set<
+        (progress: UpdateCheckProgress) => void
+      >();
+      const novelUpdatedListeners = new Set<
+        (event: NovelUpdatedEvent) => void
+      >();
+
+      const scheduler: CacheScheduler = {
+        enqueuePrefetch: vi.fn().mockResolvedValue(undefined),
+        enqueueBatchCache: vi.fn().mockResolvedValue(undefined),
+        enqueueUpdateCheck: vi.fn().mockResolvedValue(undefined),
+        refreshNovelIndex: vi.fn().mockResolvedValue(null),
+        getUpdateCheckProgress: vi.fn().mockReturnValue({
+          isCheckingUpdates: false,
+          status: "idle",
+          current: 0,
+          total: 0,
+          pausedReason: "none",
+        }),
+        subscribeUpdateCheckProgress: vi.fn((listener) => {
+          updateProgressListeners.add(listener);
+          return () => {
+            updateProgressListeners.delete(listener);
+          };
+        }),
+        subscribeNovelUpdated: vi.fn((listener) => {
+          novelUpdatedListeners.add(listener);
+          return () => {
+            novelUpdatedListeners.delete(listener);
+          };
+        }),
+        pauseNovelTasks: vi.fn().mockResolvedValue(undefined),
+        cancelNovelTasks: vi.fn().mockResolvedValue(undefined),
+        cancelAllTasks: vi.fn().mockResolvedValue(undefined),
+        isNovelBatchCaching: vi.fn().mockReturnValue(false),
+        getNovelProgress: vi.fn().mockReturnValue(null),
+        subscribeProgress: vi.fn().mockReturnValue(() => {}),
+        syncNovelProgress: vi.fn().mockResolvedValue(undefined),
+        dispose: vi.fn(),
+      };
+
+      return {
+        scheduler,
+        emitUpdateProgress: (progress) => {
+          for (const listener of updateProgressListeners) {
+            listener(progress);
+          }
+        },
+        emitNovelUpdated: (event) => {
+          for (const listener of novelUpdatedListeners) {
+            listener(event);
+          }
+        },
+      };
+    };
+
+    it("shared/constants/cache および shared/utils/cache から UPDATE_CHECK_THRESHOLD_MS と isUpdateCheckTarget を後方互換再エクスポートすること", () => {
+      expect(useBookshelfModule.UPDATE_CHECK_THRESHOLD_MS).toBe(
+        UPDATE_CHECK_THRESHOLD_MS,
+      );
+      expect(
+        (useBookshelfModule as Record<string, unknown>).isUpdateCheckTarget,
+      ).toBe(isUpdateCheckTarget);
+    });
+
+    it("マウント時に getUpdateCheckProgress が進行中なら進捗を即時復元し、subscribeUpdateCheckProgress と subscribeNovelUpdated に追従し、アンマウント後は State 更新しないこと (AC-BS-17)", async () => {
+      const db = await resetTestDb();
+      const repo = new SqlNovelRepository(db);
+      const nowIso = new Date().toISOString();
+      await repo.upsertNovelWithToc(
+        {
+          siteType: "kakuyomu",
+          remoteWorkId: "1",
+          canonicalUrl: "https://kakuyomu.jp/works/1",
+          title: "作品1",
+          author: "作者1",
+          synopsis: "あらすじ",
+          chapters: [
+            {
+              chapterIndex: 1,
+              remoteChapterId: "c1",
+              partTitle: null,
+              title: "第1話",
+              url: "https://kakuyomu.jp/works/1/episodes/c1",
+              publishedAt: nowIso,
+            },
+          ],
+          nextTocPageUrl: null,
+        },
+        nowIso,
+      );
+
+      const { scheduler, emitUpdateProgress, emitNovelUpdated } =
+        createMockCacheScheduler();
+      vi.mocked(scheduler.getUpdateCheckProgress).mockReturnValue({
+        isCheckingUpdates: true,
+        status: "preempted",
+        current: 1,
+        total: 3,
+        pausedReason: "preempted",
+      });
+
+      const { result, unmount } = renderHook(() => useBookshelf(), {
+        wrapper: createWrapper({
+          novelRepository: repo,
+          cacheScheduler: scheduler,
+        }),
+      });
+
+      await waitFor(() => {
+        expect(result.current.isLoading).toBe(false);
+      });
+
+      // マウント時の進捗即時復元
+      expect(result.current.isCheckingUpdates).toBe(true);
+      expect(result.current.updateCheckProgress).toEqual({
+        current: 1,
+        total: 3,
+      });
+
+      // 1作品更新完了通知でサイレントリロード（isLoading を true にしない）が走り、NEW バッジ・話数・しおりが反映されること
+      await repo.updateBookmark("kakuyomu:1", 1, 1.0);
+      await repo.upsertNovelWithToc(
+        {
+          siteType: "kakuyomu",
+          remoteWorkId: "1",
+          canonicalUrl: "https://kakuyomu.jp/works/1",
+          title: "作品1",
+          author: "作者1",
+          synopsis: "あらすじ",
+          chapters: [
+            {
+              chapterIndex: 1,
+              remoteChapterId: "c1",
+              partTitle: null,
+              title: "第1話",
+              url: "https://kakuyomu.jp/works/1/episodes/c1",
+              publishedAt: nowIso,
+            },
+            {
+              chapterIndex: 2,
+              remoteChapterId: "c2",
+              partTitle: null,
+              title: "第2話",
+              url: "https://kakuyomu.jp/works/1/episodes/c2",
+              publishedAt: nowIso,
+            },
+          ],
+          nextTocPageUrl: null,
+        },
+        nowIso,
+        { updateOnly: true },
+      );
+
+      act(() => {
+        emitNovelUpdated({
+          novelId: "kakuyomu:1",
+          totalChapters: 2,
+          hasNewUpdate: true,
+          source: "background_update",
+        });
+      });
+
+      expect(result.current.isLoading).toBe(false);
+      await waitFor(() => {
+        expect(result.current.novels[0].totalChapters).toBe(2);
+      });
+      expect(result.current.novels[0].hasNewUpdate).toBe(true);
+      expect(result.current.novels[0].bookmarkChapterIndex).toBe(2);
+
+      // 進捗更新・完了で updateCheckProgress が null に戻ること
+      act(() => {
+        emitUpdateProgress({
+          isCheckingUpdates: true,
+          status: "running",
+          current: 2,
+          total: 3,
+          pausedReason: "none",
+        });
+      });
+      expect(result.current.isCheckingUpdates).toBe(true);
+      expect(result.current.updateCheckProgress).toEqual({
+        current: 2,
+        total: 3,
+      });
+
+      act(() => {
+        emitUpdateProgress({
+          isCheckingUpdates: false,
+          status: "completed",
+          current: 3,
+          total: 3,
+          pausedReason: "none",
+        });
+      });
+      expect(result.current.isCheckingUpdates).toBe(false);
+      expect(result.current.updateCheckProgress).toBeNull();
+
+      // アンマウント後に外部から直接リスナーコールバックが発火しても listNovels / State 更新を行わない（isMountedRef ガード）
+      let capturedProgressCb: ((p: UpdateCheckProgress) => void) | undefined;
+      let capturedNovelCb: ((e: NovelUpdatedEvent) => void) | undefined;
+      vi.mocked(scheduler.subscribeUpdateCheckProgress).mockImplementationOnce(
+        (cb) => {
+          capturedProgressCb = cb;
+          return () => {};
+        },
+      );
+      vi.mocked(scheduler.subscribeNovelUpdated).mockImplementationOnce(
+        (cb) => {
+          capturedNovelCb = cb;
+          return () => {};
+        },
+      );
+      const listSpy = vi.spyOn(repo, "listNovels");
+      const guardHook = renderHook(() => useBookshelf(), {
+        wrapper: createWrapper({
+          novelRepository: repo,
+          cacheScheduler: scheduler,
+        }),
+      });
+      await waitFor(() =>
+        expect(guardHook.result.current.isLoading).toBe(false),
+      );
+      const listCallsBeforeUnmount = listSpy.mock.calls.length;
+      guardHook.unmount();
+      act(() => {
+        capturedProgressCb?.({
+          isCheckingUpdates: true,
+          status: "running",
+          current: 1,
+          total: 2,
+          pausedReason: "none",
+        });
+        capturedNovelCb?.({
+          novelId: "kakuyomu:1",
+          totalChapters: 2,
+          hasNewUpdate: true,
+          source: "background_update",
+        });
+      });
+      expect(listSpy).toHaveBeenCalledTimes(listCallsBeforeUnmount);
+      unmount();
+      expect(scheduler.cancelNovelTasks).not.toHaveBeenCalled();
+      expect(scheduler.cancelAllTasks).not.toHaveBeenCalled();
+    });
+
+    it("本棚画面離脱（アンマウント）後も CacheScheduler のバックグラウンド更新確認は継続完走し、進行中の再訪問で進捗が復元されること (AC-BS-17)", async () => {
+      const db = await resetTestDb();
+      const novelRepo = new SqlNovelRepository(db);
+      const chapterRepo = new SqlChapterRepository(db);
+      const queueRepo = new SqlQueueRepository(db);
+
+      const staleIso = new Date(
+        Date.now() - UPDATE_CHECK_THRESHOLD_MS - 60_000,
+      ).toISOString();
+      await novelRepo.upsertNovelWithToc(
+        {
+          siteType: "kakuyomu",
+          remoteWorkId: "1",
+          canonicalUrl: "https://kakuyomu.jp/works/1",
+          title: "作品1",
+          author: "作者1",
+          synopsis: "あらすじ1",
+          chapters: [],
+          nextTocPageUrl: null,
+        },
+        staleIso,
+      );
+      await novelRepo.upsertNovelWithToc(
+        {
+          siteType: "kakuyomu",
+          remoteWorkId: "2",
+          canonicalUrl: "https://kakuyomu.jp/works/2",
+          title: "作品2",
+          author: "作者2",
+          synopsis: "あらすじ2",
+          chapters: [],
+          nextTocPageUrl: null,
+        },
+        staleIso,
+      );
+
+      let releaseWork1!: () => void;
+      const work1Gate = new Promise<void>((resolve) => {
+        releaseWork1 = resolve;
+      });
+      let work1Started!: () => void;
+      const work1Entered = new Promise<void>((resolve) => {
+        work1Started = resolve;
+      });
+
+      const httpClient = new MockHttpClient();
+      httpClient.setResponse("https://kakuyomu.jp/works/1", async () => {
+        work1Started();
+        await work1Gate;
+        return {
+          status: 200,
+          url: "https://kakuyomu.jp/works/1",
+          headers: {},
+          html: workIndexHtml,
+        };
+      });
+      httpClient.setResponse("https://kakuyomu.jp/works/2", () => ({
+        status: 200,
+        url: "https://kakuyomu.jp/works/2",
+        headers: {},
+        html: workIndexHtml,
+      }));
+
+      const scheduler = createCacheScheduler({
+        novelRepository: novelRepo,
+        chapterRepository: chapterRepo,
+        queueRepository: queueRepo,
+        httpClient,
+        parserRegistry: createDefaultParserRegistry(),
+        prefetchIntervalMs: 0,
+      });
+
+      try {
+        const firstHook = renderHook(() => useBookshelf(), {
+          wrapper: createWrapper({
+            novelRepository: novelRepo,
+            chapterRepository: chapterRepo,
+            queueRepository: queueRepo,
+            httpClient,
+            cacheScheduler: scheduler,
+          }),
+        });
+
+        await waitFor(() => {
+          expect(firstHook.result.current.isLoading).toBe(false);
+        });
+        await work1Entered;
+
+        await waitFor(() => {
+          expect(firstHook.result.current.isCheckingUpdates).toBe(true);
+          expect(firstHook.result.current.updateCheckProgress).toEqual({
+            current: 0,
+            total: 2,
+          });
+        });
+
+        // 別画面へ遷移（アンマウント）してもタスクは中断されない
+        firstHook.unmount();
+        expect(scheduler.getUpdateCheckProgress().isCheckingUpdates).toBe(true);
+
+        // 再訪問（再マウント）時に即座に進行中進捗が復元されること
+        const revisitedHook = renderHook(() => useBookshelf(), {
+          wrapper: createWrapper({
+            novelRepository: novelRepo,
+            chapterRepository: chapterRepo,
+            queueRepository: queueRepo,
+            httpClient,
+            cacheScheduler: scheduler,
+          }),
+        });
+
+        await waitFor(() => {
+          expect(revisitedHook.result.current.isLoading).toBe(false);
+        });
+        expect(revisitedHook.result.current.isCheckingUpdates).toBe(true);
+        expect(revisitedHook.result.current.updateCheckProgress).toEqual({
+          current: 0,
+          total: 2,
+        });
+
+        // ゲート解放でバックグラウンド完走し、新着・NEW バッジ反映後に進捗が null へ戻ること
+        releaseWork1();
+        await waitFor(() => {
+          expect(revisitedHook.result.current.isCheckingUpdates).toBe(false);
+          expect(revisitedHook.result.current.updateCheckProgress).toBeNull();
+          expect(revisitedHook.result.current.novels[0].totalChapters).toBe(4);
+          expect(revisitedHook.result.current.novels[1].totalChapters).toBe(4);
+        });
+        expect(revisitedHook.result.current.novels[0].hasNewUpdate).toBe(true);
+        expect(revisitedHook.result.current.novels[1].hasNewUpdate).toBe(true);
+        revisitedHook.unmount();
+      } finally {
+        scheduler.dispose();
+      }
+    });
+
+    it("checkUpdates に MouseEvent 等の非 boolean 引数が渡された場合でも force: true として正規化され、空対象・二重起動（enqueueing 中および scheduler 進行中）も安全にガードされること (No. 550)", async () => {
+      const db = await resetTestDb();
+      const repo = new SqlNovelRepository(db);
+      const recentIso = new Date().toISOString();
+      await repo.upsertNovelWithToc(
+        {
+          siteType: "kakuyomu",
+          remoteWorkId: "1",
+          canonicalUrl: "https://kakuyomu.jp/works/1",
+          title: "最近確認済みお気に入りなし作品",
+          author: "作者1",
+          synopsis: "あらすじ",
+          chapters: [],
+          nextTocPageUrl: null,
+        },
+        recentIso,
+      );
+
+      let resolveEnqueue!: () => void;
+      const enqueueGate = new Promise<void>((resolve) => {
+        resolveEnqueue = resolve;
+      });
+      const { scheduler } = createMockCacheScheduler();
+
+      const { result } = renderHook(() => useBookshelf(), {
+        wrapper: createWrapper({
+          novelRepository: repo,
+          cacheScheduler: scheduler,
+        }),
+      });
+
+      await waitFor(() => {
+        expect(result.current.isLoading).toBe(false);
+      });
+
+      // 1) 非 boolean（React MouseEvent 相当）渡下時は force: true に正規化されること
+      vi.mocked(scheduler.enqueueUpdateCheck).mockImplementationOnce(
+        () => enqueueGate,
+      );
+      let firstCheck!: Promise<void>;
+      let secondCheck!: Promise<void>;
+      act(() => {
+        firstCheck = result.current.checkUpdates({
+          type: "click",
+        } as unknown as boolean);
+        // 同一ティックの連打（isEnqueueingUpdatesRef ガード）
+        secondCheck = result.current.checkUpdates(true);
+      });
+      await act(async () => {
+        resolveEnqueue();
+        await Promise.all([firstCheck, secondCheck]);
+      });
+      expect(scheduler.enqueueUpdateCheck).toHaveBeenCalledTimes(1);
+      expect(scheduler.enqueueUpdateCheck).toHaveBeenCalledWith(
+        ["kakuyomu:1"],
+        { force: true },
+      );
+
+      // 2) isCheckingUpdatesRef.current === false でも scheduler 側が進行中ならガードされること
+      vi.mocked(scheduler.enqueueUpdateCheck).mockClear();
+      vi.mocked(scheduler.getUpdateCheckProgress).mockReturnValue({
+        isCheckingUpdates: true,
+        status: "running",
+        current: 0,
+        total: 1,
+        pausedReason: "none",
+      });
+      await act(async () => {
+        await result.current.checkUpdates(true);
+      });
+      expect(scheduler.enqueueUpdateCheck).not.toHaveBeenCalled();
+
+      // 3) checkUpdates(false) で対象が 0 件のときは enqueueUpdateCheck を呼ばないこと
+      vi.mocked(scheduler.getUpdateCheckProgress).mockReturnValue({
+        isCheckingUpdates: false,
+        status: "idle",
+        current: 0,
+        total: 0,
+        pausedReason: "none",
+      });
+      await act(async () => {
+        await result.current.checkUpdates(false);
+      });
+      expect(scheduler.enqueueUpdateCheck).not.toHaveBeenCalled();
+    });
+
+    it("初回自動更新 enqueueUpdateCheck が reject してもクラッシュや未処理拒否を起こさないこと", async () => {
+      const db = await resetTestDb();
+      const repo = new SqlNovelRepository(db);
+      await repo.upsertNovelWithToc(
+        {
+          siteType: "kakuyomu",
+          remoteWorkId: "1",
+          canonicalUrl: "https://kakuyomu.jp/works/1",
+          title: "自動更新対象",
+          author: "作者",
+          synopsis: "あらすじ",
+          chapters: [],
+          nextTocPageUrl: null,
+        },
+        "2026-01-01T00:00:00Z",
+      );
+      await db.execute("UPDATE novels SET last_checked_at = NULL;");
+
+      const consoleErrorSpy = vi
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+      const { scheduler } = createMockCacheScheduler();
+      vi.mocked(scheduler.enqueueUpdateCheck).mockRejectedValueOnce(
+        new Error("enqueue failure"),
+      );
+
+      const { result } = renderHook(() => useBookshelf(), {
+        wrapper: createWrapper({
+          novelRepository: repo,
+          cacheScheduler: scheduler,
+        }),
+      });
+
+      await waitFor(() => {
+        expect(result.current.isLoading).toBe(false);
+        expect(consoleErrorSpy).toHaveBeenCalled();
+      });
+      expect(result.current.error).toBeNull();
+    });
+
+    it("deleteNovel 実行前に cancelNovelTasks(novelId, { clearQueue: true }) を完了待機し、全 await 中のアンマウントで State 更新を抑止すること (AC-BS-17)", async () => {
+      // Case 1: 正常順序検証（cancelNovelTasks -> deleteNovel -> listNovels）
+      {
+        const callOrder: string[] = [];
+        const { scheduler } = createMockCacheScheduler();
+        vi.mocked(scheduler.cancelNovelTasks).mockImplementation(async () => {
+          callOrder.push("cancelNovelTasks");
+        });
+        const mockRepo: NovelRepository = {
+          listNovels: vi.fn().mockImplementation(async () => {
+            callOrder.push("listNovels");
+            return [];
+          }),
+          getNovelById: vi.fn().mockResolvedValue(null),
+          upsertNovelWithToc: vi.fn(),
+          updateBookmark: vi.fn(),
+          setFavorite: vi.fn(),
+          deleteNovel: vi.fn().mockImplementation(async () => {
+            callOrder.push("deleteNovel");
+          }),
+          clearNewUpdate: vi.fn(),
+          updateLastCheckedAt: vi.fn(),
+        };
+
+        const { result } = renderHook(() => useBookshelf(), {
+          wrapper: createWrapper({
+            novelRepository: mockRepo,
+            cacheScheduler: scheduler,
+          }),
+        });
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+        callOrder.length = 0;
+
+        await act(async () => {
+          await result.current.deleteNovel?.("kakuyomu:1");
+        });
+
+        expect(scheduler.cancelNovelTasks).toHaveBeenCalledWith("kakuyomu:1", {
+          clearQueue: true,
+        });
+        expect(callOrder).toEqual([
+          "cancelNovelTasks",
+          "deleteNovel",
+          "listNovels",
+        ]);
+      }
+
+      // Case 2: cancelNovelTasks 待機中にアンマウントされた場合 deleteNovel へ進まず終了
+      {
+        let resolveCancel!: () => void;
+        const { scheduler } = createMockCacheScheduler();
+        vi.mocked(scheduler.cancelNovelTasks).mockImplementation(
+          () =>
+            new Promise<void>((resolve) => {
+              resolveCancel = resolve;
+            }),
+        );
+        const deleteSpy = vi.fn().mockResolvedValue(undefined);
+        const mockRepo: NovelRepository = {
+          listNovels: vi.fn().mockResolvedValue([]),
+          getNovelById: vi.fn().mockResolvedValue(null),
+          upsertNovelWithToc: vi.fn(),
+          updateBookmark: vi.fn(),
+          setFavorite: vi.fn(),
+          deleteNovel: deleteSpy,
+          clearNewUpdate: vi.fn(),
+          updateLastCheckedAt: vi.fn(),
+        };
+
+        const { result, unmount } = renderHook(() => useBookshelf(), {
+          wrapper: createWrapper({
+            novelRepository: mockRepo,
+            cacheScheduler: scheduler,
+          }),
+        });
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+        let deletePromise!: Promise<void>;
+        act(() => {
+          deletePromise = result.current.deleteNovel!("kakuyomu:1");
+        });
+        await waitFor(() => expect(resolveCancel).toBeDefined());
+        unmount();
+        await act(async () => {
+          resolveCancel();
+          await deletePromise;
+        });
+        expect(deleteSpy).not.toHaveBeenCalled();
+      }
+
+      // Case 3: deleteNovel 待機中にアンマウントされた場合 syncEngine.notifyChanged は呼ばれ、listNovels へ進まず終了
+      {
+        let resolveDelete!: () => void;
+        const { scheduler } = createMockCacheScheduler();
+        const mockSync = {
+          pullAndMerge: vi
+            .fn()
+            .mockResolvedValue({ pulled: false, mergedNovels: 0 }),
+          notifyChanged: vi.fn().mockResolvedValue(undefined),
+        } as unknown as SyncEngine;
+        const listMock = vi.fn().mockResolvedValue([]);
+        const mockRepo: NovelRepository = {
+          listNovels: listMock,
+          getNovelById: vi.fn().mockResolvedValue(null),
+          upsertNovelWithToc: vi.fn(),
+          updateBookmark: vi.fn(),
+          setFavorite: vi.fn(),
+          deleteNovel: vi.fn(
+            () =>
+              new Promise<void>((resolve) => {
+                resolveDelete = resolve;
+              }),
+          ),
+          clearNewUpdate: vi.fn(),
+          updateLastCheckedAt: vi.fn(),
+        };
+
+        const { result, unmount } = renderHook(() => useBookshelf(), {
+          wrapper: createWrapper({
+            novelRepository: mockRepo,
+            cacheScheduler: scheduler,
+            syncEngine: mockSync,
+          }),
+        });
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+        const listCountBefore = listMock.mock.calls.length;
+
+        let deletePromise!: Promise<void>;
+        act(() => {
+          deletePromise = result.current.deleteNovel!("kakuyomu:1");
+        });
+        await waitFor(() => expect(resolveDelete).toBeDefined());
+        unmount();
+        await act(async () => {
+          resolveDelete();
+          await deletePromise;
+        });
+        expect(mockSync.notifyChanged).toHaveBeenCalledTimes(1);
+        expect(listMock).toHaveBeenCalledTimes(listCountBefore);
+      }
+
+      // Case 4: listNovels 待機中にアンマウントされた場合 State 更新を行わず終了
+      {
+        let resolveListAfterDelete!: (val: NovelSummary[]) => void;
+        const { scheduler } = createMockCacheScheduler();
+        const listMock = vi
+          .fn()
+          .mockResolvedValueOnce([])
+          .mockImplementationOnce(
+            () =>
+              new Promise<NovelSummary[]>((resolve) => {
+                resolveListAfterDelete = resolve;
+              }),
+          );
+        const mockRepo: NovelRepository = {
+          listNovels: listMock,
+          getNovelById: vi.fn().mockResolvedValue(null),
+          upsertNovelWithToc: vi.fn(),
+          updateBookmark: vi.fn(),
+          setFavorite: vi.fn(),
+          deleteNovel: vi.fn().mockResolvedValue(undefined),
+          clearNewUpdate: vi.fn(),
+          updateLastCheckedAt: vi.fn(),
+        };
+
+        const { result, unmount } = renderHook(() => useBookshelf(), {
+          wrapper: createWrapper({
+            novelRepository: mockRepo,
+            cacheScheduler: scheduler,
+          }),
+        });
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+        let deletePromise!: Promise<void>;
+        act(() => {
+          deletePromise = result.current.deleteNovel!("kakuyomu:1");
+        });
+        await waitFor(() => expect(resolveListAfterDelete).toBeDefined());
+        unmount();
+        await act(async () => {
+          resolveListAfterDelete([
+            {
+              id: "kakuyomu:remaining",
+              siteType: "kakuyomu",
+              remoteWorkId: "remaining",
+              canonicalUrl: "https://kakuyomu.jp/works/remaining",
+              title: "残存",
+              author: "作者",
+              totalChapters: 1,
+              cachedChapters: 0,
+              totalByteSize: 0,
+              bookmarkChapterIndex: null,
+              bookmarkScrollProgress: 0,
+              isFavorite: false,
+              lastCheckedAt: null,
+              lastReadAt: null,
+              createdAt: "2026-01-01T00:00:00Z",
+              updatedAt: "2026-01-01T00:00:00Z",
+            },
+          ]);
+          await deletePromise;
+        });
+        expect(result.current.novels).toEqual([]);
+      }
+    });
+
+    it("cacheScheduler 未注入環境（ServiceContext.Provider value.cacheScheduler=undefined）でも自動・手動更新（checkUpdates）・エラー継続・deleteNovel がフォールバック動作すること", async () => {
+      const db = await resetTestDb();
+      const repo = new SqlNovelRepository(db);
+      const staleIso = new Date(
+        Date.now() - UPDATE_CHECK_THRESHOLD_MS - 60_000,
+      ).toISOString();
+      await repo.upsertNovelWithToc(
+        {
+          siteType: "kakuyomu",
+          remoteWorkId: "1",
+          canonicalUrl: "https://kakuyomu.jp/works/1",
+          title: "作品1",
+          author: "作者1",
+          synopsis: "あらすじ",
+          chapters: [],
+          nextTocPageUrl: null,
+        },
+        staleIso,
+      );
+      await repo.upsertNovelWithToc(
+        {
+          siteType: "kakuyomu",
+          remoteWorkId: "2",
+          canonicalUrl: "https://kakuyomu.jp/works/2",
+          title: "作品2",
+          author: "作者2",
+          synopsis: "あらすじ",
+          chapters: [],
+          nextTocPageUrl: null,
+        },
+        staleIso,
+      );
+      await db.execute("UPDATE novels SET last_checked_at = NULL;");
+
+      const consoleErrorSpy = vi
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+      const httpClient = new MockHttpClient();
+      httpClient.setResponse("https://kakuyomu.jp/works/1", () => {
+        throw new Error("HTTP 500 fallback error");
+      });
+      httpClient.setResponse("https://kakuyomu.jp/works/2", () => ({
+        status: 200,
+        url: "https://kakuyomu.jp/works/2",
+        headers: {},
+        html: workIndexHtml,
+      }));
+
+      const { result } = renderHook(() => useBookshelf({ intervalMs: 0 }), {
+        wrapper: createWithoutSchedulerWrapper({
+          novelRepository: repo,
+          httpClient,
+        }),
+      });
+
+      await waitFor(() => {
+        expect(result.current.isLoading).toBe(false);
+        expect(result.current.isCheckingUpdates).toBe(false);
+        const work2 = result.current.novels.find((n) => n.id === "kakuyomu:2");
+        expect(work2?.totalChapters).toBe(4);
+      });
+      expect(consoleErrorSpy).toHaveBeenCalled();
+
+      await act(async () => {
+        await result.current.checkUpdates(true);
+      });
+      expect(result.current.isCheckingUpdates).toBe(false);
+
+      await act(async () => {
+        await result.current.deleteNovel?.("kakuyomu:1");
+      });
+      expect(result.current.novels).toHaveLength(1);
+
+      await act(async () => {
+        await result.current.checkUpdates(false);
+      });
+      expect(result.current.isCheckingUpdates).toBe(false);
     });
   });
 });

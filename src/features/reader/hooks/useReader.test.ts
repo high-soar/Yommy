@@ -29,7 +29,7 @@ import type {
   ReaderPagingMode,
 } from "../../../storage/types";
 import type { SyncEngine } from "../../cloud-sync/services/syncEngine";
-import type { CacheScheduler } from "../../cache/types";
+import type { CacheScheduler, NovelUpdatedEvent } from "../../cache/types";
 import { createCacheScheduler } from "../../cache/services/cacheScheduler";
 import { SqlQueueRepository } from "../../../storage/repositories/queueRepository";
 import {
@@ -8660,6 +8660,654 @@ describe("useReader", () => {
             remoteChapterIndex: 3,
           });
         });
+      }
+    });
+  });
+
+  describe("CacheScheduler 更新通知購読とメタデータ限定サイレント同期 (Issue #395 MK2)", () => {
+    const createEventMockScheduler = () => {
+      const listeners = new Set<(event: NovelUpdatedEvent) => void>();
+      const unsubscribeSpy = vi.fn();
+      const scheduler: CacheScheduler = {
+        enqueuePrefetch: vi.fn().mockResolvedValue(undefined),
+        enqueueBatchCache: vi.fn().mockResolvedValue(undefined),
+        enqueueUpdateCheck: vi.fn().mockResolvedValue(undefined),
+        refreshNovelIndex: vi.fn().mockResolvedValue(null),
+        getUpdateCheckProgress: vi.fn().mockReturnValue({
+          isCheckingUpdates: false,
+          status: "idle",
+          current: 0,
+          total: 0,
+          pausedReason: "none",
+        }),
+        subscribeUpdateCheckProgress: vi.fn().mockReturnValue(() => {}),
+        subscribeNovelUpdated: vi.fn((listener) => {
+          listeners.add(listener);
+          return () => {
+            listeners.delete(listener);
+            unsubscribeSpy();
+          };
+        }),
+        pauseNovelTasks: vi.fn().mockResolvedValue(undefined),
+        cancelNovelTasks: vi.fn().mockResolvedValue(undefined),
+        cancelAllTasks: vi.fn().mockResolvedValue(undefined),
+        syncNovelProgress: vi.fn().mockResolvedValue(null),
+        getNovelProgress: vi.fn().mockReturnValue(null),
+        isNovelBatchCaching: vi.fn().mockReturnValue(false),
+        subscribeProgress: vi.fn().mockReturnValue(() => {}),
+        dispose: vi.fn(),
+      };
+      const emitNovelUpdated = (event: NovelUpdatedEvent) => {
+        for (const listener of listeners) {
+          listener(event);
+        }
+      };
+      return { scheduler, emitNovelUpdated, unsubscribeSpy };
+    };
+
+    it("最新話閲覧中の更新完了イベント受信時、メタデータのみサイレント更新して即座に hasNextChapter === true になり、しおり・ページ・スクロール・未操作保護・競合状態は一切変更しないこと (AC-RD-35, AC-RD-38)", async () => {
+      // 1) メタデータ限定更新・hasNextChapter・操作中しおり(hasPendingBookmarkRef / hasUserChangedPageRef)非破壊
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 2,
+          cachedCount: 2,
+          bookmarkChapterIndex: 2,
+          bookmarkScrollProgress: 0.25,
+        });
+        await db.execute("UPDATE novels SET last_read_at = ? WHERE id = ?;", [
+          "2026-01-01T00:00:00Z",
+          seeded.id,
+        ]);
+
+        const { scheduler, emitNovelUpdated } = createEventMockScheduler();
+        const { result, unmount } = renderHook(
+          () => useReader({ novelId: seeded.id, chapterIndex: 2 }),
+          {
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              cacheScheduler: scheduler,
+            }),
+          },
+        );
+
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+        expect(result.current.totalChapters).toBe(2);
+        expect(result.current.hasNextChapter).toBe(false);
+
+        act(() => {
+          result.current.setTotalPages(4);
+          result.current.goToPage(3);
+        });
+        const prevPage = result.current.currentPage;
+        const prevScroll = result.current.scrollProgress;
+
+        // DB 側には新メタデータだけでなく意図的に異なるしおり値も設定し、しおりが上書きされないことを検証
+        await db.execute(
+          `UPDATE novels
+           SET title = ?, author = ?, synopsis = ?, total_chapters = ?,
+               latest_episode_published_at = ?, last_checked_at = ?, has_new_update = 1,
+               bookmark_chapter_index = 1, bookmark_scroll_progress = 0.05, last_read_at = ?
+           WHERE id = ?;`,
+          [
+            "更新後タイトル",
+            "更新後著者",
+            "更新後あらすじ",
+            5,
+            "2026-02-01T12:00:00Z",
+            "2026-02-01T12:05:00Z",
+            "2026-02-01T12:10:00Z",
+            seeded.id,
+          ],
+        );
+
+        await act(async () => {
+          emitNovelUpdated({
+            novelId: seeded.id,
+            totalChapters: 5,
+            hasNewUpdate: true,
+            source: "background_update",
+          });
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+
+        expect(result.current.totalChapters).toBe(5);
+        expect(result.current.hasNextChapter).toBe(true);
+        expect(result.current.novel?.title).toBe("更新後タイトル");
+        expect(result.current.novel?.author).toBe("更新後著者");
+        expect(result.current.novel?.synopsis).toBe("更新後あらすじ");
+        expect(result.current.novel?.latestEpisodePublishedAt).toBe(
+          "2026-02-01T12:00:00Z",
+        );
+        expect(result.current.novel?.lastCheckedAt).toBe(
+          "2026-02-01T12:05:00Z",
+        );
+        expect(result.current.novel?.hasNewUpdate).toBe(true);
+        // しおり・既読日時・画面状態は一切破壊されない
+        expect(result.current.novel?.bookmarkChapterIndex).toBe(2);
+        expect(result.current.novel?.bookmarkScrollProgress).toBe(0.25);
+        expect(result.current.novel?.lastReadAt).toBe("2026-01-01T00:00:00Z");
+        expect(result.current.currentPage).toBe(prevPage);
+        expect(result.current.scrollProgress).toBe(prevScroll);
+
+        // hasPendingBookmarkRef が維持されているため flushBookmark で操作中の進捗を保存できる
+        await act(async () => {
+          await result.current.flushBookmark();
+        });
+        const flushed = await novelRepo.getNovelById(seeded.id);
+        expect(flushed?.bookmarkChapterIndex).toBe(2);
+        expect(flushed?.bookmarkScrollProgress).toBeCloseTo(prevScroll, 5);
+        unmount();
+      }
+
+      // 2) 未操作保護 (hasUserChangedPageRef === false) と 1ページ自動保存予約 (isAutoSingleScreenSavePendingRef) の保持、および manual_refresh 反応
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 2,
+          cachedCount: 2,
+          bookmarkChapterIndex: 2,
+          bookmarkScrollProgress: 0.25,
+        });
+
+        const { scheduler, emitNovelUpdated } = createEventMockScheduler();
+        const { result, unmount } = renderHook(
+          () => useReader({ novelId: seeded.id, chapterIndex: 2 }),
+          {
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              cacheScheduler: scheduler,
+            }),
+          },
+        );
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+        act(() => {
+          result.current.setTotalPages(1);
+        });
+        expect(result.current.scrollProgress).toBe(1);
+
+        await db.execute("UPDATE novels SET total_chapters = 4 WHERE id = ?;", [
+          seeded.id,
+        ]);
+        await act(async () => {
+          emitNovelUpdated({
+            novelId: seeded.id,
+            totalChapters: 4,
+            hasNewUpdate: true,
+            source: "manual_refresh",
+          });
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+
+        expect(result.current.hasNextChapter).toBe(true);
+        expect(result.current.scrollProgress).toBe(1);
+
+        // setTotalPages(2) で 1ページ自動保存ロールバック（isAutoSingleScreenSavePendingRef && !hasUserChangedPageRef）が正常作動する
+        act(() => {
+          result.current.setTotalPages(2);
+        });
+        expect(result.current.scrollProgress).toBe(0.25);
+        unmount();
+      }
+
+      // 3) bookmarkConflict 保持中の裏更新でも競合ダイアログ状態が消えないこと
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 2,
+          cachedCount: 2,
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: 0.1,
+        });
+
+        let pullListener:
+          ((res: { pulled: boolean; mergedNovels: number }) => void) | null =
+          null;
+        const mockSyncEngine = {
+          notifyChanged: vi.fn().mockResolvedValue(undefined),
+          subscribePullCompleted: vi.fn((listener) => {
+            pullListener = listener;
+            return () => {};
+          }),
+        };
+        const { scheduler, emitNovelUpdated } = createEventMockScheduler();
+
+        const { result, unmount } = renderHook(
+          () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
+          {
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              syncEngine: mockSyncEngine as unknown as SyncEngine,
+              cacheScheduler: scheduler,
+            }),
+          },
+        );
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+        const newerTs = new Date(Date.now() + 60_000).toISOString();
+        await db.execute(
+          "UPDATE novels SET bookmark_chapter_index = 2, last_read_at = ? WHERE id = ?;",
+          [newerTs, seeded.id],
+        );
+        await act(async () => {
+          pullListener?.({ pulled: true, mergedNovels: 1 });
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+        expect(result.current.bookmarkConflict).toEqual({
+          currentChapterIndex: 1,
+          remoteChapterIndex: 2,
+        });
+
+        await db.execute("UPDATE novels SET total_chapters = 4 WHERE id = ?;", [
+          seeded.id,
+        ]);
+        await act(async () => {
+          emitNovelUpdated({
+            novelId: seeded.id,
+            totalChapters: 4,
+            hasNewUpdate: true,
+            source: "background_update",
+          });
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+
+        expect(result.current.totalChapters).toBe(4);
+        expect(result.current.bookmarkConflict).toEqual({
+          currentChapterIndex: 1,
+          remoteChapterIndex: 2,
+        });
+        unmount();
+      }
+    });
+
+    it("実 CacheScheduler 統合: 最新話閲覧中に裏の enqueueUpdateCheck が完了すると即座に hasNextChapter === true になり、そのまま次話へ遷移できること (AC-RD-35, AC-RD-38)", async () => {
+      const db = await resetTestDb();
+      const novelRepo = new SqlNovelRepository(db);
+      const chapterRepo = new SqlChapterRepository(db);
+      const settingsRepo = new SqlSettingsRepository(db);
+      const queueRepo = new SqlQueueRepository(db);
+      const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+        chapterCount: 2,
+        cachedCount: 2,
+      });
+
+      const httpClient = new MockHttpClient();
+      httpClient.setResponse(`https://kakuyomu.jp/works/${KAKUYOMU_WORK_ID}`, {
+        status: 200,
+        headers: {},
+        html: workIndexHtml,
+      });
+      httpClient.setResponse(/kakuyomu\.jp\/works\/.*\/episodes\/.*/, {
+        status: 200,
+        headers: {},
+        html: episodeContentHtml,
+      });
+
+      const scheduler = createCacheScheduler({
+        novelRepository: novelRepo,
+        chapterRepository: chapterRepo,
+        queueRepository: queueRepo,
+        httpClient,
+        parserRegistry: createDefaultParserRegistry(),
+        prefetchIntervalMs: 0,
+      });
+
+      try {
+        const { result, unmount } = renderHook(
+          () => useReader({ novelId: seeded.id, chapterIndex: 2 }),
+          {
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              httpClient,
+              cacheScheduler: scheduler,
+            }),
+          },
+        );
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+        expect(result.current.hasNextChapter).toBe(false);
+
+        await act(async () => {
+          await scheduler.enqueueUpdateCheck([seeded.id], { force: true });
+        });
+
+        await waitFor(() => {
+          expect(result.current.hasNextChapter).toBe(true);
+          expect(result.current.totalChapters).toBe(4);
+        });
+
+        let moved = false;
+        await act(async () => {
+          moved = await result.current.goToChapter(3);
+        });
+        expect(moved).toBe(true);
+        expect(result.current.chapterIndex).toBe(3);
+        expect(result.current.chapter).not.toBeNull();
+        unmount();
+      } finally {
+        scheduler.dispose();
+      }
+    });
+
+    it("subscribeNovelUpdated: 未初期化(!isReady) / 未注入(!cacheScheduler) / 作品未ロード / 他作品 / null返却 / 例外 / await中のアンマウント・別作品切替・作品喪失の全保護分岐を安全に処理すること", async () => {
+      // 1) isReady === false の間は購読しない
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        const { scheduler } = createEventMockScheduler();
+
+        const notReadyWrapper = ({
+          children,
+        }: {
+          children: React.ReactNode;
+        }) => {
+          const value = {
+            novelRepository: novelRepo,
+            chapterRepository: chapterRepo,
+            settingsRepository: settingsRepo,
+            httpClient: new MockHttpClient(),
+            parserRegistry: createDefaultParserRegistry(),
+            cacheScheduler: scheduler,
+            isReady: false,
+            error: null,
+          } as unknown as ServiceContextValue;
+          return React.createElement(
+            ServiceContext.Provider,
+            { value },
+            children,
+          );
+        };
+
+        const { unmount } = renderHook(
+          () => useReader({ novelId: "n1", chapterIndex: 1 }),
+          { wrapper: notReadyWrapper },
+        );
+        expect(scheduler.subscribeNovelUpdated).not.toHaveBeenCalled();
+        unmount();
+      }
+
+      // 2) cacheScheduler 未注入時も安全に動作する
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 2,
+          cachedCount: 2,
+        });
+        const { result, unmount } = renderHook(
+          () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
+          {
+            wrapper: createWithoutSchedulerWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              httpClient: new MockHttpClient(),
+            }),
+          },
+        );
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+        expect(result.current.novel?.id).toBe(seeded.id);
+        unmount();
+      }
+
+      // 3) ロード中 (!novelRef.current)・他作品・null 返却・DB 例外・await 中アンマウント・unsubscribe
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 2,
+          cachedCount: 2,
+        });
+        const { scheduler, emitNovelUpdated, unsubscribeSpy } =
+          createEventMockScheduler();
+
+        const getNovelSpy = vi.spyOn(novelRepo, "getNovelById");
+        let resolveInitialGet!: (v: NovelRecord | null) => void;
+        getNovelSpy.mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveInitialGet = resolve;
+            }),
+        );
+
+        const { result, unmount } = renderHook(
+          () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
+          {
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              cacheScheduler: scheduler,
+            }),
+          },
+        );
+        await waitFor(() => expect(resolveInitialGet).toBeDefined());
+
+        // 初期ロード完了前 (novelRef.current === null) の通知は無視
+        const callsBeforeReady = getNovelSpy.mock.calls.length;
+        act(() => {
+          emitNovelUpdated({
+            novelId: seeded.id,
+            totalChapters: 3,
+            hasNewUpdate: true,
+            source: "background_update",
+          });
+        });
+        expect(getNovelSpy).toHaveBeenCalledTimes(callsBeforeReady);
+
+        await act(async () => {
+          resolveInitialGet(seeded);
+        });
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+        // 別作品イベントは無視
+        const callsAfterReady = getNovelSpy.mock.calls.length;
+        act(() => {
+          emitNovelUpdated({
+            novelId: "other-novel",
+            totalChapters: 10,
+            hasNewUpdate: true,
+            source: "background_update",
+          });
+        });
+        expect(getNovelSpy).toHaveBeenCalledTimes(callsAfterReady);
+
+        // getNovelById が null を返しても既存 novel を維持
+        getNovelSpy.mockResolvedValueOnce(null);
+        await act(async () => {
+          emitNovelUpdated({
+            novelId: seeded.id,
+            totalChapters: 4,
+            hasNewUpdate: true,
+            source: "background_update",
+          });
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+        expect(result.current.novel?.totalChapters).toBe(2);
+
+        // getNovelById が例外を投げても安全に吸収し既存 novel を維持
+        getNovelSpy.mockRejectedValueOnce(new Error("DB error"));
+        await act(async () => {
+          emitNovelUpdated({
+            novelId: seeded.id,
+            totalChapters: 4,
+            hasNewUpdate: true,
+            source: "background_update",
+          });
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+        expect(result.current.novel?.totalChapters).toBe(2);
+
+        // getNovelById 待機中にアンマウントされても setNovel を呼ばず安全終了
+        let resolveLateUnmount!: (v: NovelRecord | null) => void;
+        getNovelSpy.mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveLateUnmount = resolve;
+            }),
+        );
+        act(() => {
+          emitNovelUpdated({
+            novelId: seeded.id,
+            totalChapters: 4,
+            hasNewUpdate: true,
+            source: "background_update",
+          });
+        });
+        await waitFor(() => expect(resolveLateUnmount).toBeDefined());
+        unmount();
+        expect(unsubscribeSpy).toHaveBeenCalledTimes(1);
+        await act(async () => {
+          resolveLateUnmount({ ...seeded, totalChapters: 99 });
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+      }
+
+      // 4) getNovelById 待機中に別作品へ切替 / 存在しない作品へ切替（!latestInMemory と id 不一致）
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        const novelA = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 2,
+          cachedCount: 2,
+        });
+        const novelB = await novelRepo.upsertNovelWithToc(
+          {
+            siteType: "kakuyomu",
+            remoteWorkId: "999999999",
+            canonicalUrl: "https://kakuyomu.jp/works/999999999",
+            title: "別作品B",
+            author: "著者B",
+            synopsis: "概要B",
+            chapters: [
+              {
+                chapterIndex: 1,
+                remoteChapterId: "b-ep-1",
+                partTitle: null,
+                title: "B第1話",
+                url: "https://kakuyomu.jp/works/999999999/episodes/b-ep-1",
+                publishedAt: "2026-01-01T00:00:00Z",
+              },
+            ],
+            nextTocPageUrl: null,
+          },
+          "2026-01-01T00:00:00Z",
+        );
+        await chapterRepo.saveChapterBody(
+          novelB.id,
+          1,
+          {
+            remoteChapterId: "b-ep-1",
+            title: "B第1話",
+            bodyHtml: "<p>B本文</p>",
+            byteSize: 20,
+            prevChapterUrl: null,
+            nextChapterUrl: null,
+          },
+          new Date().toISOString(),
+        );
+
+        const { scheduler, emitNovelUpdated } = createEventMockScheduler();
+        const getNovelSpy = vi.spyOn(novelRepo, "getNovelById");
+
+        const { result, rerender, unmount } = renderHook(
+          ({ targetId }: { targetId: string }) =>
+            useReader({ novelId: targetId, chapterIndex: 1 }),
+          {
+            initialProps: { targetId: novelA.id },
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              cacheScheduler: scheduler,
+            }),
+          },
+        );
+        await waitFor(() => expect(result.current.novel?.id).toBe(novelA.id));
+
+        // 作品Aの取得待機中に別作品Bへ切替
+        let resolveSwitchB!: (v: NovelRecord | null) => void;
+        getNovelSpy.mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveSwitchB = resolve;
+            }),
+        );
+        act(() => {
+          emitNovelUpdated({
+            novelId: novelA.id,
+            totalChapters: 5,
+            hasNewUpdate: true,
+            source: "background_update",
+          });
+        });
+        await waitFor(() => expect(resolveSwitchB).toBeDefined());
+        rerender({ targetId: novelB.id });
+        await waitFor(() => expect(result.current.novel?.id).toBe(novelB.id));
+        await act(async () => {
+          resolveSwitchB({ ...novelA, title: "A遅れ更新", totalChapters: 5 });
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+        expect(result.current.novel?.id).toBe(novelB.id);
+        expect(result.current.novel?.title).toBe("別作品B");
+
+        // 作品Bの取得待機中に存在しない作品へ切替（novelRef.current === null）
+        let resolveSwitchNull!: (v: NovelRecord | null) => void;
+        getNovelSpy.mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveSwitchNull = resolve;
+            }),
+        );
+        act(() => {
+          emitNovelUpdated({
+            novelId: novelB.id,
+            totalChapters: 3,
+            hasNewUpdate: true,
+            source: "background_update",
+          });
+        });
+        await waitFor(() => expect(resolveSwitchNull).toBeDefined());
+        rerender({ targetId: "missing-novel-id" });
+        await waitFor(() => {
+          expect(result.current.isLoading).toBe(false);
+          expect(result.current.novel).toBeNull();
+        });
+        await act(async () => {
+          resolveSwitchNull({
+            ...novelB,
+            title: "B遅れ更新",
+            totalChapters: 3,
+          });
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+        expect(result.current.novel).toBeNull();
+        unmount();
       }
     });
   });
