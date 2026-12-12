@@ -2,6 +2,93 @@
 @tailwind components;
 @tailwind utilities;
 
+@layer components {
+  .reader-seekbar-input {
+    -webkit-appearance: none;
+    appearance: none;
+    --seekbar-thumb-bg: #059669;
+    --seekbar-thumb-border: #ffffff;
+    --seekbar-thumb-halo: rgb(5 150 105 / 0.28);
+    --seekbar-thumb-shadow:
+      0 1px 3px 0 rgb(0 0 0 / 0.25), 0 1px 2px -1px rgb(0 0 0 / 0.2);
+  }
+
+  @media (prefers-color-scheme: dark) {
+    .reader-seekbar-input {
+      --seekbar-thumb-bg: #10b981;
+      --seekbar-thumb-border: #18181b;
+      --seekbar-thumb-halo: rgb(16 185 129 / 0.35);
+    }
+  }
+
+  .reader-seekbar-input::-webkit-slider-runnable-track {
+    height: 6px;
+    background: transparent;
+    border: none;
+  }
+
+  .reader-seekbar-input::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 16px;
+    height: 16px;
+    box-sizing: border-box;
+    margin-top: -5px;
+    border-radius: 9999px;
+    background-color: var(--seekbar-thumb-bg);
+    border: 2px solid var(--seekbar-thumb-border);
+    box-shadow: var(--seekbar-thumb-shadow);
+    transition:
+      transform 120ms ease-out,
+      box-shadow 120ms ease-out;
+  }
+
+  .reader-seekbar-input:not(:disabled):focus-visible::-webkit-slider-thumb {
+    box-shadow:
+      0 0 0 3px var(--seekbar-thumb-halo),
+      var(--seekbar-thumb-shadow);
+  }
+
+  .reader-seekbar-input:not(:disabled):active::-webkit-slider-thumb {
+    transform: scale(1.15);
+    box-shadow:
+      0 0 0 4px var(--seekbar-thumb-halo),
+      var(--seekbar-thumb-shadow);
+  }
+
+  .reader-seekbar-input::-moz-range-track {
+    height: 6px;
+    background: transparent;
+    border: none;
+  }
+
+  .reader-seekbar-input::-moz-range-thumb {
+    width: 16px;
+    height: 16px;
+    box-sizing: border-box;
+    border-radius: 9999px;
+    background-color: var(--seekbar-thumb-bg);
+    border: 2px solid var(--seekbar-thumb-border);
+    box-shadow: var(--seekbar-thumb-shadow);
+    transition:
+      transform 120ms ease-out,
+      box-shadow 120ms ease-out;
+  }
+
+  .reader-seekbar-input:not(:disabled):focus-visible::-moz-range-thumb {
+    box-shadow:
+      0 0 0 3px var(--seekbar-thumb-halo),
+      var(--seekbar-thumb-shadow);
+  }
+
+  .reader-seekbar-input:not(:disabled):active::-moz-range-thumb {
+    transform: scale(1.15);
+    box-shadow:
+      0 0 0 4px var(--seekbar-thumb-halo),
+      var(--seekbar-thumb-shadow);
+  }
+}
+
 @layer utilities {
   .writing-vertical-rl {
     writing-mode: vertical-rl;

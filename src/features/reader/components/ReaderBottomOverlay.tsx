@@ -82,6 +82,12 @@ export const ReaderBottomOverlay: React.FC<ReaderBottomOverlayProps> = ({
   totalPages = 1,
   onPageChange,
 }) => {
+  const isSeekbarDisabled = totalPages <= 1 || isLoading;
+  const seekbarProgressPercent =
+    totalPages > 1
+      ? Math.min(100, Math.max(0, ((currentPage - 1) / (totalPages - 1)) * 100))
+      : 0;
+
   return (
     <div
       data-testid="reader-bottom-overlay"
@@ -106,19 +112,38 @@ export const ReaderBottomOverlay: React.FC<ReaderBottomOverlayProps> = ({
               {currentPage} / {totalPages} ページ
             </span>
           </div>
-          <input
-            type="range"
-            data-testid="reader-page-seekbar"
-            dir="rtl"
-            min={1}
-            max={totalPages}
-            value={currentPage}
-            disabled={totalPages <= 1 || isLoading}
-            onChange={(e) => onPageChange?.(Number(e.target.value))}
-            aria-label="ページ位置シークバー"
-            aria-valuetext={`${currentPage} / ${totalPages} ページ`}
-            className="w-full h-2 bg-zinc-200 dark:bg-zinc-700 rounded-lg appearance-none cursor-pointer accent-emerald-600 dark:accent-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed"
-          />
+          <div
+            data-testid="reader-page-seekbar-track-wrapper"
+            className={`relative flex items-center h-6 w-full${
+              isSeekbarDisabled ? " opacity-40" : ""
+            }`}
+          >
+            <div
+              data-testid="reader-page-seekbar-track"
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 h-1.5 rounded-full bg-zinc-200 dark:bg-zinc-700 overflow-hidden"
+            >
+              <div
+                data-testid="reader-page-seekbar-fill"
+                data-progress={String(seekbarProgressPercent)}
+                className="absolute right-0 top-0 bottom-0 rounded-full bg-emerald-600 dark:bg-emerald-500"
+                style={{ width: `${seekbarProgressPercent}%` }}
+              />
+            </div>
+            <input
+              type="range"
+              data-testid="reader-page-seekbar"
+              dir="rtl"
+              min={1}
+              max={totalPages}
+              value={currentPage}
+              disabled={isSeekbarDisabled}
+              onChange={(e) => onPageChange?.(Number(e.target.value))}
+              aria-label="ページ位置シークバー"
+              aria-valuetext={`${currentPage} / ${totalPages} ページ`}
+              className="reader-seekbar-input relative z-10 w-full h-6 m-0 bg-transparent appearance-none cursor-pointer disabled:cursor-not-allowed focus:outline-none"
+            />
+          </div>
         </div>
       )}
 
