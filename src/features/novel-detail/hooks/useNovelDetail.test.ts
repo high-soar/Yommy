@@ -1305,6 +1305,7 @@ describe("useNovelDetail", () => {
         const db = await resetTestDb();
         const novelRepo = new SqlNovelRepository(db);
         const chapterRepo = new SqlChapterRepository(db);
+        const queueRepo = new SqlQueueRepository(db);
         const seeded = await seedSampleNovel(novelRepo, 2);
 
         const httpClient = createMockHttpClient();
@@ -1314,6 +1315,7 @@ describe("useNovelDetail", () => {
           wrapper: createWrapper({
             novelRepository: novelRepo,
             chapterRepository: chapterRepo,
+            queueRepository: queueRepo,
             httpClient,
           }),
         });
@@ -1379,6 +1381,7 @@ describe("useNovelDetail", () => {
         const db = await resetTestDb();
         const novelRepo = new SqlNovelRepository(db);
         const chapterRepo = new SqlChapterRepository(db);
+        const queueRepo = new SqlQueueRepository(db);
         const seeded = await seedSampleNovel(novelRepo, 1);
 
         const staleTime = new Date(
@@ -1398,6 +1401,7 @@ describe("useNovelDetail", () => {
           wrapper: createWrapper({
             novelRepository: novelRepo,
             chapterRepository: chapterRepo,
+            queueRepository: queueRepo,
             httpClient,
           }),
         });
@@ -1438,6 +1442,7 @@ describe("useNovelDetail", () => {
         const db = await resetTestDb();
         const novelRepo = new SqlNovelRepository(db);
         const chapterRepo = new SqlChapterRepository(db);
+        const queueRepo = new SqlQueueRepository(db);
         const seeded = await seedSampleNovel(novelRepo, 0);
 
         const httpClient = createMockHttpClient();
@@ -1447,6 +1452,7 @@ describe("useNovelDetail", () => {
           wrapper: createWrapper({
             novelRepository: novelRepo,
             chapterRepository: chapterRepo,
+            queueRepository: queueRepo,
             httpClient,
           }),
         });
@@ -1470,6 +1476,7 @@ describe("useNovelDetail", () => {
         const db = await resetTestDb();
         const novelRepo = new SqlNovelRepository(db);
         const chapterRepo = new SqlChapterRepository(db);
+        const queueRepo = new SqlQueueRepository(db);
         const seeded = await seedSampleNovel(novelRepo, 2);
 
         // 第1話は7日経過した古いキャッシュ
@@ -1509,6 +1516,7 @@ describe("useNovelDetail", () => {
           wrapper: createWrapper({
             novelRepository: novelRepo,
             chapterRepository: chapterRepo,
+            queueRepository: queueRepo,
             httpClient,
           }),
         });
@@ -1550,6 +1558,7 @@ describe("useNovelDetail", () => {
         const db = await resetTestDb();
         const novelRepo = new SqlNovelRepository(db);
         const chapterRepo = new SqlChapterRepository(db);
+        const queueRepo = new SqlQueueRepository(db);
         const seeded = await seedSampleNovel(novelRepo, 3);
 
         const httpClient = createMockHttpClient();
@@ -1559,6 +1568,7 @@ describe("useNovelDetail", () => {
           wrapper: createWrapper({
             novelRepository: novelRepo,
             chapterRepository: chapterRepo,
+            queueRepository: queueRepo,
             httpClient,
           }),
         });
@@ -1604,6 +1614,7 @@ describe("useNovelDetail", () => {
         const db = await resetTestDb();
         const novelRepo = new SqlNovelRepository(db);
         const chapterRepo = new SqlChapterRepository(db);
+        const queueRepo = new SqlQueueRepository(db);
         const seeded = await seedSampleNovel(novelRepo, 2);
 
         const httpClient = new MockHttpClient();
@@ -1623,6 +1634,7 @@ describe("useNovelDetail", () => {
           wrapper: createWrapper({
             novelRepository: novelRepo,
             chapterRepository: chapterRepo,
+            queueRepository: queueRepo,
             httpClient,
           }),
         });
