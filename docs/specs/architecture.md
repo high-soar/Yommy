@@ -2,8 +2,8 @@
 type: spec-architecture
 title: 3層アーキテクチャと共通インターフェース契約（App 全体正本）
 description: Http/Bridge、Parser、Storage、Viewer/UIの3層分離構造、ディレクトリ規約、およびTypeScript基底インターフェース契約の正本。
-status: "Approved"
-updated: "2026-11-20"
+status: "Review (#395)"
+updated: "2026-12-12"
 tags:
   - architecture
   - parser
@@ -63,7 +63,11 @@ tags:
   - ho-40
   - bookmark-advance
   - ho-41
+  - update-check
+  - background-update
+  - ho-43
 related_specs:
+  - docs/specs/changes/issue-395-background-update-check-queue.md
   - docs/specs/changes/archive/issue-375-bookmark-advance-on-update.md
   - docs/specs/changes/archive/issue-371-version-release-automation.md
   - docs/specs/changes/archive/issue-344-priority-cache-scheduler.md
@@ -238,7 +242,7 @@ Yommy/
 │   └── app/src/main/res/              # mipmap-* (ic_launcher*), values/ic_launcher_background.xml
 ├── scripts/                            # 【ビルド・検証・環境同期スクリプト】generate-icons.mjs, serve-storybook.mjs, sync-env.mjs 等
 └── src/                               # 【アプリケーションソースコード】
-    ├── App.tsx                        # ルートコンポーネント（テーマ適用・ルーター配置・OS戻るボタン連携）
+    ├── App.tsx                        # ルートコンポーネント（テーマ適用・ルーター配置・OS戻るボタン・全画面自動Pull/更新確認連携）
     ├── App.stories.tsx
     ├── App.test.tsx
     ├── app/                           # アプリケーション共通設定・DI Provider
@@ -288,10 +292,11 @@ Yommy/
     │   ├── search/                    # SCR-06: 検索画面（カクヨム・小説家になろうサイト切替・作品検索・カードから本棚追加・SCR-02遷移）
     │   ├── ranking/                   # SCR-07: ランキング画面（カクヨム・小説家になろうサイト切替・期間/ジャンル別ランキング・カードから本棚追加・SCR-02遷移）
     │   ├── settings/                  # SCR-05: 設定画面（組版・テーマ・フォント・余白・音量キー送り設定・サンプル文章プレビュー・クラウド同期・キャッシュ管理）
-    │   ├── cache/                     # 優先度付きバックグラウンドキャッシュスケジューラ（high > medium > low）（Issue #344）
-    │   │   ├── types.ts               # CachePriority, CacheBatchStatus, CacheNovelProgress, CacheScheduler, CacheSchedulerDeps 契約定義
+    │   ├── cache/                     # 4段階優先度付きバックグラウンドキュー（high > medium > update > low）（Issue #344, #395）
+    │   │   ├── types.ts               # CachePriority, CacheBatchStatus, CacheNovelProgress, UpdateCheckStatus, UpdateCheckProgress, NovelUpdatedEvent, CacheScheduler, CacheSchedulerDeps 契約定義
+    │   │   ├── hooks/                 # useBackgroundUpdateCheck.ts（全画面起動時・復帰時自動更新確認フック）
     │   │   └── services/
-    │   │       └── cacheScheduler.ts  # 0ms割り込み・1.5sレート制限・download_queue同期・自動再開スケジューラ実装
+    │   │       └── cacheScheduler.ts  # 0ms割り込み・1.5s共有レート制限・download_queue同期・作品更新確認・自動再開スケジューラ実装
     │   └── cloud-sync/                # クラウド同期（Google Drive appDataFolder・SyncEngine）（Issue #120, #342）
     │       ├── types.ts               # YommySyncState, SyncNovelData 等の同期データ型定義
     │       ├── hooks/                 # useBackgroundAutoPull.ts（全画面 5分復帰自動 Pull フック）
@@ -880,9 +885,9 @@ export interface SyncNovelData {
 }
 ```
 
-### 3.7 キャッシュ鮮度・先読み・一括キャッシュ制御ポリシー（v0.3 新設）
+### 3.7 キャッシュ鮮度・先読み・一括キャッシュ・作品更新確認制御ポリシー（v0.3 新設 / v1.2・v1.4 優先度キュー統合）
 
-読書体験の快適化（待ち時間ゼロ）と外部小説サーバーへの負荷低減（503 IP BAN 防止）を両立するため、共通定数モジュール（`src/shared/constants/cache.ts`）に以下の定数を定義し、制御ポリシーを適用します。
+読書体験の快適化（待ち時間ゼロ）と外部小説サーバーへの負荷低減（503 IP BAN 防止）を両立するため、共通定数モジュール（`src/shared/constants/cache.ts`）および共通判定ユーティリティ（`src/shared/utils/cache.ts`）に以下の定数・ヘルパーを定義し、制御ポリシーを適用します。
 
 ```ts
 /** キャッシュの有効期間（7日間） */
@@ -891,11 +896,16 @@ export const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const SHORT_TIMEOUT_MS = 3000;
 /** 未キャッシュ話等の初回取得標準タイムアウト（10秒） */
 export const STANDARD_TIMEOUT_MS = 10000;
-/** 先読みおよび一括キャッシュのリクエスト間隔ウェイト（1.5秒） */
+/** 先読み・作品更新確認・一括キャッシュのレートリミット間隔ウェイト（1.5秒） */
 export const PREFETCH_INTERVAL_MS = 1500;
 /** 読書中の自動先読み対象話数（5話先まで） */
 export const PREFETCH_COUNT = 5;
+/** 自動更新チェックの再確認しきい値（1時間 = 3,600,000 ms、v1.4 Issue #395） */
+export const UPDATE_CHECK_THRESHOLD_MS = 3600000;
 ```
+
+- **作品更新確認対象判定（`src/shared/utils/cache.ts`、`v1.4` Issue #395）**:
+  - `isUpdateCheckTarget(novel: { lastCheckedAt: string | null }, now: number = Date.now()): boolean` により、`lastCheckedAt === null`、`Date.parse(lastCheckedAt)` が `NaN`、または `now - lastChecked >= UPDATE_CHECK_THRESHOLD_MS`（1 時間以上経過）を統一判定する（後方互換のため `useBookshelf.ts` からも再エクスポート）。
 
 1. **キャッシュ鮮度判定（TTL 7日間）**:
    - `chapters.downloaded_at` が現在時刻から `CACHE_TTL_MS`（7日）以内の場合、キャッシュを「有効（Fresh）」とみなし、通信を行わず即座に SQLite の本文を描画する。
@@ -906,19 +916,19 @@ export const PREFETCH_COUNT = 5;
    - **`'high'` / `'medium'` 双方での `AbortSignal` 即時中断制御（`R1-13`）**: `useReader` は初期オンデマンド本文取得および受理済み `goToChapter` の **`'high'` リクエスト（`chapterFetchAbortControllerRef` / `stopChapterFetch()`、`cacheScheduler.enqueuePrefetch({ ..., priority: 'high', signal })` および未注入時フォールバック `fetchAndSaveChapterBody`）** にも、読書中 5 話先読みの **`'medium'` リクエスト（`stopPrefetch()`、`enqueuePrefetch({ ..., priority: 'medium', signal })`）** にもそれぞれ独立した `AbortSignal` を伝播させる。話数プロップ切替・初期ロード中断・受理済み `goToChapter`（既存の `AC-RD-06` 多重遷移ガード通過後）・リーダー画面離脱（アンマウント）時には該当 `AbortController` を即座に `abort()` し、進行中 HTTP 通信を即キャンセルするとともに中断後の State 更新・`isLoading` 解除競合・DB 書き込みを確実に抑止する（`'low'` 一括キャッシュタスクは中断せず完了後に自動再開させる）。また先行先読みタスク（進行中の HTTP 通信含む）の完了・中断待機による直列化、初期ロード通信完了後のマウント状態ガード（`isMounted`）、および `AbortSignal` 連動により、画面離脱後の DB 書き込みを防止する（R1-29）。
 3. **作品詳細での未取得話一括キャッシュと優先度スケジューラ・永続ダウンロードキュー統合（`useNovelDetail` → `CacheScheduler` 優先度 `'low'` / `QueueRepository`、`v0.3` Issue #81 / `v0.9` Issue #268 / `v1.2` Issue #344）**:
    - 作品詳細ヘッダーの3点メニュー内「未取得話を一括キャッシュ」（または中断後の「キャッシュを再開（残りN話）」、失敗後の「失敗した話を再試行（N話）」）操作（`TR-18`、`v1.1` Issue #343）により、未キャッシュエピソード（および TTL 7日経過した古いキャッシュ）を `CacheScheduler.enqueueBatchCache`（優先度 `'low'`）へ委譲し、`CacheScheduler` 内で `QueueRepository`（`download_queue` テーブル）へ `'pending'` 登録（キュー投入完了時に即時 resolve）した上で `PREFETCH_INTERVAL_MS`（1.5秒）間隔で順次直列取得する。
-   - **スケジューラ横断レート制限（`lastNetworkRequestCompletedAt`、`R1-16`）**: `CacheScheduler` は優先度（`'high'` / `'medium'` / `'low'`）を横断して直近の `httpClient.getHtml` 完了時刻 `lastNetworkRequestCompletedAt` を一元管理する。`'low'` タスク開始直前（`'high'` 即時取得や `'medium'` 先読みの HTTP 完了直後に `'low'` を開始・再開する場合を含む）に `elapsed = Date.now() - lastNetworkRequestCompletedAt < PREFETCH_INTERVAL_MS` であれば、残り時間 `remainingMs = PREFETCH_INTERVAL_MS - elapsed`（`1500ms - elapsed`）をウェイトしてから次の HTTP リクエストを送出し、優先度切替を跨いだバースト通信（503 誘発）を防止する（待機中も `activeLowSleeping = true` として新規 `'high'`/`'medium'` による 0ms 再割り込みを許可）。
-   - **`SCR-02` 非ブロッキング ＆ 画面離脱継続**: 一括キャッシュ実行中も `SCR-02` の閲覧操作・リーダー遷移（`TR-04`）をブロックせず、`SCR-02` を離脱（アンマウント）しても `CacheScheduler` 上の `'low'` タスクは中断せずアプリ起動中バックグラウンド継続する。リーダー遷移で `'high'`（即時取得）や `'medium'`（5話先読み）が投入された場合は `'low'` を自動退避（実行中の `'downloading'` 行は `retryCount` を増加させず `'pending'` へ巻き戻し）し、上位優先度キューが空になった時点で残 `'pending'` 話から自動再開する。
+   - **スケジューラ横断レート制限（`lastNetworkRequestCompletedAt`、`R1-16` / `v1.4` Issue #395）**: `CacheScheduler` は全 4 優先度（`'high'` / `'medium'` / `'update'` / `'low'`）を横断して直近のネットワーク通信完了時刻 `lastNetworkRequestCompletedAt` を一元管理する。`'update'` および `'low'` タスク開始直前（`'high'` 即時取得・単体目次更新や `'medium'` 先読みの HTTP 完了直後に `'update'`/`'low'` を開始・再開する場合を含む）に `elapsed = Date.now() - lastNetworkRequestCompletedAt < PREFETCH_INTERVAL_MS` であれば、残り時間 `remainingMs = PREFETCH_INTERVAL_MS - elapsed`（`1500ms - elapsed`）をウェイトしてから次の HTTP リクエストを送出し、優先度切替を跨いだバースト通信（503 誘発）を防止する（待機中も `activeUpdateSleeping` / `activeLowSleeping = true` として上位優先度による再割り込みを許可）。なお `fetchFullNovelIndex` 内部の複数ページ目次間 500ms 間隔（`DEFAULT_TOC_PAGE_INTERVAL_MS`）は維持し、全ページ取得試行の完了時に `lastNetworkRequestCompletedAt` を更新する。
+   - **`SCR-01` / `SCR-02` 非ブロッキング ＆ 画面離脱継続**: 一括キャッシュ（`'low'`）および作品更新確認（`'update'`）の実行中も各画面の閲覧操作・リーダー遷移（`TR-03`, `TR-04`）をブロックせず、`SCR-01` / `SCR-02` を離脱（アンマウント）しても `CacheScheduler` 上のバックグラウンドタスクは中断せずアプリ起動中継続する。リーダー遷移で `'high'`（即時取得）や `'medium'`（5話先読み）、または `SCR-02` で `refreshNovelIndex`（`'high'`）が投入された場合は下位優先度（`'update'` / `'low'`）を自動退避し、上位優先度キューが空になった時点で残タスクから自動再開する（`high > medium > update > low`）。
    - 1話取得開始時にステータスを `'downloading'` へ更新し、保存成功時は `chapterRepository.saveChapterBody` の同一トランザクション内で対象 `download_queue` 行を即時 `DELETE` 削除した上で、進捗購読（`subscribeProgress`）経由で `SCR-02` 表示中または再訪問時にヘッダーの取得済み話数（`cachedChapters`）・容量および各話リストのキャッシュバッジをリアルタイムに更新する（`novels.updated_at` は更新せず保持する、R2-16）。`SCR-02` 再訪問時に `cacheScheduler.isNovelBatchCaching(novelId) === true` の場合は `resetInterruptedToPending` を呼び出さない。
    - 特定話の取得に失敗（通信エラー・タイムアウトかつ既存キャッシュなし）した場合は、ループ全体を中断せず `download_queue` に `status = 'failed'`（`retry_count = retry_count + 1`、`last_error` 記録）として保存し、1.5秒ウェイト後に後続の `'pending'` 話の取得を継続する。ループ完了後に失敗話が存在する場合は該当エピソード行に `取得失敗` バッジ（`episode-failed-badge`）、ヘッダーにエラー通知と `失敗した話を再試行（N話）` ボタンを表示する。
-   - ユーザー手動中断（「中断」ボタン）時は `pauseNovelTasks` で安全に処理を停止して未完了 `'downloading'` 話を `'pending'` に戻して保持する（`キャッシュを再開（残りN話）` へ遷移）。作品削除・本文キャッシュ削除時は `cancelNovelTasks(novelId, { clearQueue })` / `cancelAllTasks({ clearQueue })` で書き込み完了を待機した上で、全削除（`onlyRead: false`）時のみキューをクリアし、既読のみ削除（`onlyRead: true`）時は未読 `'pending'`/`'failed'` キューを保持する（`R1-18`）。またリーダー閲覧・先読み・DOM インポートで既に有効キャッシュ済みとなった話は自動的にキューから除外され、全話取得完了時および全削除時にはキューレコードが自動クリーンアップされる。
-   - **全画面自動 Pull（Tombstone 削除 ＆ 差分目次補完）とのバックグラウンド競合保護（`v1.1` `useBackgroundAutoPull` 協調）**: `useBackgroundAutoPull` は全画面で動作するため、`CacheScheduler` が `'low'`/`'medium'` タスクを実行中に他端末からの Tombstone 削除（`novelRepository.deleteNovel(novelId)` カスケード削除）が発生し得る。このレースコンディションによる `FOREIGN KEY` 例外・削除済み作品への幽霊書き込み・誤失敗記録を防ぐため、`CacheScheduler` は各話の **HTTP 通信直前** および **`httpClient.getHtml` 完了直後（`chapterRepository.saveChapterBody` / `queueRepository.updateStatus` 実行直前）** に `signal.aborted` に加えて **`await chapterRepository.getChapter(novelId, chapterIndex) !== null`** を検証する。`null`（作品または対象話が削除済み）が返った場合、`'low'` タスクであれば残存する同一 `novelId` のメモリ上未処理タスクを破棄し `status: "cancelled"` で安全終了（`saveChapterBody` / `updateStatus` / 失敗加算を実行しない）し、`'high'`/`'medium'` タスクも書き込みを行わず安全中断する。また `SyncEngine` の `mergeExistingNovel` による差分目次自動補完（`upsertNovelWithToc(..., { updateOnly: true })`、`R1-19`）、`saveChapterBody` のアトミックな `download_queue` 削除（`R1-44`）、および `saveChapterBody` / `recalculateNovelStats` の `novels.updated_at` 保持規律（`R1-01`）とも競合なく安全に共存する。
+   - ユーザー手動中断（「中断」ボタン）時は `pauseNovelTasks` で `low` 一括キャッシュのみを安全に停止して未完了 `'downloading'` 話を `'pending'` に戻して保持する（`キャッシュを再開（残りN話）` へ遷移）。作品削除・本文キャッシュ削除時は `cancelNovelTasks(novelId, { clearQueue })` / `cancelAllTasks({ clearQueue })` で `high`/`medium`/`update`/`low` を含めて書き込み完了を待機した上で、全削除（`onlyRead: false`）時のみキューをクリアし、既読のみ削除（`onlyRead: true`）時は未読 `'pending'`/`'failed'` キューを保持する（`R1-18`）。またリーダー閲覧・先読み・DOM インポートで既に有効キャッシュ済みとなった話は自動的にキューから除外され、全話取得完了時および全削除時にはキューレコードが自動クリーンアップされる。
+   - **全画面自動 Pull（Tombstone 削除 ＆ 差分目次補完）とのバックグラウンド競合保護（`v1.1` `useBackgroundAutoPull` 協調）**: `useBackgroundAutoPull` は全画面で動作するため、`CacheScheduler` が `'low'`/`'medium'`/`'update'`/`'high'` タスクを実行中に他端末からの Tombstone 削除（`novelRepository.deleteNovel(novelId)` カスケード削除）が発生し得る。このレースコンディションによる `FOREIGN KEY` 例外・削除済み作品への幽霊書き込み・誤失敗記録を防ぐため、`CacheScheduler` は各話の **HTTP 通信直前** および **`httpClient.getHtml` 完了直後（`chapterRepository.saveChapterBody` / `queueRepository.updateStatus` 実行直前）** に `signal.aborted` に加えて **`await chapterRepository.getChapter(novelId, chapterIndex) !== null`**（作品更新確認 `'update'` および単体目次更新 `refreshNovelIndex` では **`await novelRepository.getNovelById(novelId) !== null`**）を検証する。`null`（作品または対象話が削除済み）が返った場合、`'low'` タスクであれば残存する同一 `novelId` のメモリ上未処理タスクを破棄し `status: "cancelled"` で安全終了（`saveChapterBody` / `updateStatus` / 失敗加算を実行しない）し、`'high'`/`'medium'`/`'update'` タスクも書き込みを行わず安全中断（`refreshNovelIndex` は `null` 返却）する。また `SyncEngine` の `mergeExistingNovel` による差分目次自動補完（`upsertNovelWithToc(..., { updateOnly: true })`、`R1-19`）、`saveChapterBody` のアトミックな `download_queue` 削除（`R1-44`）、および `saveChapterBody` / `recalculateNovelStats` の `novels.updated_at` 保持規律（`R1-01`）とも競合なく安全に共存する。
 
-#### 3.7.1 `CacheScheduler` 契約（`src/features/cache/types.ts`、`v1.2` Issue #344 新設）
+#### 3.7.1 `CacheScheduler` 契約（`src/features/cache/types.ts`、`v1.2` Issue #344 新設 / `v1.4` Issue #395 拡張）
 
-アプリ全体で単一インスタンスとして `ServiceProvider` が **`fallbackDefaultsRef`（`R1-24`）同様の `useRef` 等による安定参照**（再レンダリング時に再生成せずマウント期間中同一参照を保持し、アンマウント時のみ `dispose()` で解放）として保持・提供（`cacheScheduler?: CacheScheduler`）し、リーダー即時取得（`high`）・5話先読み（`medium`）・バックグラウンド一括キャッシュ（`low`）の優先順位調停および 1.5 秒レート制限を一元管理します：
+アプリ全体で単一インスタンスとして `ServiceProvider` が **`fallbackDefaultsRef`（`R1-24`）同様の `useRef` 等による安定参照**（再レンダリング時に再生成せずマウント期間中同一参照を保持し、アンマウント時のみ `dispose()` で解放）として保持・提供（`cacheScheduler?: CacheScheduler`、生成時に `fetchFullNovelIndex` を注入）し、リーダー即時取得・単体目次更新（`high`）・5話先読み（`medium`）・バックグラウンド作品更新確認（`update`）・バックグラウンド一括キャッシュ（`low`）の 4 段階優先順位調停および 1.5 秒共有レート制限を一元管理します：
 
 ```ts
-export type CachePriority = "high" | "medium" | "low";
+export type CachePriority = "high" | "medium" | "update" | "low";
 
 export type CacheBatchStatus =
   "idle" | "running" | "preempted" | "paused" | "completed" | "cancelled";
@@ -934,6 +944,40 @@ export interface CacheNovelProgress {
   pausedReason: "none" | "preempted";
 }
 
+export type UpdateCheckStatus =
+  "idle" | "running" | "preempted" | "completed" | "cancelled";
+
+export interface UpdateCheckProgress {
+  /** 更新確認が実行中または上位割り込み退避中か（status が "running" | "preempted" のとき true、"idle" | "completed" | "cancelled" のとき false） */
+  isCheckingUpdates: boolean;
+  status: UpdateCheckStatus;
+  current: number;
+  total: number;
+  pausedReason: "none" | "preempted";
+}
+
+export interface NovelUpdatedEvent {
+  novelId: string;
+  totalChapters: number;
+  hasNewUpdate: boolean;
+  source: "background_update" | "manual_refresh";
+}
+
+export interface CacheSchedulerDeps {
+  novelRepository: NovelRepository;
+  chapterRepository: ChapterRepository;
+  queueRepository: QueueRepository;
+  httpClient: HttpClientBridge;
+  parserRegistry: ParserRegistry;
+  /** 複数ページ目次取得パイプライン（未指定時は fetchFullNovelIndex を使用） */
+  fetchFullNovelIndex?: typeof fetchFullNovelIndex;
+  /** enqueueBatchCache で除外する累計失敗回数上限（未指定時は無制限で再試行対象に含める） */
+  maxRetryCount?: number;
+  prefetchIntervalMs?: number;
+  timeoutMs?: number;
+  shortTimeoutMs?: number;
+}
+
 export interface CacheScheduler {
   /** 指定優先度（high: 0ms割り込み［既存キャッシュ無ければ失敗時reject］ / medium: 1.5s先読み［失敗時は警告ログのみでrejectしない］）で単話/複数話を取得する */
   enqueuePrefetch(options: {
@@ -944,14 +988,34 @@ export interface CacheScheduler {
   }): Promise<void>;
   /** 作品の未取得話を low 優先度バッチとして download_queue 登録・スケジュールし、キュー投入完了時に即時 resolve する（全話完了までは待機しない） */
   enqueueBatchCache(novelId: string, chapterIndexes: number[]): Promise<void>;
-  /** 一時停止（実行中の 'downloading' は retryCount 非増加で 'pending' に戻し、既存キュー行を保持） */
+  /** バックグラウンド作品更新確認キュー（update 優先度）へ対象作品 ID を投入し、重複排除・force!=true時DB再判定のうえで投入完了時に即時 resolve する */
+  enqueueUpdateCheck(
+    novelIds: string[],
+    options?: { force?: boolean },
+  ): Promise<void>;
+  /** SCR-02 単体目次更新を high 優先度（0ms割り込み・他highとFIFO・updateキュー重複除外）で実行し、取得目次または削除/キャンセル時 null を返す */
+  refreshNovelIndex(
+    novelId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<ParsedNovelIndex | null>;
+  /** 現在のバックグラウンド作品更新確認進捗スナップショットを取得 */
+  getUpdateCheckProgress(): UpdateCheckProgress;
+  /** バックグラウンド作品更新確認の進捗変化を購読 */
+  subscribeUpdateCheckProgress(
+    listener: (progress: UpdateCheckProgress) => void,
+  ): () => void;
+  /** 作品目次更新（background_update / manual_refresh）完了イベントを購読 */
+  subscribeNovelUpdated(
+    listener: (event: NovelUpdatedEvent) => void,
+  ): () => void;
+  /** 一時停止（対象作品の low 一括キャッシュのみ停止し、実行中の 'downloading' は retryCount 非増加で 'pending' に戻す） */
   pauseNovelTasks(novelId: string): Promise<void>;
-  /** 指定作品のタスクを中断・完了待機する（clearQueue !== false で clearNovelQueue を実行） */
+  /** 指定作品の全タスク（high/medium/update/low）を中断・完了待機する（clearQueue !== false で clearNovelQueue を実行） */
   cancelNovelTasks(
     novelId: string,
     options?: { clearQueue?: boolean },
   ): Promise<void>;
-  /** 全作品の全タスクを中断・完了待機する（SCR-05 設定画面キャッシュ一括整理前等に実行、clearQueue !== false で clearAllQueue） */
+  /** 全作品の全タスク（high/medium/update/low）を中断・完了待機する（SCR-05 キャッシュ一括整理前等に実行、clearQueue !== false で clearAllQueue） */
   cancelAllTasks(options?: { clearQueue?: boolean }): Promise<void>;
   /** 対象作品で現在バックグラウンド一括キャッシュがアクティブか判定 */
   isNovelBatchCaching(novelId: string): boolean;
@@ -964,10 +1028,17 @@ export interface CacheScheduler {
   ): () => void;
   /** DOMインポート等の外部保存後にキュー・進捗を再同期 */
   syncNovelProgress(novelId: string): Promise<void>;
-  /** ServiceProvider アンマウント時に全メモリタイマー・コントローラを破棄 */
+  /** ServiceProvider アンマウント時に全メモリタイマー・コントローラ・リスナーを破棄 */
   dispose(): void;
 }
 ```
+
+- **優先度・割り込み・更新確認・キャンセル詳細規則（`v1.4` Issue #395）**:
+  - **4 段階優先度順序**: `high`（リーダー現在話即時取得 / `SCR-02` `refreshNovelIndex`）＞ `medium`（リーダー 5 話先読み）＞ `update`（バックグラウンド作品更新確認）＞ `low`（一括キャッシュ）。
+  - **割り込み退避と重複除外**: `high` 割り込み時は進行中の `update` を `AbortSignal` で 0ms 中断し（ただし同一 `novelId` の `refreshNovelIndex` 割り込み時は先頭戻しせず除去し `total` を整合補正）、`'update'` の場合は `updateQueue` 先頭へ再配置（`current` 非加算）して `isCheckingUpdates: true, status: "preempted", pausedReason: "preempted"` を通知する（`isCheckingUpdates` は `"running"` / `"preempted"` で `true`、`"idle"` / `"completed"` / `"cancelled"` で `false`）。`medium` 割り込み時は `update` がレート制限ウェイト中（`activeUpdateSleeping === true`）なら即退避・先頭再配置、HTTP 通信中（`activeUpdateSleeping === false`）なら現作品完了後に `medium` を優先実行する。`update` がアクティブな間は `low` 一括キャッシュを `preempted` に維持し、上位キュー（`high`/`medium`/`update`）がすべて空になってから `low` を再開する。
+  - **更新確認の失敗耐性と Tombstone 保護**: 1 作品の更新確認失敗時はエラーログを出力してスキップ・`current` を加算し、次作品の更新確認を継続する。通信前後に `novelRepository.getNovelById(novelId) !== null` を検証し、`upsertNovelWithToc(..., { updateOnly: true })` と二重で削除済み作品の復活・Tombstone 消去を防止する（`refreshNovelIndex` の通信前後でも同様に Tombstone 検証し、消失時は `null` を返す）。
+  - **全画面自動更新トリガー（`useBackgroundUpdateCheck`）**: `src/App.tsx`（`AppContent`）内に `useBackgroundAutoPull()` と並置マウントし、`isReady === true` 到達時および `document.visibilityState === "visible"` 復帰ごと（休止閾値なし：`novels.last_checked_at` 1 時間基準で判定）に `isUpdateCheckTarget` を満たす全作品 ID を `cacheScheduler.enqueueUpdateCheck(staleIds, { force: false })` へ自動投入する（0 件時はスキップ、`isScanningRef` で多重スキャン抑止）。
+  - **キャンセル停止範囲**: `pauseNovelTasks(novelId)` は `low` 一括キャッシュのみを停止する一方、`cancelNovelTasks(novelId, options)`（`useBookshelf.deleteNovel` / `useNovelDetail.confirmDeleteNovel` 等）および `cancelAllTasks(options)`（`useStorageCache.clearCache` 等）・`dispose()` は `update`（作品更新確認）および `high` 単体目次更新（`refreshNovelIndex`）を含む待機中・実行中タスクを安全中断・完了待機・除去する。
 
 4. **7日経過キャッシュの短タイムアウトフォールバック**:
    - 取得から 7日以上経過したキャッシュは、閲覧時・先読み時・一括キャッシュ時に `SHORT_TIMEOUT_MS`（3秒）で再取得を試みる。
@@ -1217,7 +1288,7 @@ export interface WebViewDomBridge {
 
 ## 4. テスト環境での DI（依存性注入）と決定論的初期化
 
-- `src/app/ServiceProvider.tsx` を介して `HttpClientBridge`、`AppBridge`、`CloudSyncBridge`、`VolumeKeyBridge`、`WebViewDomBridge`、各 `Repository`（および基底の `DatabaseAdapter`）、およびアプリ共有 `cacheScheduler?: CacheScheduler`（`fallbackDefaultsRef` 同等の `useRef` による再レンダリング時参照安定化 `R1-24`・プロバイダアンマウント時 `dispose()` 解放）を React Context 経由で提供する。
+- `src/app/ServiceProvider.tsx` を介して `HttpClientBridge`、`AppBridge`、`CloudSyncBridge`、`VolumeKeyBridge`、`WebViewDomBridge`、各 `Repository`（および基底の `DatabaseAdapter`）、`fetchFullNovelIndex`、およびアプリ共有 `cacheScheduler?: CacheScheduler`（`fallbackDefaultsRef` 同等の `useRef` による再レンダリング時参照安定化 `R1-24`・生成時に `fetchFullNovelIndex` 注入・プロバイダアンマウント時 `dispose()` 解放）を React Context 経由で提供する。
 - **Android / iOS ネイティブ実行時**: `Capacitor.isNativePlatform()` によりネイティブ環境を自動検知し、`CapacitorHttpClient`、`CapacitorAppBridge`、`CapacitorCloudSyncBridge`、`CapacitorVolumeKeyBridge`、`CapacitorWebViewDomBridge`、および `createDefaultNativeSqliteAdapter`（`CapacitorSqliteAdapter` ＋ `src/storage/schema.ts` の DDL 初期化）を注入する。
 - **Web ブラウザ / Dev 実行時**: `createInMemoryDb`（`sql.js`）および `localStorage` への Base64 バイナリバックアップ（`yommy_sqlite_db_backup`）によるハイブリッド永続化を提供し、`createDefaultMockHttpClient`、`MockAppBridge`、`MockCloudSyncBridge`、`MockVolumeKeyBridge`、および `MockWebViewDomBridge` を使用する。既存 DB バイナリからの復元時にも `initializeDatabaseSchema` によるスキーママイグレーションを確実に実行する。
 - **UT（Vitest）/ Storybook / Playwright IT 実行時**: `MockHttpClient` ＋ `MockAppBridge` ＋ `MockCloudSyncBridge` ＋ `MockVolumeKeyBridge` ＋ `MockWebViewDomBridge` ＋ `InMemoryDatabaseAdapter` を注入し、各テストの開始前に `resetTestDb()` を呼び出して 100% 決定論的な状態で検証する。
