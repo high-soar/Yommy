@@ -129,6 +129,21 @@ export const SettingsTabActive: Story = {
 };
 
 /**
+ * 縦書きページめくり表示・1ページ目（既読塗りつぶし 0%・右端位置）
+ */
+export const PagedFirstPage: Story = {
+  name: "ページめくり（1ページ目・0%・右端）",
+  args: {
+    isOpen: true,
+    chapterIndex: 2,
+    totalChapters: 5,
+    effectivePagingMode: "paged",
+    currentPage: 1,
+    totalPages: 5,
+  },
+};
+
+/**
  * 縦書きページめくり表示時（シークバー表示・全5ページ中2ページ目）
  */
 export const PagedWithSeekbar: Story = {
@@ -139,6 +154,21 @@ export const PagedWithSeekbar: Story = {
     totalChapters: 5,
     effectivePagingMode: "paged",
     currentPage: 2,
+    totalPages: 5,
+  },
+};
+
+/**
+ * 縦書きページめくり表示・最終ページ（既読塗りつぶし 100%・左端位置）
+ */
+export const PagedLastPage: Story = {
+  name: "ページめくり（最終ページ・100%・左端）",
+  args: {
+    isOpen: true,
+    chapterIndex: 2,
+    totalChapters: 5,
+    effectivePagingMode: "paged",
+    currentPage: 5,
     totalPages: 5,
   },
 };
