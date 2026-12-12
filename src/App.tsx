@@ -10,6 +10,7 @@ import { RankingContainer } from "./features/ranking/components/RankingContainer
 import { SettingsContainer } from "./features/settings/components/SettingsContainer";
 import { WebViewImportContainer } from "./features/webview-import/components/WebViewImportContainer";
 import { useBackgroundAutoPull } from "./features/cloud-sync/hooks/useBackgroundAutoPull";
+import { useBackgroundUpdateCheck } from "./features/cache/hooks/useBackgroundUpdateCheck";
 import { BottomTabBar, type BottomTab } from "./shared/ui/BottomTabBar";
 
 /**
@@ -73,6 +74,7 @@ export const AppContent: React.FC<AppContentProps> = ({
   const router = useRouter();
   const { appBridge } = useServices();
   useBackgroundAutoPull();
+  useBackgroundUpdateCheck();
   const isReader = router.route.name === "reader";
   const isBrowser = router.route.name === "browser";
   const activeTab = getActiveTab(router.route.name, router.novelOrigin);

@@ -418,6 +418,9 @@ export const ServiceProvider: React.FC<ServiceProviderProps> = ({
             httpClient,
           });
 
+        const resolvedFetchFullNovelIndex =
+          services?.fetchFullNovelIndex ?? fetchFullNovelIndex;
+
         let cacheScheduler = services?.cacheScheduler;
         if (!cacheScheduler) {
           if (!ownedCacheSchedulerRef.current) {
@@ -427,6 +430,7 @@ export const ServiceProvider: React.FC<ServiceProviderProps> = ({
               queueRepository,
               httpClient,
               parserRegistry,
+              fetchFullNovelIndex: resolvedFetchFullNovelIndex,
             });
           }
           cacheScheduler = ownedCacheSchedulerRef.current;
@@ -447,8 +451,7 @@ export const ServiceProvider: React.FC<ServiceProviderProps> = ({
           webViewDomBridge,
           syncEngine,
           cacheScheduler,
-          fetchFullNovelIndex:
-            services?.fetchFullNovelIndex ?? fetchFullNovelIndex,
+          fetchFullNovelIndex: resolvedFetchFullNovelIndex,
           isReady: true,
           error: null,
         };

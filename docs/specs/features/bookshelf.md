@@ -52,6 +52,7 @@ related_specs:
   - docs/specs/changes/archive/issue-12-bookshelf-and-routing.md
 related_tests:
   - src/App.test.tsx
+  - src/features/cache/hooks/useBackgroundUpdateCheck.test.ts
   - src/features/bookshelf/hooks/useBookshelf.test.ts
   - src/features/bookshelf/components/BookshelfEmptyState.test.tsx
   - src/features/bookshelf/components/NovelCard.test.tsx

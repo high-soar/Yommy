@@ -27,3 +27,8 @@ export const PREFETCH_INTERVAL_MS = 1500;
  * 読書中の自動先読み話数 (5話)
  */
 export const PREFETCH_COUNT = 5;
+
+/**
+ * 自動更新チェックの再確認しきい値 (1時間 = 3,600,000 ms、v1.4 Issue #395)
+ */
+export const UPDATE_CHECK_THRESHOLD_MS = 3600000;

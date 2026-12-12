@@ -34,6 +34,7 @@ import type { QueueRepository } from "../storage/types";
 import { SqlQueueRepository } from "../storage/repositories/queueRepository";
 import * as cacheSchedulerModule from "../features/cache/services/cacheScheduler";
 import type { CacheScheduler } from "../features/cache/types";
+import { fetchFullNovelIndex } from "../parsers/fetchFullNovelIndex";
 
 const { Default, CustomMockServices } = composeStories(stories);
 
@@ -1254,6 +1255,17 @@ describe("ServiceProvider", () => {
       const fakeScheduler: CacheScheduler = {
         enqueuePrefetch: vi.fn(),
         enqueueBatchCache: vi.fn(),
+        enqueueUpdateCheck: vi.fn().mockResolvedValue(undefined),
+        refreshNovelIndex: vi.fn().mockResolvedValue(null),
+        getUpdateCheckProgress: vi.fn(() => ({
+          isCheckingUpdates: false,
+          status: "idle" as const,
+          current: 0,
+          total: 0,
+          pausedReason: "none" as const,
+        })),
+        subscribeUpdateCheckProgress: vi.fn(() => () => {}),
+        subscribeNovelUpdated: vi.fn(() => () => {}),
         pauseNovelTasks: vi.fn(),
         cancelNovelTasks: vi.fn(),
         cancelAllTasks: vi.fn(),
@@ -1291,6 +1303,11 @@ describe("ServiceProvider", () => {
       });
 
       expect(createSpy).toHaveBeenCalledTimes(1);
+      expect(createSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          fetchFullNovelIndex,
+        }),
+      );
       expect(
         (latestContext as ServiceContextValue | null)?.cacheScheduler,
       ).toBe(fakeScheduler);
@@ -1322,6 +1339,17 @@ describe("ServiceProvider", () => {
       const externalScheduler: CacheScheduler = {
         enqueuePrefetch: vi.fn(),
         enqueueBatchCache: vi.fn(),
+        enqueueUpdateCheck: vi.fn().mockResolvedValue(undefined),
+        refreshNovelIndex: vi.fn().mockResolvedValue(null),
+        getUpdateCheckProgress: vi.fn(() => ({
+          isCheckingUpdates: false,
+          status: "idle" as const,
+          current: 0,
+          total: 0,
+          pausedReason: "none" as const,
+        })),
+        subscribeUpdateCheckProgress: vi.fn(() => () => {}),
+        subscribeNovelUpdated: vi.fn(() => () => {}),
         pauseNovelTasks: vi.fn(),
         cancelNovelTasks: vi.fn(),
         cancelAllTasks: vi.fn(),
@@ -1362,6 +1390,31 @@ describe("ServiceProvider", () => {
 
       unmount();
       expect(externalDispose).not.toHaveBeenCalled();
+    });
+
+    it("services.fetchFullNovelIndex をカスタム注入した場合、createCacheScheduler へ同一関数が引き渡されること (Issue #395)", async () => {
+      const customFetchFullNovelIndex = vi.fn();
+      const createSpy = vi.spyOn(cacheSchedulerModule, "createCacheScheduler");
+
+      render(
+        <ServiceProvider
+          services={{
+            fetchFullNovelIndex:
+              customFetchFullNovelIndex as unknown as typeof fetchFullNovelIndex,
+          }}
+        >
+          <div>カスタム fetchFullNovelIndex</div>
+        </ServiceProvider>,
+      );
+
+      await waitFor(() => {
+        expect(createSpy).toHaveBeenCalledTimes(1);
+      });
+      expect(createSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          fetchFullNovelIndex: customFetchFullNovelIndex,
+        }),
+      );
     });
   });
 });
