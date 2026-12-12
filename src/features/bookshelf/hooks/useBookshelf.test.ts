@@ -2751,25 +2751,50 @@ describe("useBookshelf", () => {
       expect(result.current.isCheckingUpdates).toBe(false);
       expect(result.current.updateCheckProgress).toBeNull();
 
-      // アンマウント後はリスナー呼び出しに対して listNovels / State 更新を行わない（isMountedRef ガード）
+      // アンマウント後に外部から直接リスナーコールバックが発火しても listNovels / State 更新を行わない（isMountedRef ガード）
+      let capturedProgressCb: ((p: UpdateCheckProgress) => void) | undefined;
+      let capturedNovelCb: ((e: NovelUpdatedEvent) => void) | undefined;
+      vi.mocked(scheduler.subscribeUpdateCheckProgress).mockImplementationOnce(
+        (cb) => {
+          capturedProgressCb = cb;
+          return () => {};
+        },
+      );
+      vi.mocked(scheduler.subscribeNovelUpdated).mockImplementationOnce(
+        (cb) => {
+          capturedNovelCb = cb;
+          return () => {};
+        },
+      );
       const listSpy = vi.spyOn(repo, "listNovels");
-      unmount();
+      const guardHook = renderHook(() => useBookshelf(), {
+        wrapper: createWrapper({
+          novelRepository: repo,
+          cacheScheduler: scheduler,
+        }),
+      });
+      await waitFor(() =>
+        expect(guardHook.result.current.isLoading).toBe(false),
+      );
+      const listCallsBeforeUnmount = listSpy.mock.calls.length;
+      guardHook.unmount();
       act(() => {
-        emitUpdateProgress({
+        capturedProgressCb?.({
           isCheckingUpdates: true,
           status: "running",
           current: 1,
           total: 2,
           pausedReason: "none",
         });
-        emitNovelUpdated({
+        capturedNovelCb?.({
           novelId: "kakuyomu:1",
           totalChapters: 2,
           hasNewUpdate: true,
           source: "background_update",
         });
       });
-      expect(listSpy).not.toHaveBeenCalled();
+      expect(listSpy).toHaveBeenCalledTimes(listCallsBeforeUnmount);
+      unmount();
       expect(scheduler.cancelNovelTasks).not.toHaveBeenCalled();
       expect(scheduler.cancelAllTasks).not.toHaveBeenCalled();
     });
@@ -3242,7 +3267,7 @@ describe("useBookshelf", () => {
       }
     });
 
-    it("cacheScheduler 未注入環境（ServiceContext.Provider value.cacheScheduler=undefined）でも自動・手動更新（checkUpdates）・deleteNovel がフォールバック動作すること", async () => {
+    it("cacheScheduler 未注入環境（ServiceContext.Provider value.cacheScheduler=undefined）でも自動・手動更新（checkUpdates）・エラー継続・deleteNovel がフォールバック動作すること", async () => {
       const db = await resetTestDb();
       const repo = new SqlNovelRepository(db);
       const staleIso = new Date(
@@ -3261,12 +3286,31 @@ describe("useBookshelf", () => {
         },
         staleIso,
       );
+      await repo.upsertNovelWithToc(
+        {
+          siteType: "kakuyomu",
+          remoteWorkId: "2",
+          canonicalUrl: "https://kakuyomu.jp/works/2",
+          title: "作品2",
+          author: "作者2",
+          synopsis: "あらすじ",
+          chapters: [],
+          nextTocPageUrl: null,
+        },
+        staleIso,
+      );
       await db.execute("UPDATE novels SET last_checked_at = NULL;");
 
+      const consoleErrorSpy = vi
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
       const httpClient = new MockHttpClient();
-      httpClient.setResponse("https://kakuyomu.jp/works/1", () => ({
+      httpClient.setResponse("https://kakuyomu.jp/works/1", () => {
+        throw new Error("HTTP 500 fallback error");
+      });
+      httpClient.setResponse("https://kakuyomu.jp/works/2", () => ({
         status: 200,
-        url: "https://kakuyomu.jp/works/1",
+        url: "https://kakuyomu.jp/works/2",
         headers: {},
         html: workIndexHtml,
       }));
@@ -3281,8 +3325,10 @@ describe("useBookshelf", () => {
       await waitFor(() => {
         expect(result.current.isLoading).toBe(false);
         expect(result.current.isCheckingUpdates).toBe(false);
-        expect(result.current.novels[0]?.totalChapters).toBe(4);
+        const work2 = result.current.novels.find((n) => n.id === "kakuyomu:2");
+        expect(work2?.totalChapters).toBe(4);
       });
+      expect(consoleErrorSpy).toHaveBeenCalled();
 
       await act(async () => {
         await result.current.checkUpdates(true);
@@ -3292,7 +3338,12 @@ describe("useBookshelf", () => {
       await act(async () => {
         await result.current.deleteNovel?.("kakuyomu:1");
       });
-      expect(result.current.novels).toHaveLength(0);
+      expect(result.current.novels).toHaveLength(1);
+
+      await act(async () => {
+        await result.current.checkUpdates(false);
+      });
+      expect(result.current.isCheckingUpdates).toBe(false);
     });
   });
 });

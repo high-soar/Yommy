@@ -2,6 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useServices } from "../../../app/ServiceProvider";
 import type { BookshelfSortOrder, NovelSummary } from "../../../storage/types";
 import { fetchFullNovelIndex } from "../../../parsers/fetchFullNovelIndex";
+import { UPDATE_CHECK_THRESHOLD_MS } from "../../../shared/constants/cache";
+import { isUpdateCheckTarget } from "../../../shared/utils/cache";
+import type { UpdateCheckProgress } from "../../cache/types";
+
+export { UPDATE_CHECK_THRESHOLD_MS, isUpdateCheckTarget };
 
 export interface UseBookshelfOptions {
   /** 更新チェック時のリクエスト間隔ウェイト（ミリ秒、既定値: 1000ms） */
@@ -31,7 +36,6 @@ export interface UseBookshelfResult {
 export const SETTINGS_KEY_BOOKSHELF_SORT_ORDER = "bookshelf_sort_order";
 export const SETTINGS_KEY_BOOKSHELF_FAVORITE_ONLY = "bookshelf_favorite_only";
 export const DEFAULT_UPDATE_CHECK_INTERVAL_MS = 1000;
-export const UPDATE_CHECK_THRESHOLD_MS = 3600000; // 1時間 (60 * 60 * 1000 ms)
 export const DEFAULT_SORT_ORDER: BookshelfSortOrder = "unread_first";
 
 const VALID_SORT_ORDERS: Set<BookshelfSortOrder> = new Set([
@@ -47,17 +51,6 @@ function isValidSortOrder(value: unknown): value is BookshelfSortOrder {
     typeof value === "string" &&
     VALID_SORT_ORDERS.has(value as BookshelfSortOrder)
   );
-}
-
-function isUpdateCheckTarget(novel: NovelSummary, now: number): boolean {
-  if (novel.lastCheckedAt === null) {
-    return true;
-  }
-  const lastChecked = Date.parse(novel.lastCheckedAt);
-  if (Number.isNaN(lastChecked)) {
-    return true;
-  }
-  return now - lastChecked >= UPDATE_CHECK_THRESHOLD_MS;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -77,6 +70,7 @@ export function useBookshelf(
     appSettingsRepository,
     syncEngine,
     cloudSyncBridge,
+    cacheScheduler,
     isReady,
   } = useServices();
 
@@ -96,6 +90,7 @@ export function useBookshelf(
 
   const isMountedRef = useRef<boolean>(true);
   const isCheckingUpdatesRef = useRef<boolean>(false);
+  const isEnqueueingUpdatesRef = useRef<boolean>(false);
   // R2-08: お気に入りトグル（作品ID単位）およびフィルタトグルの非同期処理中連打排他ガード
   const togglingFavoriteIdsRef = useRef<Set<string>>(new Set());
   const isTogglingFilterRef = useRef<boolean>(false);
@@ -186,21 +181,41 @@ export function useBookshelf(
 
   const checkUpdates = useCallback(
     async (forceAll = true): Promise<void> => {
-      if (isCheckingUpdatesRef.current) {
+      if (
+        isCheckingUpdatesRef.current ||
+        isEnqueueingUpdatesRef.current ||
+        cacheScheduler?.getUpdateCheckProgress().isCheckingUpdates
+      ) {
         return;
       }
 
+      const force = forceAll !== false;
       const currentAll = allNovelsRef.current;
       const baseList = favoriteOnlyRef.current
         ? currentAll.filter((novel) => novel.isFavorite)
         : currentAll;
-      const targets = forceAll
+      const targets = force
         ? baseList
         : baseList.filter((novel) => isUpdateCheckTarget(novel, Date.now()));
 
+      if (cacheScheduler) {
+        if (targets.length > 0) {
+          isEnqueueingUpdatesRef.current = true;
+          try {
+            await cacheScheduler.enqueueUpdateCheck(
+              targets.map((novel) => novel.id),
+              { force },
+            );
+          } finally {
+            isEnqueueingUpdatesRef.current = false;
+          }
+        }
+        return;
+      }
+
       await runSequentialUpdateCheck(targets);
     },
-    [runSequentialUpdateCheck],
+    [cacheScheduler, runSequentialUpdateCheck],
   );
 
   // 初回ロード & 自動更新チェック
@@ -242,7 +257,18 @@ export function useBookshelf(
           isUpdateCheckTarget(novel, Date.now()),
         );
         if (autoTargets.length > 0) {
-          runSequentialUpdateCheck(autoTargets);
+          if (cacheScheduler) {
+            void cacheScheduler
+              .enqueueUpdateCheck(
+                autoTargets.map((novel) => novel.id),
+                { force: false },
+              )
+              .catch((err: unknown) => {
+                console.error("Failed to enqueue auto update check:", err);
+              });
+          } else {
+            void runSequentialUpdateCheck(autoTargets);
+          }
         }
 
         // クラウド同期連携: 初回自動 Pull (AC-BS-13, R1-14)
@@ -289,6 +315,7 @@ export function useBookshelf(
     };
   }, [
     appSettingsRepository,
+    cacheScheduler,
     cloudSyncBridge,
     isReady,
     novelRepository,
@@ -450,28 +477,79 @@ export function useBookshelf(
     });
   }, [reloadNovels, syncEngine]);
 
+  const applyUpdateCheckProgress = useCallback(
+    (progress: UpdateCheckProgress) => {
+      if (!isMountedRef.current) {
+        return;
+      }
+      if (progress.isCheckingUpdates) {
+        isCheckingUpdatesRef.current = true;
+        setIsCheckingUpdates(true);
+        setUpdateCheckProgress({
+          current: progress.current,
+          total: progress.total,
+        });
+      } else {
+        isCheckingUpdatesRef.current = false;
+        setIsCheckingUpdates(false);
+        setUpdateCheckProgress(null);
+      }
+    },
+    [],
+  );
+
+  // CacheScheduler の更新チェック進捗復元・購読および更新完了通知による一覧サイレント最新化 (AC-BS-17)
+  useEffect(() => {
+    if (!isReady || !cacheScheduler) {
+      return;
+    }
+    applyUpdateCheckProgress(cacheScheduler.getUpdateCheckProgress());
+
+    const unsubscribeProgress = cacheScheduler.subscribeUpdateCheckProgress(
+      applyUpdateCheckProgress,
+    );
+    const unsubscribeNovelUpdated = cacheScheduler.subscribeNovelUpdated(() => {
+      if (isMountedRef.current) {
+        void reloadNovels({ silent: true });
+      }
+    });
+
+    return () => {
+      unsubscribeProgress();
+      unsubscribeNovelUpdated();
+    };
+  }, [applyUpdateCheckProgress, cacheScheduler, isReady, reloadNovels]);
+
   const deleteNovel = useCallback(
     async (novelId: string): Promise<void> => {
       try {
+        if (cacheScheduler) {
+          await cacheScheduler.cancelNovelTasks(novelId, { clearQueue: true });
+          if (!isMountedRef.current) {
+            return;
+          }
+        }
         await novelRepository.deleteNovel(novelId);
         if (syncEngine) {
           syncEngine.notifyChanged().catch(() => {});
         }
-        if (isMountedRef.current) {
-          const updated = await novelRepository.listNovels(
-            sortOrderRef.current,
-          );
-          setAllNovels(updated);
-          allNovelsRef.current = updated;
-          setError(null);
+        if (!isMountedRef.current) {
+          return;
         }
+        const updated = await novelRepository.listNovels(sortOrderRef.current);
+        if (!isMountedRef.current) {
+          return;
+        }
+        setAllNovels(updated);
+        allNovelsRef.current = updated;
+        setError(null);
       } catch (err: unknown) {
         if (isMountedRef.current) {
           setError(err instanceof Error ? err.message : String(err));
         }
       }
     },
-    [novelRepository, syncEngine],
+    [cacheScheduler, novelRepository, syncEngine],
   );
 
   const addNovel = useCallback(
