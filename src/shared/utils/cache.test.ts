@@ -1,8 +1,18 @@
-import { describe, it, expect, vi } from "vitest";
-import { isChapterFresh, delay, toErrorMessage } from "./cache";
-import { CACHE_TTL_MS } from "../constants/cache";
+import { describe, it, expect, afterEach, vi } from "vitest";
+import {
+  isChapterFresh,
+  isUpdateCheckTarget,
+  delay,
+  toErrorMessage,
+} from "./cache";
+import { CACHE_TTL_MS, UPDATE_CHECK_THRESHOLD_MS } from "../constants/cache";
 
 describe("cache utils", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
   describe("isChapterFresh", () => {
     it("chapter が null / undefined の場合 false を返すこと", () => {
       expect(isChapterFresh(null)).toBe(false);
@@ -118,6 +128,49 @@ describe("cache utils", () => {
     it("その他の型の場合 defaultMessage を返すこと", () => {
       expect(toErrorMessage(12345, "デフォルト")).toBe("デフォルト");
       expect(toErrorMessage(null)).toBe("エラーが発生しました");
+    });
+  });
+
+  describe("isUpdateCheckTarget", () => {
+    it("lastCheckedAt が null の場合 true を返すこと", () => {
+      expect(isUpdateCheckTarget({ lastCheckedAt: null }, Date.now())).toBe(
+        true,
+      );
+    });
+
+    it("lastCheckedAt が不正な日付文字列の場合 true を返すこと", () => {
+      expect(
+        isUpdateCheckTarget({ lastCheckedAt: "invalid-date" }, Date.now()),
+      ).toBe(true);
+      expect(isUpdateCheckTarget({ lastCheckedAt: "" }, Date.now())).toBe(true);
+    });
+
+    it("lastCheckedAt から 3599999ms 経過の場合は false、3600000ms 経過の場合は true を返すこと", () => {
+      const now = 1_700_000_000_000;
+      const justBefore = new Date(
+        now - (UPDATE_CHECK_THRESHOLD_MS - 1),
+      ).toISOString();
+      const exactBoundary = new Date(
+        now - UPDATE_CHECK_THRESHOLD_MS,
+      ).toISOString();
+
+      expect(isUpdateCheckTarget({ lastCheckedAt: justBefore }, now)).toBe(
+        false,
+      );
+      expect(isUpdateCheckTarget({ lastCheckedAt: exactBoundary }, now)).toBe(
+        true,
+      );
+    });
+
+    it("now 引数を省略した場合も Date.now() 基準で正しく判定すること", () => {
+      const now = Date.now();
+      const stale = new Date(
+        now - UPDATE_CHECK_THRESHOLD_MS - 60_000,
+      ).toISOString();
+      const fresh = new Date(now - 60_000).toISOString();
+
+      expect(isUpdateCheckTarget({ lastCheckedAt: stale })).toBe(true);
+      expect(isUpdateCheckTarget({ lastCheckedAt: fresh })).toBe(false);
     });
   });
 });

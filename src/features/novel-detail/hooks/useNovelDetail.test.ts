@@ -92,6 +92,17 @@ describe("useNovelDetail", () => {
     const scheduler: CacheScheduler = {
       enqueuePrefetch: vi.fn().mockResolvedValue(undefined),
       enqueueBatchCache: vi.fn().mockResolvedValue(undefined),
+      enqueueUpdateCheck: vi.fn().mockResolvedValue(undefined),
+      refreshNovelIndex: vi.fn().mockResolvedValue(null),
+      getUpdateCheckProgress: vi.fn().mockReturnValue({
+        isCheckingUpdates: false,
+        status: "idle",
+        current: 0,
+        total: 0,
+        pausedReason: "none",
+      }),
+      subscribeUpdateCheckProgress: vi.fn().mockReturnValue(() => {}),
+      subscribeNovelUpdated: vi.fn().mockReturnValue(() => {}),
       pauseNovelTasks: vi.fn().mockResolvedValue(undefined),
       cancelNovelTasks: vi.fn().mockResolvedValue(undefined),
       cancelAllTasks: vi.fn().mockResolvedValue(undefined),

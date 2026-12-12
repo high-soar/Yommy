@@ -1,12 +1,14 @@
 import type { HttpClientBridge } from "../../bridges/http/types";
+import type { fetchFullNovelIndex } from "../../parsers/fetchFullNovelIndex";
 import type { ParserRegistry } from "../../parsers/parserRegistry";
+import type { ParsedNovelIndex } from "../../parsers/types";
 import type {
   ChapterRepository,
   NovelRepository,
   QueueRepository,
 } from "../../storage/types";
 
-export type CachePriority = "high" | "medium" | "low";
+export type CachePriority = "high" | "medium" | "update" | "low";
 
 export type CacheBatchStatus =
   "idle" | "running" | "preempted" | "paused" | "completed" | "cancelled";
@@ -22,6 +24,25 @@ export interface CacheNovelProgress {
   pausedReason: "none" | "preempted";
 }
 
+export type UpdateCheckStatus =
+  "idle" | "running" | "preempted" | "completed" | "cancelled";
+
+export interface UpdateCheckProgress {
+  /** 更新確認が実行中または上位割り込み退避中か（status が "running" | "preempted" のとき true、"idle" | "completed" | "cancelled" のとき false） */
+  isCheckingUpdates: boolean;
+  status: UpdateCheckStatus;
+  current: number;
+  total: number;
+  pausedReason: "none" | "preempted";
+}
+
+export interface NovelUpdatedEvent {
+  novelId: string;
+  totalChapters: number;
+  hasNewUpdate: boolean;
+  source: "background_update" | "manual_refresh";
+}
+
 export interface CacheScheduler {
   /** 指定優先度（high: 0ms割り込み［既存キャッシュ無ければ失敗時reject］ / medium: 1.5s先読み［失敗時は警告ログのみでrejectしない］）で単話/複数話を取得する */
   enqueuePrefetch(options: {
@@ -32,6 +53,26 @@ export interface CacheScheduler {
   }): Promise<void>;
   /** 作品の未取得話を low 優先度バッチとして download_queue 登録・スケジュールし、キュー投入完了時に即時 resolve する（全話完了までは待機しない） */
   enqueueBatchCache(novelId: string, chapterIndexes: number[]): Promise<void>;
+  /** バックグラウンド作品更新確認キュー（update 優先度）へ対象作品 ID を投入し、投入完了時に即時 resolve する */
+  enqueueUpdateCheck(
+    novelIds: string[],
+    options?: { force?: boolean },
+  ): Promise<void>;
+  /** 作品詳細（SCR-02）からの単体目次更新を high 優先度（0ms 割り込み）で実行し、取得した目次または削除/中断時 null を返す */
+  refreshNovelIndex(
+    novelId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<ParsedNovelIndex | null>;
+  /** 現在のバックグラウンド作品更新確認進捗スナップショットを返す */
+  getUpdateCheckProgress(): UpdateCheckProgress;
+  /** バックグラウンド作品更新確認の進捗変化を購読する */
+  subscribeUpdateCheckProgress(
+    listener: (progress: UpdateCheckProgress) => void,
+  ): () => void;
+  /** 作品目次更新（background_update / manual_refresh）完了イベントを購読する */
+  subscribeNovelUpdated(
+    listener: (event: NovelUpdatedEvent) => void,
+  ): () => void;
   /** 一時停止（実行中の 'downloading' は retryCount 非増加で 'pending' に戻し、既存キュー行を保持） */
   pauseNovelTasks(novelId: string): Promise<void>;
   /** 指定作品のタスクを中断・完了待機する（clearQueue !== false で clearNovelQueue を実行） */
@@ -62,6 +103,8 @@ export interface CacheSchedulerDeps {
   queueRepository: QueueRepository;
   httpClient: HttpClientBridge;
   parserRegistry: ParserRegistry;
+  /** 複数ページ目次取得パイプライン（未指定時は fetchFullNovelIndex を使用） */
+  fetchFullNovelIndex?: typeof fetchFullNovelIndex;
   /** enqueueBatchCache で除外する累計失敗回数上限（未指定時は無制限で再試行対象に含める） */
   maxRetryCount?: number;
   prefetchIntervalMs?: number;

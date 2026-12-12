@@ -19,6 +19,8 @@ import * as RankingContainerModule from "./features/ranking/components/RankingCo
 import * as SettingsContainerModule from "./features/settings/components/SettingsContainer";
 import * as WebViewImportContainerModule from "./features/webview-import/components/WebViewImportContainer";
 import * as BottomTabBarModule from "./shared/ui/BottomTabBar";
+import type { CacheScheduler } from "./features/cache/types";
+import type { NovelRepository, NovelSummary } from "./storage/types";
 
 const {
   Default,
@@ -1433,6 +1435,128 @@ describe("App コンポーネント", () => {
             });
           } finally {
             nowSpy.mockRestore();
+            if (originalVisibility) {
+              Object.defineProperty(
+                document,
+                "visibilityState",
+                originalVisibility,
+              );
+            }
+          }
+        },
+      );
+    });
+
+    describe("全画面バックグラウンド更新確認フック (useBackgroundUpdateCheck) 連携 (Issue #395)", () => {
+      it.each([
+        {
+          screenName: "本棚画面 (SCR-01)",
+          initialPath: "/",
+        },
+        {
+          screenName: "リーダー画面 (SCR-03)",
+          initialPath: "/novels/kakuyomu:16817330658027210412/chapters/1",
+        },
+        {
+          screenName: "作品詳細画面 (SCR-02)",
+          initialPath: "/novels/kakuyomu:16817330658027210412",
+        },
+      ])(
+        "$screenName 表示中に isReady 到達および visibilitychange → visible 復帰で enqueueUpdateCheck が発火すること (AC-BS-17)",
+        async ({ initialPath }) => {
+          vi.spyOn(
+            BookshelfContainerModule,
+            "BookshelfContainer",
+          ).mockImplementation(() => null);
+          vi.spyOn(
+            NovelDetailContainerModule,
+            "NovelDetailContainer",
+          ).mockImplementation(() => null);
+          vi.spyOn(ReaderContainerModule, "ReaderContainer").mockImplementation(
+            () => null,
+          );
+          vi.spyOn(BottomTabBarModule, "BottomTabBar").mockImplementation(
+            () => null,
+          );
+
+          const staleNovel: NovelSummary = {
+            id: "kakuyomu:stale-app-test",
+            siteType: "kakuyomu",
+            remoteWorkId: "stale-app-test",
+            canonicalUrl: "https://kakuyomu.jp/works/stale-app-test",
+            title: "更新対象作品",
+            author: "著者",
+            totalChapters: 1,
+            cachedChapters: 0,
+            totalByteSize: 0,
+            bookmarkChapterIndex: null,
+            bookmarkScrollProgress: 0,
+            isFavorite: false,
+            hasNewUpdate: false,
+            latestEpisodePublishedAt: null,
+            lastCheckedAt: null,
+            lastReadAt: null,
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          };
+
+          const mockNovelRepository = {
+            listNovels: vi.fn().mockResolvedValue([staleNovel]),
+          } as unknown as NovelRepository;
+          const mockScheduler = {
+            enqueueUpdateCheck: vi.fn().mockResolvedValue(undefined),
+            dispose: vi.fn(),
+          } as unknown as CacheScheduler;
+
+          const originalVisibility = Object.getOwnPropertyDescriptor(
+            document,
+            "visibilityState",
+          );
+
+          try {
+            render(
+              <ServiceProvider
+                services={{
+                  novelRepository: mockNovelRepository,
+                  cacheScheduler: mockScheduler,
+                }}
+              >
+                <RouterProvider initialPath={initialPath}>
+                  <AppContent />
+                </RouterProvider>
+              </ServiceProvider>,
+            );
+
+            await waitFor(() => {
+              expect(mockScheduler.enqueueUpdateCheck).toHaveBeenCalledTimes(1);
+            });
+            expect(mockScheduler.enqueueUpdateCheck).toHaveBeenLastCalledWith(
+              ["kakuyomu:stale-app-test"],
+              { force: false },
+            );
+
+            act(() => {
+              Object.defineProperty(document, "visibilityState", {
+                value: "hidden",
+                writable: true,
+                configurable: true,
+              });
+              document.dispatchEvent(new Event("visibilitychange"));
+            });
+
+            act(() => {
+              Object.defineProperty(document, "visibilityState", {
+                value: "visible",
+                writable: true,
+                configurable: true,
+              });
+              document.dispatchEvent(new Event("visibilitychange"));
+            });
+
+            await waitFor(() => {
+              expect(mockScheduler.enqueueUpdateCheck).toHaveBeenCalledTimes(2);
+            });
+          } finally {
             if (originalVisibility) {
               Object.defineProperty(
                 document,

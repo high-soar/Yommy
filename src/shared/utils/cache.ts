@@ -24,6 +24,16 @@ export function isChapterFresh<
 }
 
 /**
+ * 作品が自動更新チェックの対象（未確認、不正日付、または前回確認から UPDATE_CHECK_THRESHOLD_MS 以上経過）かを判定する。
+ */
+export function isUpdateCheckTarget(
+  _novel: { lastCheckedAt: string | null },
+  _now: number = Date.now(),
+): boolean {
+  return false;
+}
+
+/**
  * 指定ミリ秒待機するヘルパー関数（AbortSignal による即時中断対応）。
  *
  * @param ms 待機するミリ秒数

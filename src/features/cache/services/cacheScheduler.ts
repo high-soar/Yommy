@@ -1038,6 +1038,21 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
   return {
     enqueuePrefetch,
     enqueueBatchCache,
+    enqueueUpdateCheck: async () => {
+      throw new Error("Not implemented");
+    },
+    refreshNovelIndex: async () => {
+      throw new Error("Not implemented");
+    },
+    getUpdateCheckProgress: () => ({
+      isCheckingUpdates: false,
+      status: "idle",
+      current: 0,
+      total: 0,
+      pausedReason: "none",
+    }),
+    subscribeUpdateCheckProgress: () => () => {},
+    subscribeNovelUpdated: () => () => {},
     pauseNovelTasks,
     cancelNovelTasks,
     cancelAllTasks,
