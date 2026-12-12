@@ -29,6 +29,7 @@ related_specs:
   - docs/quality/bug-and-handover-log.md
 related_tests:
   - src/features/cache/services/cacheScheduler.test.ts
+  - src/features/cache/hooks/useBackgroundUpdateCheck.test.ts
   - src/app/ServiceProvider.test.tsx
   - src/App.test.tsx
   - src/shared/constants/cache.test.ts
@@ -215,8 +216,7 @@ export interface CacheScheduler {
 
 ### 2.2 全画面共通自動更新フック（`useBackgroundUpdateCheck` ＋ `App.tsx`）
 
-- **新規フック**: `src/features/cache/hooks/useBackgroundUpdateCheck.ts`
-  > **注記（テストファイル登録）**: `src/features/cache/hooks/useBackgroundUpdateCheck.test.ts` は MK1 実装フェーズで新規作成し、同フェーズにて本ファイルおよび関連正本（`architecture.md`, `bookshelf.md` 等）の `related_tests`・構成図へ登録する。
+- **新規フック**: `src/features/cache/hooks/useBackgroundUpdateCheck.ts`（1対1単体テスト: `src/features/cache/hooks/useBackgroundUpdateCheck.test.ts`、MK1 にて作成・登録済み）
 - **マウント位置**: `src/App.tsx` の `AppContent` 内に `useBackgroundAutoPull()` と並置マウントする。
 - **トリガー仕様**:
   1. **アプリ起動時**: `ServiceProvider` の `isReady === true` 到達時に自動スキャンを実行する。

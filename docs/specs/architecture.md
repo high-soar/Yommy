@@ -118,6 +118,7 @@ related_specs:
   - docs/guidelines/testing.md
 related_tests:
   - src/features/cache/services/cacheScheduler.test.ts
+  - src/features/cache/hooks/useBackgroundUpdateCheck.test.ts
   - src/app/ServiceProvider.test.tsx
   - src/app/router.test.tsx
   - src/App.test.tsx
@@ -294,7 +295,9 @@ Yommy/
     │   ├── settings/                  # SCR-05: 設定画面（組版・テーマ・フォント・余白・音量キー送り設定・サンプル文章プレビュー・クラウド同期・キャッシュ管理）
     │   ├── cache/                     # 4段階優先度付きバックグラウンドキュー（high > medium > update > low）（Issue #344, #395）
     │   │   ├── types.ts               # CachePriority, CacheBatchStatus, CacheNovelProgress, UpdateCheckStatus, UpdateCheckProgress, NovelUpdatedEvent, CacheScheduler, CacheSchedulerDeps 契約定義
-    │   │   ├── hooks/                 # useBackgroundUpdateCheck.ts（全画面起動時・復帰時自動更新確認フック）
+    │   │   ├── hooks/
+    │   │   │   ├── useBackgroundUpdateCheck.ts       # 全画面起動時・復帰時自動更新確認フック
+    │   │   │   └── useBackgroundUpdateCheck.test.ts  # 上記フックの1対1単体テスト
     │   │   └── services/
     │   │       └── cacheScheduler.ts  # 0ms割り込み・1.5s共有レート制限・download_queue同期・作品更新確認・自動再開スケジューラ実装
     │   └── cloud-sync/                # クラウド同期（Google Drive appDataFolder・SyncEngine）（Issue #120, #342）
