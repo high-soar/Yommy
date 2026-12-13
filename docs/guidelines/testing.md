@@ -3,7 +3,7 @@ type: guideline
 title: テスト・実装規律の正本（SSOT）
 description: Yommyの3層テスト体系（Parser/Storage/Viewer）、TDDコミット規約、1対1 Story/UT、親子分離、C0/C1 100%、縦書きVRT、および原因D設計同期ルールの正本。
 status: "Approved"
-updated: "2026-11-20"
+updated: "2026-12-13"
 tags: [testing, tdd, vrt, storybook, vitest, playwright, coverage]
 related_specs:
   - docs/index.md
@@ -292,6 +292,27 @@ Milestone `v1.3`（Issue `#371`, `#375`, `#384`, `#385〜#388`）で検出され
 5. **正本・スキル・PR テンプレート・バグ台帳の双方向トレーサビリティと厳格分類（`No. 491〜495, 500, 501, 508〜510, 514, 522, 524, 528〜544`: `R1-01, R1-06〜12, R1-17, R1-22〜24` 再発防止）**:
    - 開発ルール変更・機能追加時は、① ガイドライン（`workflow.md` / `testing.md`）・PR テンプレート・AI スキル要約（`lint:okf` チェック・Track A/B・`version` エスカレーション条件）、② `requirements.md`（§3/§4/tags）・`screen-transitions.md`（`SCR`/`TR`/`SCN`）・各正本仕様書（`Props` 表・Hook 契約・`AC`・`related_tests`）・`docs/index.md` の双方向一致、③ アーカイブ移動後の `changes/archive/` パス参照更新（JSDoc・台帳含む）を一体で同期すること。
    - バグ記録台帳（`bug-and-handover-log.md`）には `main` 統合後の実在・祖先確定 SHA のみを記録し、原因分類 `D` は `docs/specs/` 仕様書の修正を伴う不備のみに厳格限定して設計同期コミット SHA を併記（ドキュメント/スキル/テストのみ是正は `L` 等へ分類）するとともに、Markdown 表末尾の列数崩れ（余剰 `|`）を残さないこと。
+
+### 3.12 非同期スケジューラ例外保護・書込確定後分岐・sql.js 外部キー保持・ダーク配色 VRT・横断正本同期規約（v1.4 Kaizen）
+
+Milestone `v1.4`（Issue `#394`, `#395`, `#408`, `#409〜#412`）で検出された非同期スケジューラ DB 例外/割込競合・`sql.js` 外部キー制約初期化・リーダー次話遷移時 `NEW` 残留・ダーク配色 VRT 欠落/テスト分離/確定祖先 SHA 記録の不備（`No. 546〜585`）を再発防止するため、以下を実装・テスト標準として義務付けます。
+
+1. **非同期スケジューラ／ワーカーの DB 例外保護・`upsert` 書込確定後の `cancelled` / `superseded` vs `preempted` 分岐・手動呼び出し `enqueue` の `.catch()` 保護（`No. 555〜558, 561〜563, 565`: `R1-01, R1-02, R1-11` 再発防止）**:
+   - `CacheScheduler` 等のバックグラウンドワーカー（`runUpdateStep` / `kickWorker`）は、外部通信だけでなく前後の DB 参照・保存処理（`novelRepository.getNovelById` / `upsertNovelWithToc`）を含めて `try / catch` で保護し、1 作品の DB 例外でワーカーループ（`workerRunning`）停止や Unhandled Rejection（UI 進捗表示の固着）を起こさず進捗加算して次作品へ継続すること。
+   - `upsertNovelWithToc` 等の DB 書込完了後は中断要因を厳密に区別し、`disposed`・`activeAbortReason === "cancelled"`・`activeUpdateSupersededByRefresh`（同一作品の単体 `refreshNovelIndex` 等による上書き）の場合のみ後続処理を打ち切る一方、他優先度割込（`"preempted"`）時は書込確定済みデータを再キュー投入（重複通信）せず `emitNovelUpdated` と `advanceUpdateProgressAfterStep` を完遂すること。
+   - リスナー再入（`syncActiveBatchesStatus` / `emitNovelUpdated` コールバック内からの `cancelAllTasks`・`cancelNovelTasks`・`refreshNovelIndex`・`dispose`）に備え、状態確定をリスナー通知前に実行し通知直後にも停止・キャンセルガードを配置すること。また UI 側から `void checkUpdates(true)` 等で呼ばれる手動エンキュー経路にも自動経路と同等の `catch` 保護を徹底すること。
+2. **`sql.js` `exportBinary()` 後の `PRAGMA foreign_keys = ON` 再設定と UT での同一 DB Repository 注入（`No. 559, 560` 再発防止）**:
+   - `InMemoryDatabaseAdapter.exportBinary()`（`sql.js` `db.export()`）は内部 DB 接続を再初期化して `PRAGMA foreign_keys` を既定 `OFF` へ戻すため、エクスポート直後に必ず `this.db.run("PRAGMA foreign_keys = ON;")` を再実行し `ON DELETE CASCADE` と外部キー制約を常時有効に維持すること。
+   - 単体テストでも実 DB インスタンスを注入するテストでは関連 Repository（`queueRepository` 等）を同一 DB から生成して注入し、外部キー不整合の潜在隠蔽を防ぐこと。
+3. **リーダー内次話遷移（`goToChapter`）時の `clearNewUpdate` 同期（`No. 564`: `R1-15` 再発防止）**:
+   - リーダー（`SCR-03`）閲覧中にバックグラウンド更新等で新着話が追加され `hasNewUpdate: true` となった後、`useReader.goToChapter` でそのまま新着話へ遷移し本文表示・既読更新を完了した際は、`lastGoToChapterIndexRef` による `loadInitialData` スキップ経路に依存せず `isMountedRef.current` ガード付きで `novelRepository.clearNewUpdate` と `hasNewUpdate = false` State 同期を完遂し、作品詳細未経由での本棚直接復帰時に `NEW` バッジが残留する不整合を防止すること。
+4. **OS ダーク配色対応 UI の `vrt-dark` VRT 網羅・親テスト全直下子分離＆ `ServiceProvider` 初期化収束・相対タイムライン（`T1 < T2 < now`）・IT Promise ラッチ決定論化（`No. 567〜571`: `R1-12, R1-14, R1-16, R1-17, R1-23` 再発防止）**:
+   - `@media (prefers-color-scheme: dark)` 等で OS ダーク配色へ連動する UI コンポーネントでは、対象 Storybook Story に `tags: ["vrt-dark"]` を付与し、`test/vrt/vrt.spec.ts` の `page.emulateMedia({ colorScheme: "dark" })`（`finally` で `"light"` 復元＋孤児検知ガード登録）によるライト/ダーク双方の VRT 検証を必須とすること。
+   - 親・Container 単体テスト（`App.test.tsx`, `WebViewImportContainer.test.tsx` 等）では新規・既存を問わず**全テストケース**で直下子コンポーネントへ `.mockImplementation(() => null)` スパイ（`spyAllAppChildren()` 等の共通ヘルパー化を推奨）および `ServiceProvider` 非同期初期化の `waitFor` 完了待機を適用すること。
+   - 時間比較 UT の固定カレンダー未来日付（Time-bomb）を排して `Date.now()` 基準の過去方向相対タイムライン（`T1 < T2 < now`）に統一し、Playwright IT の固定 `setTimeout`・未使用 DB 取得・`if (box)` 暗黙スキップを明示的 Promise ラッチおよび `expect(box).not.toBeNull()` へ置換すること。
+5. **多段階優先度変更時の全正本横断同期・`status: "Review (#N)"` 徹底・Squash マージ確定後祖先 SHA のみ台帳記録（`No. 546〜554, 566, 572〜585`: `R1-03〜10, R1-13, R1-18〜22` 再発防止）**:
+   - スケジューラ優先度追加や横断的契約変更時は `docs/specs/` 全冊（`db-schema.md` 状態遷移・`architecture.md`・`features/*.md`・`screen-transitions.md` の `TR` / `AC` / `SCN` / `related_tests`）を横断検索して同期漏れを根絶し、原因 `D` 同期修正を行った正本は Step 3 完了前まで `status: "Review (#N)"` を維持すること。
+   - `bug-and-handover-log.md` への SHA 記載は Squash マージ完了後に `git merge-base --is-ancestor <SHA> origin/main` を満たす確定祖先 SHA のみとし（マージ前の一時コミット SHA を残さない）、原因 `D` への `設計同期コミット：<SHA>` 併記およびテーブルセル内パイプ記号（`|`）禁止を徹底すること。
 
 ---
 
