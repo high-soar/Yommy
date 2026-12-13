@@ -1927,7 +1927,7 @@ test.describe("SCN-03 (Issue #395): CacheScheduler 統合・本棚離脱継続�
 
     // 3. updateBookmark スパイと仮想時計・新着第3話 HTML レスポンスを設定
     await installScn03VirtualClock(page);
-    await page.evaluate(async (id) => {
+    await page.evaluate(() => {
       const services = window.__yommyServices!;
       const win = window as Scn03VirtualClockWindow;
       win.__yommyUpdateBookmarkCalls = 0;
@@ -1945,8 +1945,6 @@ test.describe("SCN-03 (Issue #395): CacheScheduler 統合・本棚離脱継続�
         return origUpdateBookmark(targetId, chapterIndex, progress);
       };
 
-      const chapters =
-        await services.chapterRepository.listChaptersByNovelId(id);
       const client = services.httpClient as unknown as {
         setResponse: (
           pattern: RegExp | string,
@@ -1967,8 +1965,7 @@ test.describe("SCN-03 (Issue #395): CacheScheduler 統合・本棚離脱継続�
         headers: {},
         html: `<!doctype html><html lang="ja"><head><meta charset="utf-8" /></head><body><header class="widget-episode-header"><h1 class="widget-episodeTitle">第2話 初めての魔法</h1></header><div class="widget-episodeBody js-episode-body"><p>裏更新からそのまま遷移できた新着第3話の本文です。</p></div></body></html>`,
       });
-      void chapters;
-    }, workId);
+    });
 
     // 4. 画面ロック（hidden）→ 61分経過して復帰（visible）を発火させ、全画面自動更新確認を起動
     await triggerScn03VisibilityChange(page, "hidden");
@@ -2003,6 +2000,7 @@ test.describe("SCN-03 (Issue #395): CacheScheduler 統合・本棚離脱継続�
         bookmarkScrollProgress: novel?.bookmarkScrollProgress ?? -1,
         lastReadAt: novel?.lastReadAt ?? null,
         totalChapters: novel?.totalChapters ?? 0,
+        hasNewUpdate: novel?.hasNewUpdate ?? false,
       };
     }, workId);
 
@@ -2012,6 +2010,7 @@ test.describe("SCN-03 (Issue #395): CacheScheduler 統合・本棚離脱継続�
       bookmarkScrollProgress: 0.5,
       lastReadAt: fixedLastReadAt,
       totalChapters: 4,
+      hasNewUpdate: true,
     });
 
     // 6. その場で下部オーバーレイを開くと「次の話へ」が有効化されており、新着第3話へ遷移できること (AC-RD-38)
@@ -2027,6 +2026,37 @@ test.describe("SCN-03 (Issue #395): CacheScheduler 統合・本棚離脱継続�
     );
     await expect(readerView).toContainText(
       "裏更新からそのまま遷移できた新着第3話の本文です。",
+    );
+
+    // 7. 新着第3話へ遷移（TR-05）した時点で SQLite 上の hasNewUpdate が false に解除され、下部オーバーレイから本棚へ復帰（TR-01b）しても NEW バッジが表示されないこと (R1-15, AC-RD-11, AC-RD-38)
+    await expect
+      .poll(
+        async () =>
+          page.evaluate(async (id) => {
+            const novel =
+              await window.__yommyServices!.novelRepository.getNovelById(id);
+            return novel?.hasNewUpdate ?? null;
+          }, workId),
+        { timeout: 10000 },
+      )
+      .toBe(false);
+
+    await page.getByTestId("reader-bottom-touch-zone").click();
+    await expect(page.getByTestId("reader-bottom-overlay")).toHaveClass(
+      /translate-y-0/,
+    );
+    const bookshelfTab = page.getByTestId("reader-bottom-tab-bookshelf");
+    await expect(bookshelfTab).toBeVisible();
+    await bookshelfTab.click();
+
+    await expect(page).toHaveURL("/");
+    await expect(page.getByTestId("bookshelf-page")).toBeVisible();
+    const returnedCard = page
+      .getByTestId("novel-card")
+      .filter({ hasText: "境界迷宮と異界の魔術師" });
+    await expect(returnedCard).toBeVisible();
+    await expect(returnedCard.getByTestId("novel-card-new-badge")).toHaveCount(
+      0,
     );
   });
 
