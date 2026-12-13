@@ -603,15 +603,38 @@ test.describe("SCN-03: 本棚自動更新チェック・NEW表示/解除・手�
     await expect(page.getByTestId("novel-card")).toHaveCount(1);
 
     // 手動更新ボタンを押下（お気に入りフィルタ ON 時は表示中のお気に入り1作品のみ対象: AC-BS-10, R2-06）
-    // 1件更新時の進捗表示（総件数が1件であること）およびボタン disabled 遷移を決定論的に捕捉するため、httpClient.getHtml に軽微な遅延を挟む
+    // 1件更新時の進捗表示（総件数が1件であること）およびボタン disabled 遷移を決定論的に捕捉するため、明示的 Promise ラッチを挟む (R1-23)
     await page.evaluate(() => {
       const services = window.__yommyServices!;
+      const win = window as Scn03VirtualClockWindow;
       const client = services.httpClient as unknown as {
-        getHtml: (options: { url: string }) => Promise<unknown>;
+        getHtml: (options: {
+          url: string;
+          signal?: AbortSignal;
+        }) => Promise<unknown>;
       };
       const origGetHtml = client.getHtml.bind(client);
-      client.getHtml = async (options: { url: string }) => {
-        await new Promise((resolve) => setTimeout(resolve, 150));
+      let released = false;
+      const waiters: Array<() => void> = [];
+      win.__yommyFavRefreshLatchRelease = () => {
+        released = true;
+        while (waiters.length > 0) {
+          waiters.shift()?.();
+        }
+        client.getHtml = origGetHtml;
+      };
+      client.getHtml = async (options: {
+        url: string;
+        signal?: AbortSignal;
+      }) => {
+        if (!released) {
+          await new Promise<void>((resolve) => {
+            waiters.push(resolve);
+            options.signal?.addEventListener("abort", () => resolve(), {
+              once: true,
+            });
+          });
+        }
         return origGetHtml(options);
       };
     });
@@ -619,12 +642,20 @@ test.describe("SCN-03: 本棚自動更新チェック・NEW表示/解除・手�
     const favRefreshBtn = page.getByTestId("bookshelf-refresh-button");
     const favRefreshProgress = page.getByTestId("bookshelf-refresh-progress");
     await expect(favRefreshBtn).toBeEnabled();
-    await favRefreshBtn.click();
+    try {
+      await favRefreshBtn.click();
 
-    // 更新実行中は進捗表示に総件数 1 件（"(0/1)" または "(1/1)"）が表示され、更新ボタンが無効化されることを確認 (R2-06)
-    await expect(favRefreshProgress).toBeVisible();
-    await expect(favRefreshProgress).toContainText(/\/1\)/);
-    await expect(favRefreshBtn).toBeDisabled();
+      // 更新実行中は進捗表示に総件数 1 件（"(0/1)" または "(1/1)"）が表示され、更新ボタンが無効化されることを確認 (R2-06)
+      await expect(favRefreshProgress).toBeVisible();
+      await expect(favRefreshProgress).toContainText(/\/1\)/);
+      await expect(favRefreshBtn).toBeDisabled();
+    } finally {
+      if (!page.isClosed()) {
+        await page.evaluate(() => {
+          (window as Scn03VirtualClockWindow).__yommyFavRefreshLatchRelease?.();
+        });
+      }
+    }
 
     // expect.poll で作品1（お気に入り・表示中）の last_checked_at が更新されることをポーリング待機 (R1-14, R2-06)
     await expect
@@ -1330,6 +1361,7 @@ type Scn03VirtualClockWindow = Window & {
   __yommyTimeOffsetMs?: number;
   __yommyVisibilityState?: DocumentVisibilityState;
   __yommyWorkLatches?: WorkUrlLatchController;
+  __yommyFavRefreshLatchRelease?: () => void;
   __yommyUpdateBookmarkCalls?: number;
   __yommyLoadingSpinnerObserved?: boolean;
 };

@@ -758,15 +758,17 @@ test.describe("SCN-01: 小説リーダー縦貫通・組版設定・前後話遷
 
     // 最下部ゾーンでのスワイプ・ドラッグ操作（移動距離 >= 10px）ではオーバーレイが開かないこと（HO-12: スワイプ誤検知防止）
     const touchBox = await touchZone.boundingBox();
-    if (touchBox) {
-      const startX = touchBox.x + touchBox.width / 2;
-      const startY = touchBox.y + touchBox.height / 2;
-      await page.mouse.move(startX, startY);
-      await page.mouse.down();
-      await page.mouse.move(startX, startY - 30, { steps: 5 });
-      await page.mouse.up();
-      await expect(overlay).toHaveClass(/translate-y-full/);
+    expect(touchBox).not.toBeNull();
+    if (!touchBox) {
+      throw new Error("reader-bottom-touch-zone boundingBox is null");
     }
+    const startX = touchBox.x + touchBox.width / 2;
+    const startY = touchBox.y + touchBox.height / 2;
+    await page.mouse.move(startX, startY);
+    await page.mouse.down();
+    await page.mouse.move(startX, startY - 30, { steps: 5 });
+    await page.mouse.up();
+    await expect(overlay).toHaveClass(/translate-y-full/);
 
     // 画面最下部ゾーンをタップしてオーバーレイをスライドイン表示（AC-RD-10, AC-RD-22）
     await touchZone.click();

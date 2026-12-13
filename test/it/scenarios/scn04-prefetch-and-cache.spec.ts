@@ -2476,7 +2476,8 @@ test.describe("SCN-04 (Issue #395): CacheScheduler 4段階優先度調停（high
     }
   });
 
-  test("作品削除（confirmDeleteNovel / cancelNovelTasks）実行時に進行中の update および一括キャッシュ（low）が競合・削除後 DB 書き戻しなく安全停止し、他作品の更新確認は完走すること (AC-BS-17, AC-ND-06)", async ({
+  // SCR-02（作品詳細）削除ダイアログによるスケジューラ停止整合検証 (AC-ND-06, AC-BS-17)
+  test("作品詳細（SCR-02）削除ダイアログによる作品削除（confirmDeleteNovel / cancelNovelTasks）実行時に進行中の update および一括キャッシュ（low）が競合・削除後 DB 書き戻しなく安全停止し、他作品の更新確認は完走すること (AC-BS-17, AC-ND-06)", async ({
     page,
   }) => {
     const novel1Url = "https://kakuyomu.jp/works/16817330658027210412";
@@ -2653,7 +2654,7 @@ test.describe("SCN-04 (Issue #395): CacheScheduler 4段階優先度調停（high
         )
         .toEqual({ u1Calls: 1, total: 2, status: "running" });
 
-      // 4. 作品1の3点メニューから「作品を削除」を確定（cancelNovelTasks による先行停止）
+      // 4. 作品詳細（SCR-02）3点メニューから作品削除ダイアログを開き削除を確定（cancelNovelTasks による先行停止: AC-ND-06, AC-BS-17）
       await openNovelDetailMenu(page);
       await page.getByTestId("open-delete-dialog-button").click();
       await expect(page.getByTestId("delete-confirm-dialog")).toBeVisible();
