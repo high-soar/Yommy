@@ -796,7 +796,11 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
         new Date().toISOString(),
         { updateOnly: true },
       );
-      if (disposed || activeAbortReason === "cancelled") {
+      if (
+        disposed ||
+        activeAbortReason === "cancelled" ||
+        activeUpdateSupersededByRefresh
+      ) {
         return;
       }
       if (upserted === null) {
