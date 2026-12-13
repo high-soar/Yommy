@@ -110,13 +110,13 @@ related_tests: []
 > - **Milestone `v1.1`（クラウド同期しおり保護 ＆ 作品詳細ヘッダーUX改善、No. 389〜446）**: [docs/quality/archive/v1.1-cloud-sync-bookmark-and-detail-header-ux-log.md](archive/v1.1-cloud-sync-bookmark-and-detail-header-ux-log.md)
 > - **Milestone `v1.2`（非ブロッキング一括キャッシュ ＆ 優先度スケジューラ統合、No. 447〜490）**: [docs/quality/archive/v1.2-non-blocking-priority-cache-scheduler-log.md](archive/v1.2-non-blocking-priority-cache-scheduler-log.md)
 > - **Milestone `v1.3`（リリース自動化 ＆ 最新話末尾しおり新着自動進行、No. 491〜545）**: [docs/quality/archive/v1.3-release-automation-and-bookmark-advance-log.md](archive/v1.3-release-automation-and-bookmark-advance-log.md)
-> - **Milestone `v1.4`（リーダーシークバーUX ＆ バックグラウンド更新キュー統合、No. 546〜585）**: [docs/quality/archive/v1.4-reader-seekbar-and-background-update-queue-log.md](archive/v1.4-reader-seekbar-and-background-update-queue-log.md)
+> - **Milestone `v1.4`（リーダーシークバーUX ＆ バックグラウンド更新キュー統合、No. 546〜586）**: [docs/quality/archive/v1.4-reader-seekbar-and-background-update-queue-log.md](archive/v1.4-reader-seekbar-and-background-update-queue-log.md)
 
-次期作業中の **Milestone `v1.5`** で検出されたバグ記録は、本表へ No. 586 より連番で記入します。
+次期作業中の **Milestone `v1.5`** で検出されたバグ記録は、本表へ No. 587 より連番で記入します。
 
 | No. | Issue / PR | 検出フェーズ・手段 | 成果物区分 (`製品コード` / `支援成果物`) | 対象箇所 | 原因 (`L`/`S`/`D`/`B`/`A`) | 不備の概要と是正内容（原因 `D` は設計書同期コミット併記） |
 | :-: | :--------: | :----------------- | :--------------------------------------: | :------- | :------------------------: | :-------------------------------------------------------- |
-| 586 |     -      | -                  |                    -                     | -        |             -              | （Milestone `v1.5` 以降の不備を No. 586 より連番で記入）  |
+| 587 |     -      | -                  |                    -                     | -        |             -              | （Milestone `v1.5` 以降の不備を No. 587 より連番で記入）  |
 
 ---
 
@@ -345,13 +345,13 @@ related_tests: []
   - **親テスト `.mockImplementation(() => null)` 全件分離・`act(...)` 警告ゼロ・楽観更新後の DB 永続化待機・静的配信境界防御（`No. 502, 506, 507, 517〜521, 523, 526, 527, 545`: `R1-02〜04, R1-15, R1-16, R1-21` 再発防止）**: 親 UT 直下子スパイへの `.mockImplementation(() => null)` 全数適用、UT `act(...)` 警告 0 件・実時間スリープ排除・`vi.spyOn` を使用する全テストファイル（`scripts/*.test.ts` を含む）への `afterEach(vi.restoreAllMocks)`、IT 全 `goto`/`reload` 直後 `waitForServicesReady` と楽観更新後 `isUpdating` 解除＋DB 反映待機、宣言 `AC` の E2E 実装、および `serve-storybook.mjs` 厳格境界遮断を徹底。
   - **正本・スキル・PR テンプレート・バグ台帳の双方向トレーサビリティと厳格分類（`No. 491〜495, 500, 501, 508〜510, 514, 522, 524, 528〜544`: `R1-01, R1-06〜12, R1-17, R1-22〜24` 再発防止）**: ガイドライン・PR テンプレ・スキル要約・`docs/specs/`・`docs/index.md`・アーカイブ参照の双方向一体同期、台帳の `main` 確定祖先 SHA のみ記載、および原因 `D` の `docs/specs/` 修正限定を定着。
 
-### Milestone `v1.4`: リーダーシークバーUX ＆ バックグラウンド更新キュー統合（対象 Issue: #394, #395, #408, #409〜#412、記録 No. 546〜585）
+### Milestone `v1.4`: リーダーシークバーUX ＆ バックグラウンド更新キュー統合（対象 Issue: #394, #395, #408, #409〜#412、記録 No. 546〜586）
 
 - **アーカイブ記録**: [docs/quality/archive/v1.4-reader-seekbar-and-background-update-queue-log.md](archive/v1.4-reader-seekbar-and-background-update-queue-log.md)
 - **詳細分析レポート**: [docs/quality/reports/v1.4-reader-seekbar-and-background-update-queue.md](reports/v1.4-reader-seekbar-and-background-update-queue.md)
 - **製品コード不備件数**: **10 件**（うち MK PR 独立レビュー検出: 4 件［`No. 555〜558` on PR `#405`］、Step 4 結合テスト検証中検出: 1 件［`No. 559` on PR `#407`］、Milestone 横断レビュー Round 1 検出: 4 件［`No. 561〜564` on `#408` → PR `#413`］、Step 2 PR 独立レビュー検出: 1 件［`No. 565` on PR `#413`］、CI 検出・Android 実機検証（`HO-42`, `HO-43`: `2026-12-13` `DEV-01〜DEV-09`）・リリース後流出: 0 件 → **実機前（自動検証・AI レビュー）段階 DRE: 100%（10/10）、Milestone 完了前 DRE: 100%（10/10）**／**Phase 3〜`v1.4` 累計 DRE: $196/204 \approx 96.1\%$（完了前 DRE 100%: 204/204）**）
-- **支援成果物不備件数**: **30 件**（要望設計 PR 独立レビュー検出: 9 件［`No. 546〜554` on PR `#396, #401`］、Step 4 全体カバレッジ検証検出: 1 件［`No. 560` on PR `#407`］、Milestone 横断レビュー Round 1 検出: 19 件［`No. 567〜585` on `#408` → PR `#414〜#416`］、Step 2 PR 独立レビュー検出: 1 件［`No. 566` on PR `#413`］）
-- **原因分類内訳（Milestone `v1.4` 単体 40 件）**: `D`: 20 件（製品 1 / 支援 19） / `L`: 9 件（製品 1 / 支援 8） / `A`: 7 件（製品 5 / 支援 2） / `S`: 3 件（製品 3 / 支援 0） / `B`: 1 件（製品 0 / 支援 1）（計 40 件、Phase 3 からの累計 585 件：製品 204 件 / 支援 381 件）
+- **支援成果物不備件数**: **31 件**（要望設計 PR 独立レビュー検出: 9 件［`No. 546〜554` on PR `#396, #401`］、Step 4 全体カバレッジ検証検出: 1 件［`No. 560` on PR `#407`］、Milestone 横断レビュー Round 1 検出: 19 件［`No. 567〜585` on `#408` → PR `#414〜#416`］、Step 2 PR 独立レビュー検出: 1 件［`No. 566` on PR `#413`］、Step 3 PR 独立レビュー検出: 1 件［`No. 586` on PR `#417`］）
+- **原因分類内訳（Milestone `v1.4` 単体 41 件）**: `D`: 20 件（製品 1 / 支援 19） / `L`: 10 件（製品 1 / 支援 9） / `A`: 7 件（製品 5 / 支援 2） / `S`: 3 件（製品 3 / 支援 0） / `B`: 1 件（製品 0 / 支援 1）（計 41 件、Phase 3 からの累計 586 件：製品 204 件 / 支援 382 件）
 - **申し送り事項（`HO-42`, `HO-43`）清算**: `HO-42`（`#394` Android 実機 OS ライト/ダーク RTL シークバー既読塗りつぶし・枠コントラスト・24px ドラッグ操作感・単一ページ無効表示）および `HO-43`（`#395` 本棚離脱後更新継続・復帰進捗復元・OS 復帰自動投入・リーダー閲覧中割り込み調停＆新着次話遷移後 `NEW` 解除・作品削除/全キャッシュ削除安全停止）は `2026-12-13` Android 実機検証（`2bbf5de` / Actions Run `#49070242052`、`DEV-01〜DEV-09` 全 9 項目 OK・不具合 0 件）で `Resolved`・アーカイブ化完了（残 `Open` 0 件）。
 - **プロセス・ガイドライン・スキル改善アクション（Kaizen 5 施策、`testing.md` §3.12 / `c-ut-workflow` へ反映）**:
   - **非同期スケジューラ／ワーカーの DB 例外保護・`upsert` 書込確定後の `cancelled` / `superseded` vs `preempted` 分岐・手動 `enqueue` `.catch()` 保護（`No. 555〜558, 561〜563, 565`: `R1-01, R1-02, R1-11` 再発防止）**: `runUpdateStep` / `kickWorker` の前後 DB 操作含む `try / catch` 保護によるワーカー継続、DB 書込確定後の `cancelled` / `superseded` と `preempted` 分岐（重複通信排除）、リスナー再入に備えた状態確定・停止ガード順序、および手動 `checkUpdates` の `.catch()` 保護を規約化。
