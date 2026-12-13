@@ -9310,5 +9310,156 @@ describe("useReader", () => {
         unmount();
       }
     });
+
+    it("R1-15: リーダー閲覧中にバックグラウンド更新で hasNewUpdate: true になった後、goToChapter で次話へ遷移すると clearNewUpdate が呼ばれ novel.hasNewUpdate === false になること", async () => {
+      const db = await resetTestDb();
+      const novelRepo = new SqlNovelRepository(db);
+      const chapterRepo = new SqlChapterRepository(db);
+      const settingsRepo = new SqlSettingsRepository(db);
+      const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+        chapterCount: 2,
+        cachedCount: 2,
+      });
+
+      const { scheduler, emitNovelUpdated } = createEventMockScheduler();
+
+      const { result, unmount } = renderHook(
+        () => useReader({ novelId: seeded.id, chapterIndex: 2 }),
+        {
+          wrapper: createWrapper({
+            novelRepository: novelRepo,
+            chapterRepository: chapterRepo,
+            settingsRepository: settingsRepo,
+            cacheScheduler: scheduler,
+          }),
+        },
+      );
+
+      await waitFor(() => expect(result.current.isLoading).toBe(false));
+      expect(result.current.novel?.hasNewUpdate).toBe(false);
+
+      // バックグラウンド更新で第3話が追加され has_new_update = 1 になった状態を再現
+      await novelRepo.upsertNovelWithToc(
+        {
+          siteType: "kakuyomu",
+          remoteWorkId: seeded.remoteWorkId,
+          canonicalUrl: seeded.canonicalUrl,
+          title: seeded.title,
+          author: seeded.author,
+          synopsis: seeded.synopsis,
+          chapters: [1, 2, 3].map((idx) => {
+            const remoteChapterId =
+              KAKUYOMU_EPISODE_IDS[idx - 1] ?? `ep-${idx}`;
+            return {
+              chapterIndex: idx,
+              remoteChapterId,
+              partTitle: idx >= 3 ? "第二章" : "第一章",
+              title: `第${idx}話`,
+              url: `https://kakuyomu.jp/works/${seeded.remoteWorkId}/episodes/${remoteChapterId}`,
+              publishedAt:
+                idx === 3 ? "2026-01-02T00:00:00Z" : "2026-01-01T00:00:00Z",
+            };
+          }),
+          nextTocPageUrl: null,
+        },
+        new Date().toISOString(),
+        { updateOnly: true },
+      );
+      await chapterRepo.saveChapterBody(
+        seeded.id,
+        3,
+        {
+          remoteChapterId: KAKUYOMU_EPISODE_IDS[2] ?? "ep-3",
+          title: "第3話",
+          bodyHtml: "<p>第3話本文</p>",
+          byteSize: 20,
+          prevChapterUrl: null,
+          nextChapterUrl: null,
+        },
+        new Date().toISOString(),
+      );
+
+      await act(async () => {
+        emitNovelUpdated({
+          novelId: seeded.id,
+          totalChapters: 3,
+          hasNewUpdate: true,
+          source: "background_update",
+        });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      await waitFor(() =>
+        expect(result.current.novel?.hasNewUpdate).toBe(true),
+      );
+      expect(result.current.hasNextChapter).toBe(true);
+
+      const clearSpy = vi.spyOn(novelRepo, "clearNewUpdate");
+
+      // 1) clearNewUpdate が失敗しても遷移自体は成功しエラーにしないこと（hasNewUpdate は true を維持）
+      clearSpy.mockRejectedValueOnce(new Error("clearNewUpdate failed"));
+      let res1: boolean | undefined;
+      await act(async () => {
+        res1 = await result.current.goToChapter(3);
+      });
+      expect(res1).toBe(true);
+      expect(clearSpy).toHaveBeenCalledWith(seeded.id);
+      expect(result.current.error).toBeNull();
+      expect(result.current.chapterIndex).toBe(3);
+      expect(result.current.novel?.hasNewUpdate).toBe(true);
+
+      // 2) 通常の goToChapter で clearNewUpdate が成功し novel.hasNewUpdate === false かつ DB も 0 に同期されること
+      clearSpy.mockClear();
+      let res2: boolean | undefined;
+      await act(async () => {
+        res2 = await result.current.goToChapter(2);
+      });
+      expect(res2).toBe(true);
+      expect(clearSpy).toHaveBeenCalledWith(seeded.id);
+      expect(result.current.novel?.hasNewUpdate).toBe(false);
+      const dbNovel = await novelRepo.getNovelById(seeded.id);
+      expect(dbNovel?.hasNewUpdate).toBe(false);
+
+      // 3) clearNewUpdate 完了前（resolve / reject 双方）にアンマウントされた場合は false を返し State 更新を抑止すること
+      await db.execute("UPDATE novels SET has_new_update = 1 WHERE id = ?;", [
+        seeded.id,
+      ]);
+      const unmountRef1 = { current: unmount };
+      const origClear = novelRepo.clearNewUpdate.bind(novelRepo);
+      clearSpy.mockImplementationOnce(async (id) => {
+        unmountRef1.current();
+        return origClear(id);
+      });
+      let res3: boolean | undefined;
+      await act(async () => {
+        res3 = await result.current.goToChapter(3);
+      });
+      expect(res3).toBe(false);
+
+      // reject 前にアンマウントされた場合も false を返すこと
+      const { result: result2, unmount: unmount2 } = renderHook(
+        () => useReader({ novelId: seeded.id, chapterIndex: 2 }),
+        {
+          wrapper: createWrapper({
+            novelRepository: novelRepo,
+            chapterRepository: chapterRepo,
+            settingsRepository: settingsRepo,
+            cacheScheduler: scheduler,
+          }),
+        },
+      );
+      await waitFor(() => expect(result2.current.isLoading).toBe(false));
+      await db.execute("UPDATE novels SET has_new_update = 1 WHERE id = ?;", [
+        seeded.id,
+      ]);
+      clearSpy.mockImplementationOnce(async () => {
+        unmount2();
+        throw new Error("clearNewUpdate failed after unmount");
+      });
+      let res4: boolean | undefined;
+      await act(async () => {
+        res4 = await result2.current.goToChapter(3);
+      });
+      expect(res4).toBe(false);
+    });
   });
 });

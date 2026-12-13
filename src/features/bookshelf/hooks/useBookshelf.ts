@@ -206,6 +206,8 @@ export function useBookshelf(
               targets.map((novel) => novel.id),
               { force },
             );
+          } catch (err: unknown) {
+            console.error("Failed to enqueue manual update check:", err);
           } finally {
             isEnqueueingUpdatesRef.current = false;
           }

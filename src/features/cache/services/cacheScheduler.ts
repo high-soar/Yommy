@@ -762,35 +762,23 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
         return;
       }
 
+      const parser = parserRegistry.requireParser(preNovel.canonicalUrl);
+      const normalizedUrl = parser.normalizeWorkUrl(preNovel.canonicalUrl);
       let parsedIndex: ParsedNovelIndex;
       try {
-        const parser = parserRegistry.requireParser(preNovel.canonicalUrl);
-        const normalizedUrl = parser.normalizeWorkUrl(preNovel.canonicalUrl);
-        try {
-          parsedIndex = await fetchFullNovelIndex(
-            httpClient,
-            parser,
-            normalizedUrl,
-            {
-              signal: controller.signal,
-              timeoutMs,
-            },
-          );
-        } finally {
-          if (!controller.signal.aborted) {
-            lastNetworkRequestCompletedAt = Date.now();
-          }
-        }
-      } catch (err: unknown) {
-        if (checkAborted()) {
-          return;
-        }
-        console.error(
-          `[CacheScheduler] Update check failed for ${novelId}:`,
-          err,
+        parsedIndex = await fetchFullNovelIndex(
+          httpClient,
+          parser,
+          normalizedUrl,
+          {
+            signal: controller.signal,
+            timeoutMs,
+          },
         );
-        advanceUpdateProgressAfterStep();
-        return;
+      } finally {
+        if (!controller.signal.aborted) {
+          lastNetworkRequestCompletedAt = Date.now();
+        }
       }
 
       const postNovel = await novelRepository.getNovelById(novelId);
@@ -808,7 +796,11 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
         new Date().toISOString(),
         { updateOnly: true },
       );
-      if (checkAborted()) {
+      if (
+        disposed ||
+        activeAbortReason === "cancelled" ||
+        activeUpdateSupersededByRefresh
+      ) {
         return;
       }
       if (upserted === null) {
@@ -831,6 +823,15 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
       ) {
         advanceUpdateProgressAfterStep();
       }
+    } catch (err: unknown) {
+      if (checkAborted()) {
+        return;
+      }
+      console.error(
+        `[CacheScheduler] Update check failed for ${novelId}:`,
+        err,
+      );
+      advanceUpdateProgressAfterStep();
     } finally {
       if (shouldRequeueOnPreempt) {
         updateQueue.unshift(entry);
@@ -998,30 +999,32 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
             break;
           }
 
-          if (next.kind === "high") {
-            if (next.task.kind === "prefetch") {
+          try {
+            if (next.kind === "high") {
+              if (next.task.kind === "prefetch") {
+                syncActiveBatchesStatus(true);
+                syncUpdateStatus(true);
+                activeWorkPromise = runPrefetchTask(next.task);
+              } else {
+                activeWorkPromise = runRefreshNovelIndexTask(next.task);
+              }
+            } else if (next.kind === "medium") {
               syncActiveBatchesStatus(true);
               syncUpdateStatus(true);
               activeWorkPromise = runPrefetchTask(next.task);
+            } else if (next.kind === "update") {
+              activeWorkPromise = runUpdateStep(next.entry);
             } else {
-              activeWorkPromise = runRefreshNovelIndexTask(next.task);
+              syncActiveBatchesStatus(false);
+              activeWorkPromise = runLowStep(next.batch);
             }
             await activeWorkPromise;
-            activeWorkPromise = null;
-          } else if (next.kind === "medium") {
-            syncActiveBatchesStatus(true);
-            syncUpdateStatus(true);
-            activeWorkPromise = runPrefetchTask(next.task);
-            await activeWorkPromise;
-            activeWorkPromise = null;
-          } else if (next.kind === "update") {
-            activeWorkPromise = runUpdateStep(next.entry);
-            await activeWorkPromise;
-            activeWorkPromise = null;
-          } else {
-            syncActiveBatchesStatus(false);
-            activeWorkPromise = runLowStep(next.batch);
-            await activeWorkPromise;
+          } catch (err: unknown) {
+            console.error(
+              "[CacheScheduler] Worker step failed unexpectedly:",
+              err,
+            );
+          } finally {
             activeWorkPromise = null;
           }
         }

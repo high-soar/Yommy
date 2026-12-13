@@ -1372,10 +1372,26 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
         );
         if (!isMountedRef.current) return false;
 
-        const reloadedNovel = await novelRepository.getNovelById(
-          currentNovel.id,
-        );
+        let reloadedNovel = await novelRepository.getNovelById(currentNovel.id);
         if (!isMountedRef.current) return false;
+
+        // 5.5. 新着更新フラグの自動解除 (AC-RD-11, R1-15)
+        if (
+          targetChapter &&
+          targetChapter.bodyHtml !== null &&
+          reloadedNovel?.hasNewUpdate
+        ) {
+          try {
+            await novelRepository.clearNewUpdate(currentNovel.id);
+            if (!isMountedRef.current) return false;
+            reloadedNovel = {
+              ...reloadedNovel,
+              hasNewUpdate: false,
+            };
+          } catch {
+            if (!isMountedRef.current) return false;
+          }
+        }
 
         if (syncEngine) {
           syncEngine.notifyChanged().catch(() => {});

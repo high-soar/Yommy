@@ -3061,6 +3061,61 @@ describe("useBookshelf", () => {
       expect(result.current.error).toBeNull();
     });
 
+    it("R1-11: 手動更新 checkUpdates 内の enqueueUpdateCheck が reject しても Unhandled Rejection を起こさず、isEnqueueingUpdatesRef が解除され再実行可能であること", async () => {
+      const db = await resetTestDb();
+      const repo = new SqlNovelRepository(db);
+      await repo.upsertNovelWithToc(
+        {
+          siteType: "kakuyomu",
+          remoteWorkId: "1",
+          canonicalUrl: "https://kakuyomu.jp/works/1",
+          title: "手動更新対象",
+          author: "作者",
+          synopsis: "あらすじ",
+          chapters: [],
+          nextTocPageUrl: null,
+        },
+        new Date().toISOString(),
+      );
+
+      const consoleErrorSpy = vi
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+      const { scheduler } = createMockCacheScheduler();
+
+      const { result } = renderHook(() => useBookshelf(), {
+        wrapper: createWrapper({
+          novelRepository: repo,
+          cacheScheduler: scheduler,
+        }),
+      });
+
+      await waitFor(() => {
+        expect(result.current.isLoading).toBe(false);
+      });
+
+      const rejectionErr = new Error("manual enqueue failure");
+      vi.mocked(scheduler.enqueueUpdateCheck)
+        .mockRejectedValueOnce(rejectionErr)
+        .mockResolvedValueOnce(undefined);
+
+      // 1回目: reject しても Unhandled Rejection にならず正常解決し console.error が呼ばれること
+      await act(async () => {
+        await result.current.checkUpdates(true);
+      });
+      expect(consoleErrorSpy).toHaveBeenCalledWith(
+        "Failed to enqueue manual update check:",
+        rejectionErr,
+      );
+      expect(result.current.error).toBeNull();
+
+      // 2回目: finally で isEnqueueingUpdatesRef が解除されており再実行可能であること
+      await act(async () => {
+        await result.current.checkUpdates(true);
+      });
+      expect(scheduler.enqueueUpdateCheck).toHaveBeenCalledTimes(2);
+    });
+
     it("deleteNovel 実行前に cancelNovelTasks(novelId, { clearQueue: true }) を完了待機し、全 await 中のアンマウントで State 更新を抑止すること (AC-BS-17)", async () => {
       // Case 1: 正常順序検証（cancelNovelTasks -> deleteNovel -> listNovels）
       {

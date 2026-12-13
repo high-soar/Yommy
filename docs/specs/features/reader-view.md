@@ -2,7 +2,7 @@
 type: spec-feature
 title: "小説リーダー画面仕様書（SCR-03: Novel Reader）"
 description: "小説本文の全画面（100dvh）縦書き・横書き組版表示、ページめくり（タップ/Kindle様式スワイプ送り）と連続スクロール切替、ハードウェア音量キー操作連携、エピソード端シームレス遷移、上下連動オーバーレイ（ReaderTopOverlay: 作品名・サブタイトル1行固定省略・目次導線 / ReaderBottomOverlay: RTLページシークバー・前後話ナビ・下部タブ）、ルビ・傍点描画、4カラーテーマ・文字サイズ・行間設定の永続化、前後エピソード遷移、未キャッシュ話のオンデマンド取得、既読・しおり・進捗率の自動保存/復元、およびSCN-01統合シナリオの正本仕様。"
-status: "Approved"
+status: "Review (#409)"
 updated: "2026-12-13"
 tags:
   - reader
@@ -639,7 +639,7 @@ export interface UseReaderResult {
 3. **既読フラグ（`is_read = 1`）および本棚「NEW」バッジの自動更新・解除**:
    - エピソード本文（`bodyHtml !== null`）の表示準備が完了した時点で、`chapter.isRead === false` であれば直ちに `chapterRepository.markChapterRead(targetNovel.id, targetChapterIndex, true)` を実行する。
    - 対象作品の `targetNovel.hasNewUpdate === true` の場合、直ちに `novelRepository.clearNewUpdate(targetNovel.id)` を呼び出して `has_new_update = 0` に解除し、本棚（`SCR-01`）復帰時に「NEW」バッジが消去された状態とする。
-   - また「次の話へ」遷移（`TR-05`）実行時にも、現在話に対して `chapterRepository.markChapterRead(targetNovel.id, currentChapterIndex, true)` を確実に実行する。
+   - また「次の話へ」等の前後エピソード遷移（`goToChapter`、`TR-05`）実行時にも、現在話に対して `chapterRepository.markChapterRead(targetNovel.id, currentChapterIndex, true)` を確実に実行するとともに、遷移先エピソードの本文表示・既読更新を完了した時点で対象作品の `hasNewUpdate === true` であれば `novelRepository.clearNewUpdate(targetNovel.id)` を呼び出し、`isMountedRef.current` ガード下で `novel` State および `novelRef.current` の `hasNewUpdate` を `false` に同期する（`clearNewUpdate` 失敗時も遷移自体は維持）。
 4. **しおり（`bookmark_chapter_index`）と進捗率（`bookmark_scroll_progress`）の復元・自動保存（`SYS-REQ-12`, `TR-06`）**:
    - **エピソード表示開始時**:
      - `targetNovel.bookmarkChapterIndex === targetChapterIndex`（保存済みしおり話と一致する場合）: 保存済みの `targetNovel.bookmarkScrollProgress`（`0.0 〜 1.0`）を `initialScrollProgress` および `scrollProgress` にセットして位置を復元する。実効 `"paged"` モード時は、**ユーザーがページ移動操作（`goToPage` / `nextPage` / `prevPage`）を行うまでの初期レイアウト・フォント計測期間中（`!hasUserChangedPageRef.current`）に呼び出されるすべての `setTotalPages(validTotal)` において**、`targetPage = validTotal > 1 ? Math.round(initialScrollProgress * (validTotal - 1)) + 1 : 1` で現在ページを再算出し復元する（これにより初回仮計測後の `requestAnimationFrame` や `document.fonts.ready` 等による確定総ページ数通知時にも、中間ページが最終ページや先頭ページへ化けることなく正確に復元される：`R1-26`, `AC-RD-20`）。ユーザーが一度でもページ移動操作を行った後（`hasUserChangedPageRef.current === true`）の総ページ数変更時（ウィンドウリサイズ等）は、初期進捗率への巻き戻しを行わず現在ページ位置を維持し範囲外クランプのみ行う。
@@ -654,7 +654,7 @@ export interface UseReaderResult {
      - **`updateBookmark` 後の `lastReadAt` メモリ同期（`v1.3` Issue #375）**: `loadInitialData`・`goToChapter`・`persistBookmark` で `novelRepository.updateBookmark()` を実行した後は、DB 上の最新 `last_read_at` を `novel` State および `novelRef.current.lastReadAt` へ必ず同期保持する。
 5. **前後エピソード遷移（`goToChapter(targetChapterIndex, options?: GoToChapterOptions)`、`TR-05`）**:
    - `novel === null`、または `targetChapterIndex < 1` もしくは `targetChapterIndex > totalChapters`（範囲外）が指定された場合は何もせず `false` を返す。
-   - 有効範囲内の場合は、遷移前の現在話（次話遷移時を含む）に対して `chapterRepository.markChapterRead(novel.id, chapterIndex, true)` を実行した上で、`targetChapterIndex` のエピソード読み込み（未キャッシュ時はオンデマンド本文取得・`saveChapterBody` 保存）、表示完了時の `markChapterRead(novel.id, targetChapterIndex, true)`、および新エピソードへのしおり更新を実行し、`true` を返す。本文取得に失敗した場合（HTTP エラー等）のうち、`options?.preserveChapterOnError === true`（クラウド同期しおり競合確認からの移動失敗時等）を指定した場合は、現在表示中の `chapter`・`currentChapterIndex`・ページ送りを破棄・クリアせずそのまま維持し `error` をセットした上で `false` を返す。通常遷移（`preserveChapterOnError` 未指定または `false`）の場合は、エラー画面表示および内蔵ブラウザ遷移（`TR-10`）へ渡すパラメータのために `chapterIndex` を `targetChapterIndex` に更新保持（`chapter = null`）した上で `false` を返す（`R1-27`）。
+   - 有効範囲内の場合は、遷移前の現在話（次話遷移時を含む）に対して `chapterRepository.markChapterRead(novel.id, chapterIndex, true)` を実行した上で、`targetChapterIndex` のエピソード読み込み（未キャッシュ時はオンデマンド本文取得・`saveChapterBody` 保存）、表示完了時の `markChapterRead(novel.id, targetChapterIndex, true)`、および新エピソードへのしおり更新を実行し、さらに対象作品の `hasNewUpdate === true`（`reloadedNovel?.hasNewUpdate`）の場合は `novelRepository.clearNewUpdate(novel.id)` を呼び出して `isMountedRef.current` ガード下で `novel` State・`novelRef.current` の `hasNewUpdate` を `false` に同期した上で（`clearNewUpdate` 失敗時も遷移自体は維持）、`true` を返す。本文取得に失敗した場合（HTTP エラー等）のうち、`options?.preserveChapterOnError === true`（クラウド同期しおり競合確認からの移動失敗時等）を指定した場合は、現在表示中の `chapter`・`currentChapterIndex`・ページ送りを破棄・クリアせずそのまま維持し `error` をセットした上で `false` を返す。通常遷移（`preserveChapterOnError` 未指定または `false`）の場合は、エラー画面表示および内蔵ブラウザ遷移（`TR-10`）へ渡すパラメータのために `chapterIndex` を `targetChapterIndex` に更新保持（`chapter = null`）した上で `false` を返す（`R1-27`）。
    - **前話末尾復元（`startAt: "end"`）とルーター同期時の重複初期化抑止（R1-07, R2-04）**: 前話遷移時など `options?.startAt === "end"` が指定された場合、新エピソードのしおり進捗率を `1.0`（`initialScrollProgress = 1.0, scrollProgress = 1.0`）として保存・初期化し、実効 `paged` 時は初回 `setTotalPages` 時に自動的に最終ページへ復元する（`AC-RD-18`）。デフォルト（`startAt === "start"`）は先頭 `0.0`。また、`goToChapter` 完了直後に親ルーターの `chapterIndex` プロパティが追従更新された際は、`lastGoToChapterIndexRef` により `loadInitialData` の二重実行を抑止し、復元済みのページ位置（`currentPage`）が `1` にリセットされるのを防止する。
 6. **手動作品取得・更新パイプライン（`fetchNovelFromUrl()`）**:
    - 単体検証・手動取得トリガー時、対象 URL を `const targetUrl = novel?.canonicalUrl ?? initialWorkUrl` として解決した上で、**HTTP 通信を行う前に** `parserRegistry.requireParser(targetUrl)` および `parser.normalizeWorkUrl(targetUrl)` を呼び出す（未対応サイトや不正 URL の場合は通信を行わずに直ちに `error` をセットして終了する）。

@@ -6213,5 +6213,413 @@ describe("createCacheScheduler", () => {
       });
       schedPre.dispose();
     });
+
+    it("R1-01: getNovelById / upsertNovelWithToc が reject しても次作品へ継続し、kickWorker の未捕捉例外でワーカーループが停止しないこと", async () => {
+      const n1 = await seedStaleKakuyomuNovel("296001", { chapterCount: 1 });
+      const n2 = await seedStaleKakuyomuNovel("296002", { chapterCount: 1 });
+      const nLow = await seedStaleKakuyomuNovel("296003", { chapterCount: 2 });
+
+      const httpClient: HttpClientBridge = {
+        getHtml: async (opts) => {
+          if (opts.url.includes("/episodes/")) {
+            const ep = opts.url.endsWith("01") ? 1 : 2;
+            return {
+              status: 200,
+              url: opts.url,
+              headers: {},
+              html: episodeHtml(ep),
+            };
+          }
+          const id = opts.url.split("/").pop()!;
+          return {
+            status: 200,
+            url: opts.url,
+            headers: {},
+            html: buildKakuyomuIndexHtml(id, 3),
+          };
+        },
+      };
+
+      const consoleErrorSpy = vi
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+
+      const sched = createCacheScheduler({
+        novelRepository: novelRepo,
+        chapterRepository: chapterRepo,
+        queueRepository: queueRepo,
+        httpClient,
+        parserRegistry: createDefaultParserRegistry(),
+        prefetchIntervalMs: 0,
+      });
+
+      const updatedEvents: NovelUpdatedEvent[] = [];
+      sched.subscribeNovelUpdated((ev) => updatedEvents.push(ev));
+
+      // 1. preNovel 取得 (getNovelById) が 1 作品目で reject しても 2 作品目へ継続し completed に収束すること
+      const origGetNovel = novelRepo.getNovelById.bind(novelRepo);
+      vi.spyOn(novelRepo, "getNovelById")
+        .mockImplementationOnce((id, db) => origGetNovel(id, db)) // enqueueUpdateCheck: n1
+        .mockImplementationOnce((id, db) => origGetNovel(id, db)) // enqueueUpdateCheck: n2
+        .mockImplementationOnce(async () => {
+          throw new Error("DB getNovelById failed");
+        });
+
+      await sched.enqueueUpdateCheck([n1.id, n2.id], { force: true });
+      await vi.waitFor(() => {
+        expect(sched.getUpdateCheckProgress()).toEqual({
+          isCheckingUpdates: false,
+          status: "completed",
+          current: 2,
+          total: 2,
+          pausedReason: "none",
+        });
+      });
+      expect(updatedEvents.map((e) => e.novelId)).toEqual([n2.id]);
+      expect(consoleErrorSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          `[CacheScheduler] Update check failed for ${n1.id}:`,
+        ),
+        expect.any(Error),
+      );
+
+      // 2. postNovel 取得 (getNovelById) および upsertNovelWithToc が reject しても次作品へ継続すること
+      updatedEvents.length = 0;
+      consoleErrorSpy.mockClear();
+      vi.restoreAllMocks();
+      const consoleErrorSpy2 = vi
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+      vi.spyOn(novelRepo, "getNovelById")
+        .mockImplementationOnce((id, db) => origGetNovel(id, db)) // enqueueUpdateCheck: n1
+        .mockImplementationOnce((id, db) => origGetNovel(id, db)) // enqueueUpdateCheck: n2
+        .mockImplementationOnce((id, db) => origGetNovel(id, db)) // runUpdateStep preNovel: n1
+        .mockImplementationOnce(async () => {
+          throw new Error("DB postNovel failed");
+        });
+      await sched.enqueueUpdateCheck([n1.id, n2.id], { force: true });
+      await vi.waitFor(() => {
+        expect(sched.getUpdateCheckProgress()).toEqual({
+          isCheckingUpdates: false,
+          status: "completed",
+          current: 2,
+          total: 2,
+          pausedReason: "none",
+        });
+      });
+      expect(updatedEvents.map((e) => e.novelId)).toEqual([n2.id]);
+      expect(consoleErrorSpy2).toHaveBeenCalledWith(
+        expect.stringContaining(
+          `[CacheScheduler] Update check failed for ${n1.id}:`,
+        ),
+        expect.any(Error),
+      );
+
+      updatedEvents.length = 0;
+      consoleErrorSpy2.mockClear();
+      vi.spyOn(novelRepo, "upsertNovelWithToc").mockRejectedValueOnce(
+        new Error("DB upsertNovelWithToc failed"),
+      );
+      await sched.enqueueUpdateCheck([n1.id, n2.id], { force: true });
+      await vi.waitFor(() => {
+        expect(sched.getUpdateCheckProgress()).toEqual({
+          isCheckingUpdates: false,
+          status: "completed",
+          current: 2,
+          total: 2,
+          pausedReason: "none",
+        });
+      });
+      expect(updatedEvents.map((e) => e.novelId)).toEqual([n2.id]);
+      expect(consoleErrorSpy2).toHaveBeenCalledWith(
+        expect.stringContaining(
+          `[CacheScheduler] Update check failed for ${n1.id}:`,
+        ),
+        expect.any(Error),
+      );
+
+      // 3. kickWorker 内の step で未捕捉例外が発生してもワーカーループが停止せず次ステップを継続すること
+      consoleErrorSpy2.mockClear();
+      vi.spyOn(chapterRepo, "getChapter").mockRejectedValueOnce(
+        new Error("Unexpected low step DB error"),
+      );
+      await sched.enqueueBatchCache(nLow.id, [1, 2]);
+      await vi.waitFor(() => {
+        expect(sched.getNovelProgress(nLow.id)).toMatchObject({
+          status: "completed",
+          isBatchCaching: false,
+          current: 2,
+          total: 2,
+        });
+      });
+      expect(consoleErrorSpy2).toHaveBeenCalledWith(
+        expect.stringContaining(
+          "[CacheScheduler] Worker step failed unexpectedly:",
+        ),
+        expect.any(Error),
+      );
+
+      sched.dispose();
+    });
+
+    it("R1-02: upsertNovelWithToc 待機中に high が割り込んでも NovelUpdatedEvent が 1 回発火し、再投入されず current が加算されること", async () => {
+      const n1 = await seedStaleKakuyomuNovel("297001", { chapterCount: 1 });
+      const n2 = await seedStaleKakuyomuNovel("297002", { chapterCount: 1 });
+      const nHigh = await seedStaleKakuyomuNovel("297003", { chapterCount: 1 });
+
+      const fetchedWorkUrls: string[] = [];
+      const httpClient: HttpClientBridge = {
+        getHtml: async (opts) => {
+          if (opts.url.includes("/episodes/")) {
+            return {
+              status: 200,
+              url: opts.url,
+              headers: {},
+              html: episodeHtml(1),
+            };
+          }
+          fetchedWorkUrls.push(opts.url);
+          const id = opts.url.split("/").pop()!;
+          return {
+            status: 200,
+            url: opts.url,
+            headers: {},
+            html: buildKakuyomuIndexHtml(id, 3),
+          };
+        },
+      };
+
+      const sched = createCacheScheduler({
+        novelRepository: novelRepo,
+        chapterRepository: chapterRepo,
+        queueRepository: queueRepo,
+        httpClient,
+        parserRegistry: createDefaultParserRegistry(),
+        prefetchIntervalMs: 0,
+      });
+
+      const updatedEvents: NovelUpdatedEvent[] = [];
+      sched.subscribeNovelUpdated((ev) => updatedEvents.push(ev));
+
+      // Case 1: 単一作品キューで upsertNovelWithToc 待機中に high 割り込み
+      let releaseUpsert1!: () => void;
+      const upsertGate1 = new Promise<void>((r) => {
+        releaseUpsert1 = r;
+      });
+      let upsertEntered1 = false;
+      const origUpsert = novelRepo.upsertNovelWithToc.bind(novelRepo);
+      vi.spyOn(novelRepo, "upsertNovelWithToc").mockImplementationOnce(
+        async (idx, fetchedAt, opts) => {
+          upsertEntered1 = true;
+          await upsertGate1;
+          return origUpsert(idx, fetchedAt, opts);
+        },
+      );
+
+      await sched.enqueueUpdateCheck([n1.id]);
+      await vi.waitFor(() => expect(upsertEntered1).toBe(true));
+
+      const highPromise1 = sched.enqueuePrefetch({
+        novelId: nHigh.id,
+        chapterIndexes: [1],
+        priority: "high",
+      });
+
+      releaseUpsert1();
+      await highPromise1;
+      await vi.waitFor(() => {
+        expect(sched.getUpdateCheckProgress()).toEqual({
+          isCheckingUpdates: false,
+          status: "completed",
+          current: 1,
+          total: 1,
+          pausedReason: "none",
+        });
+      });
+
+      expect(updatedEvents).toEqual([
+        {
+          novelId: n1.id,
+          totalChapters: 3,
+          hasNewUpdate: true,
+          source: "background_update",
+        },
+      ]);
+      expect(
+        fetchedWorkUrls.filter((u) => u === "https://kakuyomu.jp/works/297001"),
+      ).toHaveLength(1);
+
+      // Case 2: 2作品キュー [n1, n2] で n1 の upsertNovelWithToc 待機中に high 割り込み -> n1 は再投入されず n2 が完走すること
+      updatedEvents.length = 0;
+      fetchedWorkUrls.length = 0;
+      await novelRepo.updateLastCheckedAt(
+        n1.id,
+        new Date(Date.now() - UPDATE_CHECK_THRESHOLD_MS - 60_000).toISOString(),
+      );
+      let releaseUpsert2!: () => void;
+      const upsertGate2 = new Promise<void>((r) => {
+        releaseUpsert2 = r;
+      });
+      let upsertEntered2 = false;
+      vi.spyOn(novelRepo, "upsertNovelWithToc").mockImplementationOnce(
+        async (idx, fetchedAt, opts) => {
+          upsertEntered2 = true;
+          await upsertGate2;
+          return origUpsert(idx, fetchedAt, opts);
+        },
+      );
+
+      await sched.enqueueUpdateCheck([n1.id, n2.id]);
+      await vi.waitFor(() => expect(upsertEntered2).toBe(true));
+
+      const highPromise2 = sched.enqueuePrefetch({
+        novelId: nHigh.id,
+        chapterIndexes: [1],
+        priority: "high",
+      });
+
+      releaseUpsert2();
+      await highPromise2;
+      await vi.waitFor(() => {
+        expect(sched.getUpdateCheckProgress()).toEqual({
+          isCheckingUpdates: false,
+          status: "completed",
+          current: 2,
+          total: 2,
+          pausedReason: "none",
+        });
+      });
+
+      expect(updatedEvents.map((e) => e.novelId)).toEqual([n1.id, n2.id]);
+      expect(
+        fetchedWorkUrls.filter((u) => u === "https://kakuyomu.jp/works/297001"),
+      ).toHaveLength(1);
+      expect(
+        fetchedWorkUrls.filter((u) => u === "https://kakuyomu.jp/works/297002"),
+      ).toHaveLength(1);
+
+      sched.dispose();
+    });
+
+    it("upsertNovelWithToc 待機中に同一作品の refreshNovelIndex が割り込んだ場合は background_update 通知・Tombstone total 二重減算を行わず打ち切ること", async () => {
+      const n1 = await seedStaleKakuyomuNovel("298001");
+      const n2 = await seedStaleKakuyomuNovel("298002");
+
+      const httpClient: HttpClientBridge = {
+        getHtml: async (opts) => {
+          const id = opts.url.split("/").pop()!;
+          return {
+            status: 200,
+            url: opts.url,
+            headers: {},
+            html: buildKakuyomuIndexHtml(id, 3),
+          };
+        },
+      };
+
+      const sched = createCacheScheduler({
+        novelRepository: novelRepo,
+        chapterRepository: chapterRepo,
+        queueRepository: queueRepo,
+        httpClient,
+        parserRegistry: createDefaultParserRegistry(),
+        prefetchIntervalMs: 0,
+      });
+
+      const updatedEvents: NovelUpdatedEvent[] = [];
+      sched.subscribeNovelUpdated((ev) => updatedEvents.push(ev));
+
+      // Case A: upsertNovelWithToc 待機中に refreshNovelIndex(n1) が割り込み、null（Tombstone相当）で解決しても total 二重減算されないこと
+      let releaseUpsertA!: () => void;
+      const upsertGateA = new Promise<void>((r) => {
+        releaseUpsertA = r;
+      });
+      let upsertEnteredA = false;
+      vi.spyOn(novelRepo, "upsertNovelWithToc").mockImplementationOnce(
+        async () => {
+          upsertEnteredA = true;
+          await upsertGateA;
+          return null;
+        },
+      );
+
+      await sched.enqueueUpdateCheck([n1.id, n2.id]);
+      await vi.waitFor(() => expect(upsertEnteredA).toBe(true));
+
+      const refreshA = sched.refreshNovelIndex(n1.id);
+      expect(sched.getUpdateCheckProgress().total).toBe(1);
+
+      releaseUpsertA();
+      await refreshA;
+      await vi.waitFor(() => {
+        expect(sched.getUpdateCheckProgress()).toEqual({
+          isCheckingUpdates: false,
+          status: "completed",
+          current: 1,
+          total: 1,
+          pausedReason: "none",
+        });
+      });
+
+      expect(updatedEvents.filter((e) => e.novelId === n1.id)).toEqual([
+        {
+          novelId: n1.id,
+          totalChapters: 3,
+          hasNewUpdate: true,
+          source: "manual_refresh",
+        },
+      ]);
+
+      // Case B: upsertNovelWithToc 待機中に refreshNovelIndex(n1) が割り込み、非nullで解決しても background_update が重複発火しないこと
+      updatedEvents.length = 0;
+      await novelRepo.updateLastCheckedAt(
+        n1.id,
+        new Date(Date.now() - UPDATE_CHECK_THRESHOLD_MS - 60_000).toISOString(),
+      );
+      await novelRepo.updateLastCheckedAt(
+        n2.id,
+        new Date(Date.now() - UPDATE_CHECK_THRESHOLD_MS - 60_000).toISOString(),
+      );
+      let releaseUpsertB!: () => void;
+      const upsertGateB = new Promise<void>((r) => {
+        releaseUpsertB = r;
+      });
+      let upsertEnteredB = false;
+      const origUpsert = novelRepo.upsertNovelWithToc.bind(novelRepo);
+      vi.spyOn(novelRepo, "upsertNovelWithToc").mockImplementationOnce(
+        async (idx, fetchedAt, opts) => {
+          upsertEnteredB = true;
+          await upsertGateB;
+          return origUpsert(idx, fetchedAt, opts);
+        },
+      );
+
+      await sched.enqueueUpdateCheck([n1.id, n2.id]);
+      await vi.waitFor(() => expect(upsertEnteredB).toBe(true));
+
+      const refreshB = sched.refreshNovelIndex(n1.id);
+      releaseUpsertB();
+      await refreshB;
+      await vi.waitFor(() => {
+        expect(sched.getUpdateCheckProgress()).toEqual({
+          isCheckingUpdates: false,
+          status: "completed",
+          current: 1,
+          total: 1,
+          pausedReason: "none",
+        });
+      });
+
+      expect(updatedEvents.filter((e) => e.novelId === n1.id)).toEqual([
+        {
+          novelId: n1.id,
+          totalChapters: 3,
+          hasNewUpdate: true,
+          source: "manual_refresh",
+        },
+      ]);
+
+      sched.dispose();
+    });
   });
 });
