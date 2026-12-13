@@ -33,9 +33,39 @@ const {
   BrowserRoute,
 } = composeStories(stories);
 
+function spyAllAppChildren() {
+  return {
+    bookshelfSpy: vi
+      .spyOn(BookshelfContainerModule, "BookshelfContainer")
+      .mockImplementation(() => null),
+    novelDetailSpy: vi
+      .spyOn(NovelDetailContainerModule, "NovelDetailContainer")
+      .mockImplementation(() => null),
+    readerSpy: vi
+      .spyOn(ReaderContainerModule, "ReaderContainer")
+      .mockImplementation(() => null),
+    searchSpy: vi
+      .spyOn(SearchContainerModule, "SearchContainer")
+      .mockImplementation(() => null),
+    rankingSpy: vi
+      .spyOn(RankingContainerModule, "RankingContainer")
+      .mockImplementation(() => null),
+    settingsSpy: vi
+      .spyOn(SettingsContainerModule, "SettingsContainer")
+      .mockImplementation(() => null),
+    browserSpy: vi
+      .spyOn(WebViewImportContainerModule, "WebViewImportContainer")
+      .mockImplementation(() => null),
+    bottomSpy: vi
+      .spyOn(BottomTabBarModule, "BottomTabBar")
+      .mockImplementation(() => null),
+  };
+}
+
 describe("App コンポーネント", () => {
   beforeEach(async () => {
     localStorage.clear();
+    delete window.__yommyServices;
     await resetTestDb();
     window.history.pushState(null, "", "/");
   });
@@ -46,263 +76,173 @@ describe("App コンポーネント", () => {
 
   describe("Storybook ストーリーのレンダリング検証 (composeStories)", () => {
     it("Default ストーリー: 全画面シェル内に BookshelfContainer と BottomTabBar（本棚アクティブ）を描画する", async () => {
-      const bookshelfSpy = vi
-        .spyOn(BookshelfContainerModule, "BookshelfContainer")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(BottomTabBarModule, "BottomTabBar")
-        .mockImplementation(() => null);
-      try {
-        render(<Default />);
+      const { bookshelfSpy, bottomSpy } = spyAllAppChildren();
+      render(<Default />);
 
-        const appRoot = screen.getByTestId("app-root");
-        expect(appRoot).toBeInTheDocument();
-        expect(appRoot).toHaveClass("h-dvh");
+      const appRoot = screen.getByTestId("app-root");
+      expect(appRoot).toBeInTheDocument();
+      expect(appRoot).toHaveClass("h-dvh");
 
-        await waitFor(() => {
-          expect(bookshelfSpy).toHaveBeenCalled();
-          expect(bottomSpy).toHaveBeenLastCalledWith(
-            expect.objectContaining({
-              activeTab: "bookshelf",
-              onSelectBookshelf: expect.any(Function),
-              onSelectSearch: expect.any(Function),
-              onSelectRanking: expect.any(Function),
-              onSelectSettings: expect.any(Function),
-            }),
-            undefined,
-          );
-        });
-      } finally {
-        bookshelfSpy.mockRestore();
-        bottomSpy.mockRestore();
-      }
+      await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
+        expect(bookshelfSpy).toHaveBeenCalled();
+        expect(bottomSpy).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            activeTab: "bookshelf",
+            onSelectBookshelf: expect.any(Function),
+            onSelectSearch: expect.any(Function),
+            onSelectRanking: expect.any(Function),
+            onSelectSettings: expect.any(Function),
+          }),
+          undefined,
+        );
+      });
     });
 
     it("SearchRoute ストーリー: SearchContainer と BottomTabBar（検索アクティブ）を描画する", async () => {
-      const searchSpy = vi
-        .spyOn(SearchContainerModule, "SearchContainer")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(BottomTabBarModule, "BottomTabBar")
-        .mockImplementation(() => null);
-      try {
-        render(<SearchRoute />);
+      const { searchSpy, bottomSpy } = spyAllAppChildren();
+      render(<SearchRoute />);
 
-        expect(screen.getByTestId("app-root")).toBeInTheDocument();
-        await waitFor(() => {
-          expect(searchSpy).toHaveBeenCalled();
-          expect(bottomSpy).toHaveBeenLastCalledWith(
-            expect.objectContaining({ activeTab: "search" }),
-            undefined,
-          );
-        });
-      } finally {
-        searchSpy.mockRestore();
-        bottomSpy.mockRestore();
-      }
+      expect(screen.getByTestId("app-root")).toBeInTheDocument();
+      await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
+        expect(searchSpy).toHaveBeenCalled();
+        expect(bottomSpy).toHaveBeenLastCalledWith(
+          expect.objectContaining({ activeTab: "search" }),
+          undefined,
+        );
+      });
     });
 
     it("RankingRoute ストーリー: RankingContainer と BottomTabBar（ランキングアクティブ）を描画する", async () => {
-      const rankingSpy = vi
-        .spyOn(RankingContainerModule, "RankingContainer")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(BottomTabBarModule, "BottomTabBar")
-        .mockImplementation(() => null);
-      try {
-        render(<RankingRoute />);
+      const { rankingSpy, bottomSpy } = spyAllAppChildren();
+      render(<RankingRoute />);
 
-        expect(screen.getByTestId("app-root")).toBeInTheDocument();
-        await waitFor(() => {
-          expect(rankingSpy).toHaveBeenCalled();
-          expect(bottomSpy).toHaveBeenLastCalledWith(
-            expect.objectContaining({ activeTab: "ranking" }),
-            undefined,
-          );
-        });
-      } finally {
-        rankingSpy.mockRestore();
-        bottomSpy.mockRestore();
-      }
+      expect(screen.getByTestId("app-root")).toBeInTheDocument();
+      await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
+        expect(rankingSpy).toHaveBeenCalled();
+        expect(bottomSpy).toHaveBeenLastCalledWith(
+          expect.objectContaining({ activeTab: "ranking" }),
+          undefined,
+        );
+      });
     });
 
     it("SettingsRoute ストーリー: SettingsContainer と BottomTabBar（設定アクティブ）を描画する", async () => {
-      const settingsSpy = vi
-        .spyOn(SettingsContainerModule, "SettingsContainer")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(BottomTabBarModule, "BottomTabBar")
-        .mockImplementation(() => null);
-      try {
-        render(<SettingsRoute />);
+      const { settingsSpy, bottomSpy } = spyAllAppChildren();
+      render(<SettingsRoute />);
 
-        expect(screen.getByTestId("app-root")).toBeInTheDocument();
-        await waitFor(() => {
-          expect(settingsSpy).toHaveBeenCalled();
-          expect(bottomSpy).toHaveBeenLastCalledWith(
-            expect.objectContaining({ activeTab: "settings" }),
-            undefined,
-          );
-        });
-      } finally {
-        settingsSpy.mockRestore();
-        bottomSpy.mockRestore();
-      }
+      expect(screen.getByTestId("app-root")).toBeInTheDocument();
+      await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
+        expect(settingsSpy).toHaveBeenCalled();
+        expect(bottomSpy).toHaveBeenLastCalledWith(
+          expect.objectContaining({ activeTab: "settings" }),
+          undefined,
+        );
+      });
     });
 
     it("NovelDetailRoute ストーリー: NovelDetailContainer と BottomTabBar（本棚アクティブ）を描画する", async () => {
-      const novelDetailSpy = vi
-        .spyOn(NovelDetailContainerModule, "NovelDetailContainer")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(BottomTabBarModule, "BottomTabBar")
-        .mockImplementation(() => null);
-      try {
-        render(<NovelDetailRoute />);
+      const { novelDetailSpy, bottomSpy } = spyAllAppChildren();
+      render(<NovelDetailRoute />);
 
-        expect(screen.getByTestId("app-root")).toBeInTheDocument();
-        await waitFor(() => {
-          expect(novelDetailSpy).toHaveBeenCalledWith(
-            expect.objectContaining({
-              novelId: "kakuyomu:16817330658027210412",
-            }),
-            undefined,
-          );
-          expect(bottomSpy).toHaveBeenLastCalledWith(
-            expect.objectContaining({ activeTab: "bookshelf" }),
-            undefined,
-          );
-        });
-      } finally {
-        novelDetailSpy.mockRestore();
-        bottomSpy.mockRestore();
-      }
+      expect(screen.getByTestId("app-root")).toBeInTheDocument();
+      await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
+        expect(novelDetailSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            novelId: "kakuyomu:16817330658027210412",
+          }),
+          undefined,
+        );
+        expect(bottomSpy).toHaveBeenLastCalledWith(
+          expect.objectContaining({ activeTab: "bookshelf" }),
+          undefined,
+        );
+      });
     });
 
     it("ReaderRoute ストーリー: ReaderContainer を描画し、常駐下部タブバーは非表示とする", async () => {
-      const readerSpy = vi
-        .spyOn(ReaderContainerModule, "ReaderContainer")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(BottomTabBarModule, "BottomTabBar")
-        .mockImplementation(() => null);
-      try {
-        render(<ReaderRoute />);
+      const { readerSpy, bottomSpy } = spyAllAppChildren();
+      render(<ReaderRoute />);
 
-        expect(screen.getByTestId("app-root")).toBeInTheDocument();
-        await waitFor(() => {
-          expect(readerSpy).toHaveBeenCalledWith(
-            expect.objectContaining({
-              novelId: "kakuyomu:16817330658027210412",
-              chapterIndex: 1,
-              activeTab: "bookshelf",
-            }),
-            undefined,
-          );
-        });
+      expect(screen.getByTestId("app-root")).toBeInTheDocument();
+      await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
+        expect(readerSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            novelId: "kakuyomu:16817330658027210412",
+            chapterIndex: 1,
+            activeTab: "bookshelf",
+          }),
+          undefined,
+        );
+      });
 
-        // リーダー画面では常駐 BottomTabBar は描画されない
-        expect(bottomSpy).not.toHaveBeenCalled();
-      } finally {
-        readerSpy.mockRestore();
-        bottomSpy.mockRestore();
-      }
+      // リーダー画面では常駐 BottomTabBar は描画されない
+      expect(bottomSpy).not.toHaveBeenCalled();
     });
 
     it("ExitToastRoute ストーリー: 本棚画面で終了確認トーストが表示された状態を描画する", async () => {
-      const bookshelfSpy = vi
-        .spyOn(BookshelfContainerModule, "BookshelfContainer")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(BottomTabBarModule, "BottomTabBar")
-        .mockImplementation(() => null);
-      try {
-        render(<ExitToastRoute />);
+      const { bookshelfSpy } = spyAllAppChildren();
+      render(<ExitToastRoute />);
 
-        expect(screen.getByTestId("app-root")).toBeInTheDocument();
-        await waitFor(() => {
-          expect(bookshelfSpy).toHaveBeenCalled();
-        });
+      expect(screen.getByTestId("app-root")).toBeInTheDocument();
+      await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
+        expect(bookshelfSpy).toHaveBeenCalled();
+      });
 
-        const toast = screen.getByTestId("exit-app-toast");
-        expect(toast).toBeInTheDocument();
-        expect(toast).toHaveTextContent(
-          "もう一度バックボタンを押すと終了します",
-        );
-        expect(toast).toHaveAttribute("role", "status");
-      } finally {
-        bookshelfSpy.mockRestore();
-        bottomSpy.mockRestore();
-      }
+      const toast = screen.getByTestId("exit-app-toast");
+      expect(toast).toBeInTheDocument();
+      expect(toast).toHaveTextContent("もう一度バックボタンを押すと終了します");
+      expect(toast).toHaveAttribute("role", "status");
     });
 
     it("ExitToastRoute ストーリー: ServiceProvider 初期化完了（isReady: true）後も終了確認トーストが消えず表示され続ける (R1-24)", async () => {
-      const bookshelfSpy = vi
-        .spyOn(BookshelfContainerModule, "BookshelfContainer")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(BottomTabBarModule, "BottomTabBar")
-        .mockImplementation(() => null);
-      try {
-        delete window.__yommyServices;
-        render(<ExitToastRoute />);
+      const { bookshelfSpy } = spyAllAppChildren();
+      delete window.__yommyServices;
+      render(<ExitToastRoute />);
 
-        await waitFor(() => {
-          expect(window.__yommyServices?.isReady).toBe(true);
-          expect(bookshelfSpy).toHaveBeenCalled();
-        });
+      await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
+        expect(bookshelfSpy).toHaveBeenCalled();
+      });
 
-        const toast = screen.getByTestId("exit-app-toast");
-        expect(toast).toBeInTheDocument();
-        expect(toast).toHaveTextContent(
-          "もう一度バックボタンを押すと終了します",
-        );
-        expect(toast).toHaveAttribute("role", "status");
-      } finally {
-        bookshelfSpy.mockRestore();
-        bottomSpy.mockRestore();
-      }
+      const toast = screen.getByTestId("exit-app-toast");
+      expect(toast).toBeInTheDocument();
+      expect(toast).toHaveTextContent("もう一度バックボタンを押すと終了します");
+      expect(toast).toHaveAttribute("role", "status");
     });
 
     it("BrowserRoute ストーリー: WebViewImportContainer を描画し、外側の BottomTabBar は非表示とする (SCR-04)", async () => {
-      const browserSpy = vi
-        .spyOn(WebViewImportContainerModule, "WebViewImportContainer")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(BottomTabBarModule, "BottomTabBar")
-        .mockImplementation(() => null);
-      try {
-        render(<BrowserRoute />);
-        expect(screen.getByTestId("app-root")).toBeInTheDocument();
-        await waitFor(() => {
-          expect(browserSpy).toHaveBeenCalledWith(
-            expect.objectContaining({
-              initialUrl: "https://kakuyomu.jp/works/16817330658027210412",
-              novelId: "kakuyomu:16817330658027210412",
-              activeTab: "bookshelf",
-            }),
-            undefined,
-          );
-        });
-        expect(bottomSpy).not.toHaveBeenCalled();
-      } finally {
-        browserSpy.mockRestore();
-        bottomSpy.mockRestore();
-      }
+      const { browserSpy, bottomSpy } = spyAllAppChildren();
+      render(<BrowserRoute />);
+      expect(screen.getByTestId("app-root")).toBeInTheDocument();
+      await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
+        expect(browserSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            initialUrl: "https://kakuyomu.jp/works/16817330658027210412",
+            novelId: "kakuyomu:16817330658027210412",
+            activeTab: "bookshelf",
+          }),
+          undefined,
+        );
+      });
+      expect(bottomSpy).not.toHaveBeenCalled();
     });
   });
 
   describe("ルーティングと下部タブナビゲーション操作の検証", () => {
     it("下部タブバーの「検索」を選択すると検索画面へ遷移する (TR-01)", async () => {
-      const bottomSpy = vi
-        .spyOn(BottomTabBarModule, "BottomTabBar")
-        .mockImplementation(() => null);
-      const searchSpy = vi
-        .spyOn(SearchContainerModule, "SearchContainer")
-        .mockImplementation(() => null);
+      const { bottomSpy, searchSpy } = spyAllAppChildren();
       render(<App initialPath="/" />);
 
       await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
         expect(bottomSpy).toHaveBeenCalled();
       });
 
@@ -317,15 +257,11 @@ describe("App コンポーネント", () => {
     });
 
     it("下部タブバーの「ランキング」を選択するとランキング画面へ遷移する (TR-01)", async () => {
-      const bottomSpy = vi
-        .spyOn(BottomTabBarModule, "BottomTabBar")
-        .mockImplementation(() => null);
-      const rankingSpy = vi
-        .spyOn(RankingContainerModule, "RankingContainer")
-        .mockImplementation(() => null);
+      const { bottomSpy, rankingSpy } = spyAllAppChildren();
       render(<App initialPath="/" />);
 
       await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
         expect(bottomSpy).toHaveBeenCalled();
       });
 
@@ -340,15 +276,11 @@ describe("App コンポーネント", () => {
     });
 
     it("下部タブバーの「設定」を選択すると設定画面へ遷移する (TR-01)", async () => {
-      const bottomSpy = vi
-        .spyOn(BottomTabBarModule, "BottomTabBar")
-        .mockImplementation(() => null);
-      const settingsSpy = vi
-        .spyOn(SettingsContainerModule, "SettingsContainer")
-        .mockImplementation(() => null);
+      const { bottomSpy, settingsSpy } = spyAllAppChildren();
       render(<App initialPath="/" />);
 
       await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
         expect(bottomSpy).toHaveBeenCalled();
       });
 
@@ -363,15 +295,11 @@ describe("App コンポーネント", () => {
     });
 
     it("検索画面で下部タブバーの「本棚」を選択すると本棚画面へ遷移する (TR-01b)", async () => {
-      const bottomSpy = vi
-        .spyOn(BottomTabBarModule, "BottomTabBar")
-        .mockImplementation(() => null);
-      const bookshelfSpy = vi
-        .spyOn(BookshelfContainerModule, "BookshelfContainer")
-        .mockImplementation(() => null);
+      const { bottomSpy, bookshelfSpy } = spyAllAppChildren();
       render(<App initialPath="/search" />);
 
       await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
         expect(bottomSpy).toHaveBeenCalled();
       });
 
@@ -386,15 +314,11 @@ describe("App コンポーネント", () => {
     });
 
     it("ランキング画面で下部タブバーの「本棚」を選択すると本棚画面へ遷移する (TR-01b)", async () => {
-      const bottomSpy = vi
-        .spyOn(BottomTabBarModule, "BottomTabBar")
-        .mockImplementation(() => null);
-      const bookshelfSpy = vi
-        .spyOn(BookshelfContainerModule, "BookshelfContainer")
-        .mockImplementation(() => null);
+      const { bottomSpy, bookshelfSpy } = spyAllAppChildren();
       render(<App initialPath="/ranking" />);
 
       await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
         expect(bottomSpy).toHaveBeenCalled();
       });
 
@@ -409,15 +333,11 @@ describe("App コンポーネント", () => {
     });
 
     it("設定画面で下部タブバーの「本棚」を選択すると本棚画面へ遷移する (TR-01b)", async () => {
-      const bottomSpy = vi
-        .spyOn(BottomTabBarModule, "BottomTabBar")
-        .mockImplementation(() => null);
-      const bookshelfSpy = vi
-        .spyOn(BookshelfContainerModule, "BookshelfContainer")
-        .mockImplementation(() => null);
+      const { bottomSpy, bookshelfSpy } = spyAllAppChildren();
       render(<App initialPath="/settings" />);
 
       await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
         expect(bottomSpy).toHaveBeenCalled();
       });
 
@@ -432,15 +352,11 @@ describe("App コンポーネント", () => {
     });
 
     it("作品詳細画面で下部タブバーの「本棚」を選択すると本棚画面へ遷移する (TR-01b)", async () => {
-      const bottomSpy = vi
-        .spyOn(BottomTabBarModule, "BottomTabBar")
-        .mockImplementation(() => null);
-      const bookshelfSpy = vi
-        .spyOn(BookshelfContainerModule, "BookshelfContainer")
-        .mockImplementation(() => null);
+      const { bottomSpy, bookshelfSpy } = spyAllAppChildren();
       render(<App initialPath="/novels/kakuyomu:16817330658027210412" />);
 
       await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
         expect(bottomSpy).toHaveBeenCalled();
       });
 
@@ -455,9 +371,7 @@ describe("App コンポーネント", () => {
     });
 
     it("リーダー画面から本棚画面へ遷移した際、BookshelfContainer が描画されること", async () => {
-      const bookshelfSpy = vi
-        .spyOn(BookshelfContainerModule, "BookshelfContainer")
-        .mockImplementation(() => null);
+      const { bookshelfSpy, readerSpy } = spyAllAppChildren();
       let routerRef: RouterContextValue | null = null;
       const RouterCapture: React.FC = () => {
         routerRef = useRouter();
@@ -472,6 +386,11 @@ describe("App コンポーネント", () => {
           </RouterProvider>
         </ServiceProvider>,
       );
+
+      await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
+        expect(readerSpy).toHaveBeenCalled();
+      });
 
       act(() => {
         routerRef?.navigateToBookshelf();
@@ -483,9 +402,7 @@ describe("App コンポーネント", () => {
     });
 
     it("リーダー画面から設定画面へ遷移した際、SettingsContainer が描画されること", async () => {
-      const settingsSpy = vi
-        .spyOn(SettingsContainerModule, "SettingsContainer")
-        .mockImplementation(() => null);
+      const { settingsSpy, readerSpy } = spyAllAppChildren();
       let routerRef: RouterContextValue | null = null;
       const RouterCapture: React.FC = () => {
         routerRef = useRouter();
@@ -500,6 +417,11 @@ describe("App コンポーネント", () => {
           </RouterProvider>
         </ServiceProvider>,
       );
+
+      await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
+        expect(readerSpy).toHaveBeenCalled();
+      });
 
       act(() => {
         routerRef?.navigateToSettings();
@@ -511,9 +433,7 @@ describe("App コンポーネント", () => {
     });
 
     it("リーダー画面から検索画面へ遷移した際、SearchContainer が描画されること", async () => {
-      const searchSpy = vi
-        .spyOn(SearchContainerModule, "SearchContainer")
-        .mockImplementation(() => null);
+      const { searchSpy, readerSpy } = spyAllAppChildren();
       let routerRef: RouterContextValue | null = null;
       const RouterCapture: React.FC = () => {
         routerRef = useRouter();
@@ -528,6 +448,11 @@ describe("App コンポーネント", () => {
           </RouterProvider>
         </ServiceProvider>,
       );
+
+      await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
+        expect(readerSpy).toHaveBeenCalled();
+      });
 
       act(() => {
         routerRef?.navigateToSearch();
@@ -539,9 +464,7 @@ describe("App コンポーネント", () => {
     });
 
     it("リーダー画面からランキング画面へ遷移した際、RankingContainer が描画されること", async () => {
-      const rankingSpy = vi
-        .spyOn(RankingContainerModule, "RankingContainer")
-        .mockImplementation(() => null);
+      const { rankingSpy, readerSpy } = spyAllAppChildren();
       let routerRef: RouterContextValue | null = null;
       const RouterCapture: React.FC = () => {
         routerRef = useRouter();
@@ -557,6 +480,11 @@ describe("App コンポーネント", () => {
         </ServiceProvider>,
       );
 
+      await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
+        expect(readerSpy).toHaveBeenCalled();
+      });
+
       act(() => {
         routerRef?.navigateToRanking();
       });
@@ -567,17 +495,13 @@ describe("App コンポーネント", () => {
     });
 
     it("リーダー画面で OS 戻る操作（popstate）を行うと作品詳細画面へ戻る", async () => {
-      const readerSpy = vi
-        .spyOn(ReaderContainerModule, "ReaderContainer")
-        .mockImplementation(() => null);
-      const novelDetailSpy = vi
-        .spyOn(NovelDetailContainerModule, "NovelDetailContainer")
-        .mockImplementation(() => null);
+      const { readerSpy, novelDetailSpy } = spyAllAppChildren();
       render(
         <App initialPath="/novels/kakuyomu:16817330658027210412/chapters/1" />,
       );
 
       await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
         expect(readerSpy).toHaveBeenCalled();
       });
 
@@ -596,9 +520,7 @@ describe("App コンポーネント", () => {
     });
 
     it("カスタム initialWorkUrl および props 省略時にも正常に動作する", async () => {
-      const readerSpy = vi
-        .spyOn(ReaderContainerModule, "ReaderContainer")
-        .mockImplementation(() => null);
+      const { readerSpy } = spyAllAppChildren();
       render(
         <App
           initialPath="/novels/kakuyomu:16817330658027210412/chapters/1"
@@ -607,6 +529,7 @@ describe("App コンポーネント", () => {
       );
 
       await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
         expect(readerSpy).toHaveBeenCalledWith(
           expect.objectContaining({
             initialWorkUrl: "https://kakuyomu.jp/works/16817330658027210412",
@@ -620,12 +543,7 @@ describe("App コンポーネント", () => {
   describe("実機システム戻るボタン（AppBridge）連携と論理階層遷移・終了UXの検証 (AC-AB-02〜06)", () => {
     it("リーダー画面 (SCR-03) で戻るボタン押下時、目次画面 (SCR-02) へ論理階層遷移すること (AC-AB-02, TR-06)", async () => {
       const mockAppBridge = new MockAppBridge();
-      const readerSpy = vi
-        .spyOn(ReaderContainerModule, "ReaderContainer")
-        .mockImplementation(() => null);
-      const novelDetailSpy = vi
-        .spyOn(NovelDetailContainerModule, "NovelDetailContainer")
-        .mockImplementation(() => null);
+      const { readerSpy, novelDetailSpy } = spyAllAppChildren();
       render(
         <App
           initialPath="/novels/kakuyomu:16817330658027210412/chapters/1"
@@ -634,6 +552,7 @@ describe("App コンポーネント", () => {
       );
 
       await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
         expect(readerSpy).toHaveBeenCalled();
       });
 
@@ -648,12 +567,7 @@ describe("App コンポーネント", () => {
 
     it("作品詳細・目次画面 (SCR-02) で戻るボタン押下時、本棚画面 (SCR-01) へ復帰すること (AC-AB-03, TR-07)", async () => {
       const mockAppBridge = new MockAppBridge();
-      const novelDetailSpy = vi
-        .spyOn(NovelDetailContainerModule, "NovelDetailContainer")
-        .mockImplementation(() => null);
-      const bookshelfSpy = vi
-        .spyOn(BookshelfContainerModule, "BookshelfContainer")
-        .mockImplementation(() => null);
+      const { novelDetailSpy, bookshelfSpy } = spyAllAppChildren();
       render(
         <App
           initialPath="/novels/kakuyomu:16817330658027210412"
@@ -662,6 +576,7 @@ describe("App コンポーネント", () => {
       );
 
       await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
         expect(novelDetailSpy).toHaveBeenCalled();
       });
 
@@ -676,15 +591,11 @@ describe("App コンポーネント", () => {
 
     it("設定画面 (SCR-05) で戻るボタン押下時、ホーム本棚画面 (SCR-01) へ復帰すること (AC-AB-04, TR-12)", async () => {
       const mockAppBridge = new MockAppBridge();
-      const settingsSpy = vi
-        .spyOn(SettingsContainerModule, "SettingsContainer")
-        .mockImplementation(() => null);
-      const bookshelfSpy = vi
-        .spyOn(BookshelfContainerModule, "BookshelfContainer")
-        .mockImplementation(() => null);
+      const { settingsSpy, bookshelfSpy } = spyAllAppChildren();
       render(<App initialPath="/settings" appBridge={mockAppBridge} />);
 
       await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
         expect(settingsSpy).toHaveBeenCalled();
       });
 
@@ -699,12 +610,7 @@ describe("App コンポーネント", () => {
 
     it("リーダー画面 (SCR-03) から設定画面 (SCR-05) へ遷移後、戻るボタン押下時にリーダー画面へ復帰すること (AC-AB-04, TR-12)", async () => {
       const mockAppBridge = new MockAppBridge();
-      const readerSpy = vi
-        .spyOn(ReaderContainerModule, "ReaderContainer")
-        .mockImplementation(() => null);
-      const settingsSpy = vi
-        .spyOn(SettingsContainerModule, "SettingsContainer")
-        .mockImplementation(() => null);
+      const { readerSpy, settingsSpy } = spyAllAppChildren();
       let routerRef: RouterContextValue | null = null;
       const RouterCapture: React.FC = () => {
         routerRef = useRouter();
@@ -721,6 +627,7 @@ describe("App コンポーネント", () => {
       );
 
       await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
         expect(readerSpy).toHaveBeenCalled();
       });
 
@@ -746,15 +653,7 @@ describe("App コンポーネント", () => {
 
     it("作品詳細画面 (SCR-02) から下部タブ経由で設定画面 (SCR-05) へ遷移後、戻るボタン押下時に作品詳細画面へ復帰すること (AC-AB-04, TR-12)", async () => {
       const mockAppBridge = new MockAppBridge();
-      const bottomSpy = vi
-        .spyOn(BottomTabBarModule, "BottomTabBar")
-        .mockImplementation(() => null);
-      const novelDetailSpy = vi
-        .spyOn(NovelDetailContainerModule, "NovelDetailContainer")
-        .mockImplementation(() => null);
-      const settingsSpy = vi
-        .spyOn(SettingsContainerModule, "SettingsContainer")
-        .mockImplementation(() => null);
+      const { bottomSpy, novelDetailSpy, settingsSpy } = spyAllAppChildren();
       render(
         <App
           initialPath="/novels/kakuyomu:16817330658027210412"
@@ -763,6 +662,7 @@ describe("App コンポーネント", () => {
       );
 
       await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
         expect(novelDetailSpy).toHaveBeenCalled();
       });
 
@@ -788,15 +688,11 @@ describe("App コンポーネント", () => {
 
     it("検索画面 (SCR-06) で戻るボタン押下時、ホーム本棚画面 (SCR-01) へ復帰すること (TR-12)", async () => {
       const mockAppBridge = new MockAppBridge();
-      const searchSpy = vi
-        .spyOn(SearchContainerModule, "SearchContainer")
-        .mockImplementation(() => null);
-      const bookshelfSpy = vi
-        .spyOn(BookshelfContainerModule, "BookshelfContainer")
-        .mockImplementation(() => null);
+      const { searchSpy, bookshelfSpy } = spyAllAppChildren();
       render(<App initialPath="/search" appBridge={mockAppBridge} />);
 
       await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
         expect(searchSpy).toHaveBeenCalled();
       });
 
@@ -811,15 +707,11 @@ describe("App コンポーネント", () => {
 
     it("ランキング画面 (SCR-07) で戻るボタン押下時、ホーム本棚画面 (SCR-01) へ復帰すること (TR-12)", async () => {
       const mockAppBridge = new MockAppBridge();
-      const rankingSpy = vi
-        .spyOn(RankingContainerModule, "RankingContainer")
-        .mockImplementation(() => null);
-      const bookshelfSpy = vi
-        .spyOn(BookshelfContainerModule, "BookshelfContainer")
-        .mockImplementation(() => null);
+      const { rankingSpy, bookshelfSpy } = spyAllAppChildren();
       render(<App initialPath="/ranking" appBridge={mockAppBridge} />);
 
       await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
         expect(rankingSpy).toHaveBeenCalled();
       });
 
@@ -834,12 +726,7 @@ describe("App コンポーネント", () => {
 
     it("内蔵ブラウザ画面 (SCR-04) で戻るボタン押下時、router.back() が呼ばれて直前の画面へ論理復帰すること (SCR-04, TR-12)", async () => {
       const mockAppBridge = new MockAppBridge();
-      const browserSpy = vi
-        .spyOn(WebViewImportContainerModule, "WebViewImportContainer")
-        .mockImplementation(() => null);
-      const novelDetailSpy = vi
-        .spyOn(NovelDetailContainerModule, "NovelDetailContainer")
-        .mockImplementation(() => null);
+      const { browserSpy, novelDetailSpy } = spyAllAppChildren();
       render(
         <App
           appBridge={mockAppBridge}
@@ -848,6 +735,7 @@ describe("App コンポーネント", () => {
       );
 
       await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
         expect(browserSpy).toHaveBeenCalled();
       });
 
@@ -863,60 +751,45 @@ describe("App コンポーネント", () => {
 
     it("本棚画面 (SCR-01) で戻るボタン1回目押下時、終了せず確認トーストが表示され2秒後に自動消去されること (AC-AB-05, TR-13)", async () => {
       const mockAppBridge = new MockAppBridge();
-      const bookshelfSpy = vi
-        .spyOn(BookshelfContainerModule, "BookshelfContainer")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(BottomTabBarModule, "BottomTabBar")
-        .mockImplementation(() => null);
-      try {
-        render(<App initialPath="/" appBridge={mockAppBridge} />);
+      const { bookshelfSpy, bottomSpy } = spyAllAppChildren();
+      render(<App initialPath="/" appBridge={mockAppBridge} />);
 
-        await waitFor(() => {
-          expect(bookshelfSpy).toHaveBeenCalled();
-          expect(bottomSpy).toHaveBeenCalled();
-        });
+      await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
+        expect(bookshelfSpy).toHaveBeenCalled();
+        expect(bottomSpy).toHaveBeenCalled();
+      });
 
-        expect(screen.queryByTestId("exit-app-toast")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("exit-app-toast")).not.toBeInTheDocument();
 
-        // 1回目の戻るボタン押下
-        await act(async () => {
-          await mockAppBridge.triggerBackButton();
-        });
+      // 1回目の戻るボタン押下
+      await act(async () => {
+        await mockAppBridge.triggerBackButton();
+      });
 
-        expect(mockAppBridge.exitAppCalled).toBe(false);
-        const toast = screen.getByTestId("exit-app-toast");
-        expect(toast).toBeInTheDocument();
-        expect(toast).toHaveTextContent(
-          "もう一度バックボタンを押すと終了します",
-        );
+      expect(mockAppBridge.exitAppCalled).toBe(false);
+      const toast = screen.getByTestId("exit-app-toast");
+      expect(toast).toBeInTheDocument();
+      expect(toast).toHaveTextContent("もう一度バックボタンを押すと終了します");
 
-        // 2000ms 経過でトーストが消えること
-        await waitFor(
-          () => {
-            expect(
-              screen.queryByTestId("exit-app-toast"),
-            ).not.toBeInTheDocument();
-          },
-          { timeout: 3000 },
-        );
-      } finally {
-        bookshelfSpy.mockRestore();
-        bottomSpy.mockRestore();
-      }
+      // 2000ms 経過でトーストが消えること
+      await waitFor(
+        () => {
+          expect(
+            screen.queryByTestId("exit-app-toast"),
+          ).not.toBeInTheDocument();
+        },
+        { timeout: 3000 },
+      );
     });
 
     it("本棚画面 (SCR-01) でトースト表示中にタブ切り替えで他画面へ遷移したとき、確認トーストが即座に消去されること (TR-13, R1-11)", async () => {
       const mockAppBridge = new MockAppBridge();
-      const bottomSpy = vi
-        .spyOn(BottomTabBarModule, "BottomTabBar")
-        .mockImplementation(() => null);
-      const searchSpy = vi
-        .spyOn(SearchContainerModule, "SearchContainer")
-        .mockImplementation(() => null);
+      const { bottomSpy, searchSpy } = spyAllAppChildren();
       render(<App initialPath="/" appBridge={mockAppBridge} />);
 
       await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
         expect(bottomSpy).toHaveBeenCalled();
       });
 
@@ -941,132 +814,98 @@ describe("App コンポーネント", () => {
 
     it("本棚画面 (SCR-01) で2秒以内に連続2回戻るボタンを押下した場合は exitApp が呼ばれること (AC-AB-06, TR-13)", async () => {
       const mockAppBridge = new MockAppBridge();
-      const bookshelfSpy = vi
-        .spyOn(BookshelfContainerModule, "BookshelfContainer")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(BottomTabBarModule, "BottomTabBar")
-        .mockImplementation(() => null);
-      try {
-        render(<App initialPath="/" appBridge={mockAppBridge} />);
+      const { bookshelfSpy, bottomSpy } = spyAllAppChildren();
+      render(<App initialPath="/" appBridge={mockAppBridge} />);
 
-        await waitFor(() => {
-          expect(bookshelfSpy).toHaveBeenCalled();
-          expect(bottomSpy).toHaveBeenCalled();
-        });
+      await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
+        expect(bookshelfSpy).toHaveBeenCalled();
+        expect(bottomSpy).toHaveBeenCalled();
+      });
 
-        // 1回目の押下
-        await act(async () => {
-          await mockAppBridge.triggerBackButton();
-        });
-        expect(mockAppBridge.exitAppCalled).toBe(false);
+      // 1回目の押下
+      await act(async () => {
+        await mockAppBridge.triggerBackButton();
+      });
+      expect(mockAppBridge.exitAppCalled).toBe(false);
 
-        // 2秒以内の2回目押下
-        await act(async () => {
-          await mockAppBridge.triggerBackButton();
-        });
-        expect(mockAppBridge.exitAppCalled).toBe(true);
-        expect(screen.queryByTestId("exit-app-toast")).not.toBeInTheDocument();
-      } finally {
-        bookshelfSpy.mockRestore();
-        bottomSpy.mockRestore();
-      }
+      // 2秒以内の2回目押下
+      await act(async () => {
+        await mockAppBridge.triggerBackButton();
+      });
+      expect(mockAppBridge.exitAppCalled).toBe(true);
+      expect(screen.queryByTestId("exit-app-toast")).not.toBeInTheDocument();
     });
 
     it("本棚画面 (SCR-01) で2秒以上経過後に再度戻るボタンを押下した場合は exitApp は呼ばれず再度トーストが表示されること (TR-13)", async () => {
       const mockAppBridge = new MockAppBridge();
-      const bookshelfSpy = vi
-        .spyOn(BookshelfContainerModule, "BookshelfContainer")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(BottomTabBarModule, "BottomTabBar")
-        .mockImplementation(() => null);
-      try {
-        render(<App initialPath="/" appBridge={mockAppBridge} />);
+      const { bookshelfSpy, bottomSpy } = spyAllAppChildren();
+      render(<App initialPath="/" appBridge={mockAppBridge} />);
 
-        await waitFor(() => {
-          expect(bookshelfSpy).toHaveBeenCalled();
-          expect(bottomSpy).toHaveBeenCalled();
-        });
+      await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
+        expect(bookshelfSpy).toHaveBeenCalled();
+        expect(bottomSpy).toHaveBeenCalled();
+      });
 
-        // 1回目の戻るボタン押下
-        await act(async () => {
-          await mockAppBridge.triggerBackButton();
-        });
-        expect(screen.getByTestId("exit-app-toast")).toBeInTheDocument();
+      // 1回目の戻るボタン押下
+      await act(async () => {
+        await mockAppBridge.triggerBackButton();
+      });
+      expect(screen.getByTestId("exit-app-toast")).toBeInTheDocument();
 
-        // 2000ms 経過してトーストが消えるのを待つ
-        await waitFor(
-          () => {
-            expect(
-              screen.queryByTestId("exit-app-toast"),
-            ).not.toBeInTheDocument();
-          },
-          { timeout: 3000 },
-        );
+      // 2000ms 経過してトーストが消えるのを待つ
+      await waitFor(
+        () => {
+          expect(
+            screen.queryByTestId("exit-app-toast"),
+          ).not.toBeInTheDocument();
+        },
+        { timeout: 3000 },
+      );
 
-        // 2秒以上経過後の2回目押下
-        await act(async () => {
-          await mockAppBridge.triggerBackButton();
-        });
+      // 2秒以上経過後の2回目押下
+      await act(async () => {
+        await mockAppBridge.triggerBackButton();
+      });
 
-        expect(mockAppBridge.exitAppCalled).toBe(false);
-        expect(screen.getByTestId("exit-app-toast")).toBeInTheDocument();
-      } finally {
-        bookshelfSpy.mockRestore();
-        bottomSpy.mockRestore();
-      }
+      expect(mockAppBridge.exitAppCalled).toBe(false);
+      expect(screen.getByTestId("exit-app-toast")).toBeInTheDocument();
     });
 
     it("コンポーネントがアンマウントされた際、バックボタンリスナーおよびトーストタイマーが破棄されること", async () => {
       const mockAppBridge = new MockAppBridge();
-      const bookshelfSpy = vi
-        .spyOn(BookshelfContainerModule, "BookshelfContainer")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(BottomTabBarModule, "BottomTabBar")
-        .mockImplementation(() => null);
-      try {
-        const { unmount } = render(
-          <App initialPath="/" appBridge={mockAppBridge} />,
-        );
+      const { bookshelfSpy, bottomSpy } = spyAllAppChildren();
+      const { unmount } = render(
+        <App initialPath="/" appBridge={mockAppBridge} />,
+      );
 
-        await waitFor(() => {
-          expect(bookshelfSpy).toHaveBeenCalled();
-          expect(bottomSpy).toHaveBeenCalled();
-        });
+      await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
+        expect(bookshelfSpy).toHaveBeenCalled();
+        expect(bottomSpy).toHaveBeenCalled();
+      });
 
-        await act(async () => {
-          await mockAppBridge.triggerBackButton();
-        });
-        expect(screen.getByTestId("exit-app-toast")).toBeInTheDocument();
+      await act(async () => {
+        await mockAppBridge.triggerBackButton();
+      });
+      expect(screen.getByTestId("exit-app-toast")).toBeInTheDocument();
 
-        unmount();
+      unmount();
 
-        // アンマウント後は triggerBackButton を呼んでもエラーにならない
-        await act(async () => {
-          await mockAppBridge.triggerBackButton();
-        });
-      } finally {
-        bookshelfSpy.mockRestore();
-        bottomSpy.mockRestore();
-      }
+      // アンマウント後は triggerBackButton を呼んでもエラーにならない
+      await act(async () => {
+        await mockAppBridge.triggerBackButton();
+      });
     });
 
     it("本棚で戻るボタン押下後、トースト表示中に設定画面へ遷移して戻るボタンを押下した際、トーストタイマーが解除され直前画面へ復帰すること", async () => {
       const mockAppBridge = new MockAppBridge();
-      const bottomSpy = vi
-        .spyOn(BottomTabBarModule, "BottomTabBar")
-        .mockImplementation(() => null);
-      const bookshelfSpy = vi
-        .spyOn(BookshelfContainerModule, "BookshelfContainer")
-        .mockImplementation(() => null);
-      const settingsSpy = vi
-        .spyOn(SettingsContainerModule, "SettingsContainer")
-        .mockImplementation(() => null);
+      const { bottomSpy, bookshelfSpy, settingsSpy } = spyAllAppChildren();
       render(<App initialPath="/" appBridge={mockAppBridge} />);
 
       await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
         expect(bookshelfSpy).toHaveBeenCalled();
       });
 
@@ -1130,193 +969,153 @@ describe("App コンポーネント", () => {
       });
 
       it("検索画面 (/search) から作品詳細およびリーダーへ遷移した際、探索元のアクティブタブ（検索）が反映されること", async () => {
-        const searchSpy = vi
-          .spyOn(SearchContainerModule, "SearchContainer")
-          .mockImplementation(() => null);
-        const novelDetailSpy = vi
-          .spyOn(NovelDetailContainerModule, "NovelDetailContainer")
-          .mockImplementation(() => null);
-        const readerSpy = vi
-          .spyOn(ReaderContainerModule, "ReaderContainer")
-          .mockImplementation(() => null);
-        const bottomSpy = vi
-          .spyOn(BottomTabBarModule, "BottomTabBar")
-          .mockImplementation(() => null);
-        try {
-          let routerRef: RouterContextValue | null = null;
-          const RouterCapture: React.FC = () => {
-            routerRef = useRouter();
-            return null;
-          };
+        const { searchSpy, novelDetailSpy, readerSpy, bottomSpy } =
+          spyAllAppChildren();
+        let routerRef: RouterContextValue | null = null;
+        const RouterCapture: React.FC = () => {
+          routerRef = useRouter();
+          return null;
+        };
 
-          render(
-            <ServiceProvider>
-              <RouterProvider initialPath="/search">
-                <AppContent />
-                <RouterCapture />
-              </RouterProvider>
-            </ServiceProvider>,
+        render(
+          <ServiceProvider>
+            <RouterProvider initialPath="/search">
+              <AppContent />
+              <RouterCapture />
+            </RouterProvider>
+          </ServiceProvider>,
+        );
+
+        await waitFor(() => {
+          expect(window.__yommyServices?.isReady).toBe(true);
+          expect(searchSpy).toHaveBeenCalled();
+          expect(bottomSpy).toHaveBeenLastCalledWith(
+            expect.objectContaining({ activeTab: "search" }),
+            undefined,
           );
+        });
 
-          await waitFor(() => {
-            expect(searchSpy).toHaveBeenCalled();
-            expect(bottomSpy).toHaveBeenLastCalledWith(
-              expect.objectContaining({ activeTab: "search" }),
-              undefined,
-            );
-          });
+        // 検索画面から作品詳細へ遷移
+        act(() => {
+          routerRef?.navigateToNovelDetail("kakuyomu:16817330658027210412");
+        });
 
-          // 検索画面から作品詳細へ遷移
-          act(() => {
-            routerRef?.navigateToNovelDetail("kakuyomu:16817330658027210412");
-          });
+        await waitFor(() => {
+          expect(novelDetailSpy).toHaveBeenCalledWith(
+            expect.objectContaining({
+              novelId: "kakuyomu:16817330658027210412",
+            }),
+            undefined,
+          );
+          // 目次画面でも探索元である「検索」タブがアクティブであること
+          expect(bottomSpy).toHaveBeenLastCalledWith(
+            expect.objectContaining({ activeTab: "search" }),
+            undefined,
+          );
+        });
 
-          await waitFor(() => {
-            expect(novelDetailSpy).toHaveBeenCalledWith(
-              expect.objectContaining({
-                novelId: "kakuyomu:16817330658027210412",
-              }),
-              undefined,
-            );
-            // 目次画面でも探索元である「検索」タブがアクティブであること
-            expect(bottomSpy).toHaveBeenLastCalledWith(
-              expect.objectContaining({ activeTab: "search" }),
-              undefined,
-            );
-          });
+        // リーダー画面へ遷移
+        act(() => {
+          routerRef?.navigateToReader("kakuyomu:16817330658027210412", 1);
+        });
 
-          // リーダー画面へ遷移
-          act(() => {
-            routerRef?.navigateToReader("kakuyomu:16817330658027210412", 1);
-          });
-
-          await waitFor(() => {
-            expect(readerSpy).toHaveBeenCalledWith(
-              expect.objectContaining({ activeTab: "search" }),
-              undefined,
-            );
-          });
-        } finally {
-          searchSpy.mockRestore();
-          novelDetailSpy.mockRestore();
-          readerSpy.mockRestore();
-          bottomSpy.mockRestore();
-        }
+        await waitFor(() => {
+          expect(readerSpy).toHaveBeenCalledWith(
+            expect.objectContaining({ activeTab: "search" }),
+            undefined,
+          );
+        });
       });
 
       it("ランキング画面 (/ranking) から作品詳細およびリーダーへ遷移した際、探索元のアクティブタブ（ランキング）が反映されること", async () => {
-        const rankingSpy = vi
-          .spyOn(RankingContainerModule, "RankingContainer")
-          .mockImplementation(() => null);
-        const novelDetailSpy = vi
-          .spyOn(NovelDetailContainerModule, "NovelDetailContainer")
-          .mockImplementation(() => null);
-        const readerSpy = vi
-          .spyOn(ReaderContainerModule, "ReaderContainer")
-          .mockImplementation(() => null);
-        const bottomSpy = vi
-          .spyOn(BottomTabBarModule, "BottomTabBar")
-          .mockImplementation(() => null);
-        try {
-          let routerRef: RouterContextValue | null = null;
-          const RouterCapture: React.FC = () => {
-            routerRef = useRouter();
-            return null;
-          };
+        const { rankingSpy, novelDetailSpy, readerSpy, bottomSpy } =
+          spyAllAppChildren();
+        let routerRef: RouterContextValue | null = null;
+        const RouterCapture: React.FC = () => {
+          routerRef = useRouter();
+          return null;
+        };
 
-          render(
-            <ServiceProvider>
-              <RouterProvider initialPath="/ranking">
-                <AppContent />
-                <RouterCapture />
-              </RouterProvider>
-            </ServiceProvider>,
+        render(
+          <ServiceProvider>
+            <RouterProvider initialPath="/ranking">
+              <AppContent />
+              <RouterCapture />
+            </RouterProvider>
+          </ServiceProvider>,
+        );
+
+        await waitFor(() => {
+          expect(window.__yommyServices?.isReady).toBe(true);
+          expect(rankingSpy).toHaveBeenCalled();
+          expect(bottomSpy).toHaveBeenLastCalledWith(
+            expect.objectContaining({ activeTab: "ranking" }),
+            undefined,
           );
+        });
 
-          await waitFor(() => {
-            expect(rankingSpy).toHaveBeenCalled();
-            expect(bottomSpy).toHaveBeenLastCalledWith(
-              expect.objectContaining({ activeTab: "ranking" }),
-              undefined,
-            );
-          });
+        // ランキング画面から作品詳細へ遷移
+        act(() => {
+          routerRef?.navigateToNovelDetail("kakuyomu:16817330658027210412");
+        });
 
-          // ランキング画面から作品詳細へ遷移
-          act(() => {
-            routerRef?.navigateToNovelDetail("kakuyomu:16817330658027210412");
-          });
+        await waitFor(() => {
+          expect(novelDetailSpy).toHaveBeenCalledWith(
+            expect.objectContaining({
+              novelId: "kakuyomu:16817330658027210412",
+            }),
+            undefined,
+          );
+          // 目次画面でも探索元である「ランキング」タブがアクティブであること
+          expect(bottomSpy).toHaveBeenLastCalledWith(
+            expect.objectContaining({ activeTab: "ranking" }),
+            undefined,
+          );
+        });
 
-          await waitFor(() => {
-            expect(novelDetailSpy).toHaveBeenCalledWith(
-              expect.objectContaining({
-                novelId: "kakuyomu:16817330658027210412",
-              }),
-              undefined,
-            );
-            // 目次画面でも探索元である「ランキング」タブがアクティブであること
-            expect(bottomSpy).toHaveBeenLastCalledWith(
-              expect.objectContaining({ activeTab: "ranking" }),
-              undefined,
-            );
-          });
+        // リーダー画面へ遷移
+        act(() => {
+          routerRef?.navigateToReader("kakuyomu:16817330658027210412", 1);
+        });
 
-          // リーダー画面へ遷移
-          act(() => {
-            routerRef?.navigateToReader("kakuyomu:16817330658027210412", 1);
-          });
-
-          await waitFor(() => {
-            expect(readerSpy).toHaveBeenCalledWith(
-              expect.objectContaining({ activeTab: "ranking" }),
-              undefined,
-            );
-          });
-        } finally {
-          rankingSpy.mockRestore();
-          novelDetailSpy.mockRestore();
-          readerSpy.mockRestore();
-          bottomSpy.mockRestore();
-        }
+        await waitFor(() => {
+          expect(readerSpy).toHaveBeenCalledWith(
+            expect.objectContaining({ activeTab: "ranking" }),
+            undefined,
+          );
+        });
       });
 
       it("route.name === 'browser' のとき WebViewImportContainer が描画され、外側の BottomTabBar は非表示となること (SCR-04, TR-12)", async () => {
-        const browserSpy = vi
-          .spyOn(WebViewImportContainerModule, "WebViewImportContainer")
-          .mockImplementation(() => null);
-        const bottomSpy = vi
-          .spyOn(BottomTabBarModule, "BottomTabBar")
-          .mockImplementation(() => null);
-        try {
-          render(
-            <ServiceProvider>
-              <RouterProvider initialPath="/browser?url=https%3A%2F%2Fkakuyomu.jp%2Fworks%2F16817330658027210412&novelId=kakuyomu%3A16817330658027210412&chapterIndex=1">
-                <AppContent />
-              </RouterProvider>
-            </ServiceProvider>,
-          );
+        const { browserSpy, bottomSpy } = spyAllAppChildren();
+        render(
+          <ServiceProvider>
+            <RouterProvider initialPath="/browser?url=https%3A%2F%2Fkakuyomu.jp%2Fworks%2F16817330658027210412&novelId=kakuyomu%3A16817330658027210412&chapterIndex=1">
+              <AppContent />
+            </RouterProvider>
+          </ServiceProvider>,
+        );
 
-          await waitFor(() => {
-            expect(browserSpy).toHaveBeenCalledWith(
-              expect.objectContaining({
-                initialUrl: "https://kakuyomu.jp/works/16817330658027210412",
-                novelId: "kakuyomu:16817330658027210412",
-                chapterIndex: 1,
-                activeTab: "bookshelf",
-              }),
-              undefined,
-            );
-          });
-          // 外側 BottomTabBar は非表示
-          expect(bottomSpy).not.toHaveBeenCalled();
-        } finally {
-          browserSpy.mockRestore();
-          bottomSpy.mockRestore();
-        }
+        await waitFor(() => {
+          expect(window.__yommyServices?.isReady).toBe(true);
+          expect(browserSpy).toHaveBeenCalledWith(
+            expect.objectContaining({
+              initialUrl: "https://kakuyomu.jp/works/16817330658027210412",
+              novelId: "kakuyomu:16817330658027210412",
+              chapterIndex: 1,
+              activeTab: "bookshelf",
+            }),
+            undefined,
+          );
+        });
+        // 外側 BottomTabBar は非表示
+        expect(bottomSpy).not.toHaveBeenCalled();
       });
     });
 
     describe("戻るブロック連携と全画面バックグラウンド自動 Pull (Issue #342)", () => {
       it("router.blockBackNavigation 登録中は AppBridge のシステム戻るボタン押下でも遷移・終了トーストが発火しないこと", async () => {
+        const { readerSpy, novelDetailSpy } = spyAllAppChildren();
         const mockAppBridge = new MockAppBridge();
         const routerRef: { current: RouterContextValue | null } = {
           current: null,
@@ -1334,6 +1133,11 @@ describe("App コンポーネント", () => {
             </RouterProvider>
           </ServiceProvider>,
         );
+
+        await waitFor(() => {
+          expect(window.__yommyServices?.isReady).toBe(true);
+          expect(readerSpy).toHaveBeenCalled();
+        });
 
         let release: (() => void) | undefined;
         act(() => {
@@ -1353,6 +1157,7 @@ describe("App コンポーネント", () => {
           await mockAppBridge.triggerBackButton();
         });
         await waitFor(() => {
+          expect(novelDetailSpy).toHaveBeenCalled();
           expect(routerRef.current?.route.name).toBe("novel-detail");
         });
       });
@@ -1369,6 +1174,7 @@ describe("App コンポーネント", () => {
       ])(
         "$screenName 表示中に5分経過で画面復帰したとき自動 Pull が発火すること",
         async ({ initialPath }) => {
+          spyAllAppChildren();
           const mockSyncEngine = {
             pullAndMerge: vi
               .fn()
@@ -1408,6 +1214,10 @@ describe("App コンポーネント", () => {
                 </RouterProvider>
               </ServiceProvider>,
             );
+
+            await waitFor(() => {
+              expect(window.__yommyServices?.isReady).toBe(true);
+            });
 
             const baseNow = 1_700_000_000_000;
             nowSpy.mockReturnValue(baseNow);
@@ -1464,20 +1274,7 @@ describe("App コンポーネント", () => {
       ])(
         "$screenName 表示中に isReady 到達および visibilitychange → visible 復帰で enqueueUpdateCheck が発火すること (AC-BS-17)",
         async ({ initialPath }) => {
-          vi.spyOn(
-            BookshelfContainerModule,
-            "BookshelfContainer",
-          ).mockImplementation(() => null);
-          vi.spyOn(
-            NovelDetailContainerModule,
-            "NovelDetailContainer",
-          ).mockImplementation(() => null);
-          vi.spyOn(ReaderContainerModule, "ReaderContainer").mockImplementation(
-            () => null,
-          );
-          vi.spyOn(BottomTabBarModule, "BottomTabBar").mockImplementation(
-            () => null,
-          );
+          spyAllAppChildren();
 
           const staleNovel: NovelSummary = {
             id: "kakuyomu:stale-app-test",
