@@ -2,7 +2,7 @@
 type: spec-feature
 title: "設定画面仕様書（SCR-05: Settings）"
 description: 小説リーダーの組版設定（縦書き/横書き、ページ送りモード、4カラーテーマ、文字サイズ、行間、フォント種別、画面余白、ハードウェア音量キー送り）の一括カスタマイズ・永続化、ルビ・傍点を含むサンプル文章プレビュー、Google Drive クラウド同期連携、ストレージ・本文キャッシュ管理、および下部タブ・OSバックキー連携を提供する設定画面（SCR-05）の正本仕様。
-status: "Approved"
+status: "Review (#412)"
 updated: "2026-12-13"
 tags:
   [
@@ -439,7 +439,7 @@ export interface UseCloudSyncResult {
 
 1. **初期化パイプライン**:
    - `ServiceProvider` から `CloudSyncBridge`、`SyncEngine`、`AppSettingsRepository` を取得。
-   - `appSettingsRepository.getSetting('cloud_sync_last_synced_at')` より保存済みの最終同期日時を復元。
+   - `appSettingsRepository.getCloudSyncLastSyncedAt()`（未定義時は `appSettingsRepository.getSetting("cloud_sync_last_synced_at")` フォールバック）より保存済みの最終同期日時を復元。
    - `cloudSyncBridge.getAuthState()` を呼び出し、現在の接続状態（`unlinked` / `connected` / `error`）を初期化。
    - 起動時のサイレント再認可において、ユーザーが遠隔等で認可を取り消しており対話的再認可が必須な場合（`hasResolution() === true`）は `SharedPreferences` の連携設定をクリアして `unlinked` へ遷移する一方、ネットワークオフライン等の一時的なエラーで失敗した場合は連携設定を保持したまま `{ status: 'error', message }` を返し、`useCloudSync` は `authState` と `error` ステートの双方を更新して連携を解除せずに「認証エラー」およびエラー警告枠（`role="alert"`）を表示する（R2-03）。
    - React StrictMode 二重実行（マウント→クリーンアップ→再マウント）においても、ユーザーによる明示的な操作（`signIn` / `signOut`）が行われていない限り、再マウント時の初期化結果で状態が安全に復元される（R1-25(6)）。
@@ -455,7 +455,7 @@ export interface UseCloudSyncResult {
    - 完了時に `cloud_sync_last_synced_at` を現在時刻で `app_settings` へ更新し、`isSyncing = false` とする。
    - 失敗時は直前の状態を維持し、`error` をセットして画面上に通知する。
 5. **自動 Pull 完了購読による最終同期日時の自動最新化（`subscribePullCompleted`、`R1-23`）**:
-   - `syncEngine?.subscribePullCompleted` を購読し、バックグラウンド自動 Pull 等により `result.pulled === true` で完了した際、`appSettingsRepository.getSyncSettings()` から最新の `lastSyncedAt` を再取得して State を自動更新する。
+   - `syncEngine?.subscribePullCompleted` を購読し、バックグラウンド自動 Pull 等により `result.pulled === true` で完了した際、`appSettingsRepository.getCloudSyncLastSyncedAt()`（未定義時は `appSettingsRepository.getSetting("cloud_sync_last_synced_at")` フォールバック）から最新の `lastSyncedAt` を再取得して State を自動更新する。
 
 ### 4.4 `useStorageCache` フック契約・キャッシュ整理パイプライン（v0.5 新設: Issue #170）
 

@@ -2,8 +2,8 @@
 type: spec-db-schema
 title: ローカル DB スキーマ定義（App 全体正本）
 description: SQLite（novels, chapters, download_queue, reader_settings, app_settings, deleted_novels）のER図、テーブル構造、およびDDL定義の正本。
-status: "Approved"
-updated: "2026-11-20"
+status: "Review (#412)"
+updated: "2026-12-13"
 tags:
   [
     database,
@@ -36,6 +36,7 @@ tags:
     ho-41,
   ]
 related_specs:
+  - docs/specs/changes/archive/issue-395-background-update-check-queue.md
   - docs/specs/changes/archive/issue-375-bookmark-advance-on-update.md
   - docs/specs/changes/archive/issue-344-priority-cache-scheduler.md
   - docs/specs/changes/archive/issue-268-persistent-download-queue.md
@@ -240,10 +241,10 @@ CREATE INDEX IF NOT EXISTS idx_chapters_novel_index ON chapters(novel_id, chapte
 
 ### 3.3 `download_queue` テーブル（永続ダウンロードキュー：`v0.3` スキーマ定義 / `v0.9` Issue #268 統合 / `v1.2` Issue #344 優先度スケジューラ統合）
 
-作品詳細画面（`SCR-02`）を起点とする複数話一括取得時のレートリミット制御（1.5秒ウェイト）、途中話エラー時のスキップ継続、上位優先度（`'high'`/`'medium'`）割り込み退避・再開、`SCR-02` 画面離脱後のバックグラウンド継続、および中断・アプリ再起動後の再開・失敗話再試行を永続管理します（`QueueRepository` 経由でアクセス）。
+作品詳細画面（`SCR-02`）を起点とする複数話一括取得時のレートリミット制御（1.5秒ウェイト）、途中話エラー時のスキップ継続、上位優先度（`'high'` / `'medium'` / `'update'`）割り込み退避・再開、`SCR-02` 画面離脱後のバックグラウンド継続、および中断・アプリ再起動後の再開・失敗話再試行を永続管理します（`QueueRepository` 経由でアクセス）。
 
 - **ステータス遷移（`status`）**:
-  - `'pending'`: キュー登録直後、明示的中断（`pauseNovelTasks`）、上位優先度割り込み退避（`'high'`/`'medium'` による中断）、またはアプリ再起動時に未完了（旧 `'downloading'` 含む）として待機中の状態（割り込み退避・中断時は `retry_count` を増加させない）。
+  - `'pending'`: キュー登録直後、明示的中断（`pauseNovelTasks`）、上位優先度割り込み退避（`'high'` / `'medium'` / `'update'` による中断）、またはアプリ再起動時に未完了（旧 `'downloading'` 含む）として待機中の状態（割り込み退避・中断時は `retry_count` を増加させない）。
   - `'downloading'`: 現在 `CacheScheduler`（またはフォールバック直列ループ）が HTTP 取得・パース実行中の状態。`SCR-02` アンマウント時は `'low'` バッチをアプリ起動中バックグラウンド継続するため `resetInterruptedToPending` を呼ばず `'downloading'` を維持し、`SCR-02` マウント時は **`cacheScheduler.isNovelBatchCaching(novelId) === false` の場合のみ**（および一括キャッシュ開始・再起動復帰時）に `resetInterruptedToPending` により残存 `'downloading'` 行が自動的に `'pending'` へ戻される（`AC-ND-30`）。
   - `'completed'`: 旧仕様互換の型値。現行実装（`v1.2`）では本文保存時に `saveChapterBody` トランザクション内で対象話レコードを即時 `DELETE` 削除するため、通常運用で `'completed'` 行はDB上に残留しない。
   - `'failed'`: 通信エラー・タイムアウト・パース失敗等により取得失敗した状態（`retry_count` が `+1` 加算され、`last_error` にエラーメッセージが記録される）。再試行（`enqueueChapters`）時には `retry_count` を保持したまま `status = 'pending'`, `last_error = NULL` にリセットされる（既定では再試行回数上限による除外を行わず、手動再試行時に `retryCount >= 3` も対象化）。
