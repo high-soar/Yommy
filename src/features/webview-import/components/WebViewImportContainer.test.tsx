@@ -21,6 +21,7 @@ describe("WebViewImportContainer", () => {
 
   beforeEach(() => {
     bridge = new MockWebViewDomBridge();
+    delete window.__yommyServices;
     vi.restoreAllMocks();
   });
 
@@ -34,6 +35,7 @@ describe("WebViewImportContainer", () => {
       .mockImplementation(() => null);
     render(<Default />);
     await waitFor(() => {
+      expect(window.__yommyServices?.isReady).toBe(true);
       expect(pageSpy).toHaveBeenLastCalledWith(
         expect.objectContaining({
           url: "https://kakuyomu.jp/works/16817330658027210412",
@@ -52,6 +54,7 @@ describe("WebViewImportContainer", () => {
       .mockImplementation(() => null);
     render(<UnsupportedUrl />);
     await waitFor(() => {
+      expect(window.__yommyServices?.isReady).toBe(true);
       expect(pageSpy).toHaveBeenLastCalledWith(
         expect.objectContaining({
           url: "https://example.com/unsupported",
@@ -79,6 +82,7 @@ describe("WebViewImportContainer", () => {
       undefined,
     );
     await waitFor(() => {
+      expect(window.__yommyServices?.isReady).toBe(true);
       expect(pageSpy).toHaveBeenLastCalledWith(
         expect.objectContaining({
           url: "https://kakuyomu.jp/works/loading",
@@ -116,6 +120,7 @@ describe("WebViewImportContainer", () => {
 
     expect(pageSpy).toHaveBeenCalled();
     await waitFor(() => {
+      expect(window.__yommyServices?.isReady).toBe(true);
       const lastProps = pageSpy.mock.calls[pageSpy.mock.calls.length - 1][0];
       expect(lastProps.url).toBe(
         "https://kakuyomu.jp/works/16817330658027210412",
@@ -129,7 +134,10 @@ describe("WebViewImportContainer", () => {
     });
   });
 
-  it("onImportSuccess 未指定時: 作品目次インポート成功で navigateToNovelDetail に遷移すること", () => {
+  it("onImportSuccess 未指定時: 作品目次インポート成功で navigateToNovelDetail に遷移すること", async () => {
+    vi.spyOn(WebViewImportPageModule, "WebViewImportPage").mockImplementation(
+      () => null,
+    );
     let capturedOptions: UseWebViewImportOptions | null = null;
     vi.spyOn(useWebViewImportModule, "useWebViewImport").mockImplementation(
       (options) => {
@@ -163,7 +171,10 @@ describe("WebViewImportContainer", () => {
       </ServiceProvider>,
     );
 
-    expect(capturedOptions).not.toBeNull();
+    await waitFor(() => {
+      expect(window.__yommyServices?.isReady).toBe(true);
+      expect(capturedOptions).not.toBeNull();
+    });
     capturedOptions!.onImportComplete?.({
       type: "novel",
       novelId: "kakuyomu:1",
@@ -171,7 +182,10 @@ describe("WebViewImportContainer", () => {
     expect(navigateToNovelDetailMock).toHaveBeenCalledWith("kakuyomu:1");
   });
 
-  it("onImportSuccess 未指定時: 各話本文インポート成功で navigateToReader に遷移すること", () => {
+  it("onImportSuccess 未指定時: 各話本文インポート成功で navigateToReader に遷移すること", async () => {
+    vi.spyOn(WebViewImportPageModule, "WebViewImportPage").mockImplementation(
+      () => null,
+    );
     let capturedOptions: UseWebViewImportOptions | null = null;
     vi.spyOn(useWebViewImportModule, "useWebViewImport").mockImplementation(
       (options) => {
@@ -205,6 +219,10 @@ describe("WebViewImportContainer", () => {
       </ServiceProvider>,
     );
 
+    await waitFor(() => {
+      expect(window.__yommyServices?.isReady).toBe(true);
+      expect(capturedOptions).not.toBeNull();
+    });
     capturedOptions!.onImportComplete?.({
       type: "chapter",
       novelId: "kakuyomu:1",
@@ -213,7 +231,10 @@ describe("WebViewImportContainer", () => {
     expect(navigateToReaderMock).toHaveBeenCalledWith("kakuyomu:1", 3);
   });
 
-  it("onImportSuccess 指定時: インポート成功で指定コールバックが優先して呼ばれること", () => {
+  it("onImportSuccess 指定時: インポート成功で指定コールバックが優先して呼ばれること", async () => {
+    vi.spyOn(WebViewImportPageModule, "WebViewImportPage").mockImplementation(
+      () => null,
+    );
     let capturedOptions: UseWebViewImportOptions | null = null;
     vi.spyOn(useWebViewImportModule, "useWebViewImport").mockImplementation(
       (options) => {
@@ -251,13 +272,20 @@ describe("WebViewImportContainer", () => {
       </ServiceProvider>,
     );
 
+    await waitFor(() => {
+      expect(window.__yommyServices?.isReady).toBe(true);
+      expect(capturedOptions).not.toBeNull();
+    });
     const result = { type: "novel" as const, novelId: "kakuyomu:1" };
     capturedOptions!.onImportComplete?.(result);
     expect(onImportSuccessMock).toHaveBeenCalledWith(result);
     expect(navigateToNovelDetailMock).not.toHaveBeenCalled();
   });
 
-  it("onBack 未指定時: 戻る操作で router.back() が呼ばれること", () => {
+  it("onBack 未指定時: 戻る操作で router.back() が呼ばれること", async () => {
+    vi.spyOn(WebViewImportPageModule, "WebViewImportPage").mockImplementation(
+      () => null,
+    );
     let capturedOptions: UseWebViewImportOptions | null = null;
     vi.spyOn(useWebViewImportModule, "useWebViewImport").mockImplementation(
       (options) => {
@@ -291,11 +319,15 @@ describe("WebViewImportContainer", () => {
       </ServiceProvider>,
     );
 
+    await waitFor(() => {
+      expect(window.__yommyServices?.isReady).toBe(true);
+      expect(capturedOptions).not.toBeNull();
+    });
     capturedOptions!.onNavigateBack?.();
     expect(backMock).toHaveBeenCalledTimes(1);
   });
 
-  it("タブバーの各アイテム選択時に router の対応メソッドが呼ばれること", () => {
+  it("タブバーの各アイテム選択時に router の対応メソッドが呼ばれること", async () => {
     let capturedProps: WebViewImportPageProps | null = null;
     vi.spyOn(WebViewImportPageModule, "WebViewImportPage").mockImplementation(
       (props) => {
@@ -322,6 +354,11 @@ describe("WebViewImportContainer", () => {
       </ServiceProvider>,
     );
 
+    await waitFor(() => {
+      expect(window.__yommyServices?.isReady).toBe(true);
+      expect(capturedProps).not.toBeNull();
+    });
+
     capturedProps!.onSelectBookshelf?.();
     expect(navigateToBookshelfMock).toHaveBeenCalledTimes(1);
 
@@ -335,7 +372,10 @@ describe("WebViewImportContainer", () => {
     expect(navigateToSettingsMock).toHaveBeenCalledTimes(1);
   });
 
-  it("onBack 指定時: 戻る操作で onBack コールバックが呼ばれること", () => {
+  it("onBack 指定時: 戻る操作で onBack コールバックが呼ばれること", async () => {
+    vi.spyOn(WebViewImportPageModule, "WebViewImportPage").mockImplementation(
+      () => null,
+    );
     let capturedOptions: UseWebViewImportOptions | null = null;
     vi.spyOn(useWebViewImportModule, "useWebViewImport").mockImplementation(
       (options) => {
@@ -371,11 +411,15 @@ describe("WebViewImportContainer", () => {
       </ServiceProvider>,
     );
 
+    await waitFor(() => {
+      expect(window.__yommyServices?.isReady).toBe(true);
+      expect(capturedOptions).not.toBeNull();
+    });
     capturedOptions!.onNavigateBack?.();
     expect(onBackMock).toHaveBeenCalledTimes(1);
   });
 
-  it("Page に渡された onNavigateUrl と onImportCurrentDom のラッパー関数が正常に実行されること", () => {
+  it("Page に渡された onNavigateUrl と onImportCurrentDom のラッパー関数が正常に実行されること", async () => {
     let capturedProps: WebViewImportPageProps | null = null;
     vi.spyOn(WebViewImportPageModule, "WebViewImportPage").mockImplementation(
       (props) => {
@@ -411,6 +455,11 @@ describe("WebViewImportContainer", () => {
       </ServiceProvider>,
     );
 
+    await waitFor(() => {
+      expect(window.__yommyServices?.isReady).toBe(true);
+      expect(capturedProps).not.toBeNull();
+    });
+
     capturedProps!.onNavigateUrl();
     expect(loadUrlMock).toHaveBeenCalledTimes(1);
 
@@ -418,7 +467,10 @@ describe("WebViewImportContainer", () => {
     expect(importCurrentDomMock).toHaveBeenCalledTimes(1);
   });
 
-  it("useServices から取得した queueRepository と cacheScheduler を useWebViewImport へ受け渡すこと (Issue #344)", () => {
+  it("useServices から取得した queueRepository と cacheScheduler を useWebViewImport へ受け渡すこと (Issue #344)", async () => {
+    vi.spyOn(WebViewImportPageModule, "WebViewImportPage").mockImplementation(
+      () => null,
+    );
     const captured: { options: UseWebViewImportOptions | null } = {
       options: null,
     };
@@ -465,7 +517,10 @@ describe("WebViewImportContainer", () => {
       </ServiceProvider>,
     );
 
-    expect(captured.options?.queueRepository).toBe(mockQueueRepo);
-    expect(captured.options?.cacheScheduler).toBe(mockScheduler);
+    await waitFor(() => {
+      expect(window.__yommyServices?.isReady).toBe(true);
+      expect(captured.options?.queueRepository).toBe(mockQueueRepo);
+      expect(captured.options?.cacheScheduler).toBe(mockScheduler);
+    });
   });
 });

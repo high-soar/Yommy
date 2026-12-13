@@ -45,6 +45,9 @@ test.describe("Storybook VRT (1280px / 375px)", () => {
     for (const story of stories) {
       for (const viewport of viewports) {
         expectedFiles.add(`${story.id}-${viewport.name}.png`);
+        if (story.tags?.includes("vrt-dark")) {
+          expectedFiles.add(`${story.id}-dark-${viewport.name}.png`);
+        }
       }
     }
     const orphanedFiles = actualFiles.filter(
@@ -82,6 +85,21 @@ test.describe("Storybook VRT (1280px / 375px)", () => {
             animations: "disabled",
           },
         );
+
+        if (story.tags?.includes("vrt-dark")) {
+          try {
+            await page.emulateMedia({ colorScheme: "dark" });
+            await expect(page).toHaveScreenshot(
+              `${story.id}-dark-${viewport.name}.png`,
+              {
+                maxDiffPixelRatio: 0.001,
+                animations: "disabled",
+              },
+            );
+          } finally {
+            await page.emulateMedia({ colorScheme: "light" });
+          }
+        }
       });
     }
   }

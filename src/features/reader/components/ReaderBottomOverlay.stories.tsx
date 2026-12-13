@@ -133,6 +133,7 @@ export const SettingsTabActive: Story = {
  */
 export const PagedFirstPage: Story = {
   name: "ページめくり（1ページ目・0%・右端）",
+  tags: ["vrt-dark"],
   args: {
     isOpen: true,
     chapterIndex: 2,
@@ -148,6 +149,7 @@ export const PagedFirstPage: Story = {
  */
 export const PagedWithSeekbar: Story = {
   name: "ページめくり（シークバー表示・2/5ページ）",
+  tags: ["vrt-dark"],
   args: {
     isOpen: true,
     chapterIndex: 2,
@@ -163,6 +165,7 @@ export const PagedWithSeekbar: Story = {
  */
 export const PagedLastPage: Story = {
   name: "ページめくり（最終ページ・100%・左端）",
+  tags: ["vrt-dark"],
   args: {
     isOpen: true,
     chapterIndex: 2,
@@ -178,6 +181,7 @@ export const PagedLastPage: Story = {
  */
 export const PagedSinglePage: Story = {
   name: "ページめくり（単一ページ・シークバー無効）",
+  tags: ["vrt-dark"],
   args: {
     isOpen: true,
     chapterIndex: 2,
@@ -193,6 +197,7 @@ export const PagedSinglePage: Story = {
  */
 export const PagedLoading: Story = {
   name: "ページめくり（通信中・シークバー無効）",
+  tags: ["vrt-dark"],
   args: {
     isOpen: true,
     chapterIndex: 2,

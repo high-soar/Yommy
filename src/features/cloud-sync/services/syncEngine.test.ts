@@ -1279,12 +1279,22 @@ describe("syncEngine", () => {
         workIndexHtml,
         "https://kakuyomu.jp/works/16817330658027210412",
       );
-      await novelRepo.upsertNovelWithToc(index, "2026-10-10T00:00:00.000Z");
+      const baseNow = Date.now();
+      const tCreated = new Date(baseNow - 300_000).toISOString();
+      const tLocalOlder = new Date(baseNow - 120_000).toISOString();
+      const tRemoteNewer = new Date(baseNow - 60_000).toISOString();
+
+      await novelRepo.upsertNovelWithToc(index, tCreated);
       await novelRepo.updateBookmark("kakuyomu:16817330658027210412", 1, 0.5);
+      await novelRepo.updateSyncMetadata?.("kakuyomu:16817330658027210412", {
+        lastReadAt: tLocalOlder,
+        createdAt: tCreated,
+        updatedAt: tLocalOlder,
+      });
 
       const remoteState: YommySyncState = {
         version: 1,
-        lastSyncedAt: "2026-10-31T12:00:00.000Z",
+        lastSyncedAt: tRemoteNewer,
         novels: {
           "kakuyomu:16817330658027210412": {
             id: "kakuyomu:16817330658027210412",
@@ -1297,12 +1307,12 @@ describe("syncEngine", () => {
             totalChapters: 3,
             isFavorite: 1,
             hasNewUpdate: 0,
-            latestEpisodePublishedAt: "2026-10-10T10:00:00.000Z",
+            latestEpisodePublishedAt: tCreated,
             bookmarkChapterIndex: 2,
-            lastReadAt: "2029-01-01T10:00:00.000Z",
+            lastReadAt: tRemoteNewer,
             readChapterIds: [],
-            createdAt: "2026-10-10T00:00:00.000Z",
-            updatedAt: "2029-01-01T10:00:00.000Z",
+            createdAt: tCreated,
+            updatedAt: tRemoteNewer,
           },
         },
         deletedNovels: {},
@@ -1316,7 +1326,7 @@ describe("syncEngine", () => {
       expect(local?.bookmarkChapterIndex).toBe(2);
       expect(local?.bookmarkScrollProgress).toBe(0.0);
       // R1-07: updateBookmark による現在時刻上書きを防ぎ、リモートの lastReadAt が復元されていること
-      expect(local?.lastReadAt).toBe("2029-01-01T10:00:00.000Z");
+      expect(local?.lastReadAt).toBe(tRemoteNewer);
     });
 
     it("pullAndMerge: 同一作品でリモートとしおり話数が同じ場合、ローカルのスクロール進捗率をそのまま維持すること", async () => {
@@ -1327,12 +1337,22 @@ describe("syncEngine", () => {
         workIndexHtml,
         "https://kakuyomu.jp/works/16817330658027210412",
       );
-      await novelRepo.upsertNovelWithToc(index, "2026-10-10T00:00:00.000Z");
+      const baseNow = Date.now();
+      const tCreated = new Date(baseNow - 300_000).toISOString();
+      const tLocalOlder = new Date(baseNow - 120_000).toISOString();
+      const tRemoteNewer = new Date(baseNow - 60_000).toISOString();
+
+      await novelRepo.upsertNovelWithToc(index, tCreated);
       await novelRepo.updateBookmark("kakuyomu:16817330658027210412", 2, 0.75);
+      await novelRepo.updateSyncMetadata?.("kakuyomu:16817330658027210412", {
+        lastReadAt: tLocalOlder,
+        createdAt: tCreated,
+        updatedAt: tLocalOlder,
+      });
 
       const remoteState: YommySyncState = {
         version: 1,
-        lastSyncedAt: "2026-10-31T12:00:00.000Z",
+        lastSyncedAt: tRemoteNewer,
         novels: {
           "kakuyomu:16817330658027210412": {
             id: "kakuyomu:16817330658027210412",
@@ -1345,12 +1365,12 @@ describe("syncEngine", () => {
             totalChapters: 3,
             isFavorite: 1,
             hasNewUpdate: 0,
-            latestEpisodePublishedAt: "2026-10-10T10:00:00.000Z",
+            latestEpisodePublishedAt: tCreated,
             bookmarkChapterIndex: 2,
-            lastReadAt: "2029-01-01T10:00:00.000Z",
+            lastReadAt: tRemoteNewer,
             readChapterIds: [],
-            createdAt: "2026-10-10T00:00:00.000Z",
-            updatedAt: "2029-01-01T10:00:00.000Z",
+            createdAt: tCreated,
+            updatedAt: tRemoteNewer,
           },
         },
         deletedNovels: {},
@@ -1363,6 +1383,7 @@ describe("syncEngine", () => {
       );
       expect(local?.bookmarkChapterIndex).toBe(2);
       expect(local?.bookmarkScrollProgress).toBe(0.75);
+      expect(local?.lastReadAt).toBe(tRemoteNewer);
     });
 
     it("pullAndMerge: ローカルの lastReadAt が新しい場合、ローカルの bookmarkChapterIndex を維持すること", async () => {
