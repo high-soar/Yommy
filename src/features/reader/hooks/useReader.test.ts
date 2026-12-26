@@ -28,10 +28,14 @@ import type {
   SettingsRepository,
   ReaderPagingMode,
 } from "../../../storage/types";
-import type {
-  ActiveReaderConflictHandler,
+import {
   SyncEngine,
+  validateSyncState,
+  type ActiveReaderConflictHandler,
 } from "../../cloud-sync/services/syncEngine";
+import { useBackgroundAutoPull } from "../../cloud-sync/hooks/useBackgroundAutoPull";
+import { MockCloudSyncBridge } from "../../../bridges/cloud-sync/mockCloudSyncBridge";
+import { SqlAppSettingsRepository } from "../../../storage/repositories/appSettingsRepository";
 import type { CacheScheduler, NovelUpdatedEvent } from "../../cache/types";
 import { createCacheScheduler } from "../../cache/services/cacheScheduler";
 import { SqlQueueRepository } from "../../../storage/repositories/queueRepository";
@@ -10551,7 +10555,7 @@ describe("useReader", () => {
       }
     });
 
-    it("visibilitychange hidden 時に flushBookmark 完了後に flushDebouncedPush を実行し、novelId 切替で競合状態がリセットされること", async () => {
+    it("visibilitychange hidden 時に useReader 単独では SQLite へ flushBookmark のみ実行し二重 flushDebouncedPush せず、novelId 切替で競合状態がリセットされること (R1-15)", async () => {
       const db = await resetTestDb();
       const novelRepo = new SqlNovelRepository(db);
       const chapterRepo = new SqlChapterRepository(db);
@@ -10595,18 +10599,13 @@ describe("useReader", () => {
         new Date().toISOString(),
       );
       await novelRepo.updateBookmark(seeded2.id, 1, 0);
-      const callOrder: string[] = [];
       const mock = createSyncEngineMock();
-      mock.flushDebouncedPush.mockImplementation(async () => {
-        callOrder.push("flushDebouncedPush");
-      });
       const origUpdate = novelRepo.updateBookmark.bind(novelRepo);
-      vi.spyOn(novelRepo, "updateBookmark").mockImplementation(
-        async (...args) => {
+      const updateSpy = vi
+        .spyOn(novelRepo, "updateBookmark")
+        .mockImplementation(async (...args) => {
           await origUpdate(...args);
-          callOrder.push("updateBookmark");
-        },
-      );
+        });
 
       const { result, rerender } = renderHook(
         ({ novelId }: { novelId: string }) =>
@@ -10622,7 +10621,17 @@ describe("useReader", () => {
       );
       await waitFor(() => expect(result.current.isLoading).toBe(false));
 
-      callOrder.length = 0;
+      expect(
+        typeof (
+          mock.getActiveHandler() as
+            | (ActiveReaderConflictHandler & {
+                flushPendingBookmark?: () => Promise<void>;
+              })
+            | null
+        )?.flushPendingBookmark,
+      ).toBe("function");
+
+      updateSpy.mockClear();
       await act(async () => {
         void result.current.updateScrollProgress(0.5);
       });
@@ -10638,12 +10647,14 @@ describe("useReader", () => {
         document.dispatchEvent(new Event("visibilitychange"));
       });
       await waitFor(() => {
-        expect(mock.flushDebouncedPush).toHaveBeenCalledTimes(1);
+        expect(updateSpy).toHaveBeenCalledTimes(1);
+        expect(updateSpy).toHaveBeenCalledWith(seeded1.id, 1, 0.5);
       });
       if (origVis) {
         Object.defineProperty(document, "visibilityState", origVis);
       }
-      expect(callOrder).toEqual(["updateBookmark", "flushDebouncedPush"]);
+      // useReader の hidden リスナーは flushDebouncedPush を直接多重呼び出ししないこと (R1-15)
+      expect(mock.flushDebouncedPush).not.toHaveBeenCalled();
 
       // 競合を発生させた後に novelId 切替 -> 競合状態がクリアされること
       await act(async () => {
@@ -11319,6 +11330,148 @@ describe("useReader", () => {
         });
         expect(moveOk).toBe(true);
         expect(mock.clearPendingConflictBookmark).not.toHaveBeenCalled();
+      }
+    });
+
+    it("R1-15: useBackgroundAutoPull と useReader 同時マウント時の visibilitychange hidden で flushBookmark が先行完了し最新 SQLite 値で 1 回のみ Push され、並行 flushBookmark も単一フライト化されること", async () => {
+      const db = await resetTestDb();
+      const novelRepo = new SqlNovelRepository(db);
+      const chapterRepo = new SqlChapterRepository(db);
+      const settingsRepo = new SqlSettingsRepository(db);
+      const appSettingsRepo = new SqlAppSettingsRepository(db);
+      const bridge = new MockCloudSyncBridge();
+      await bridge.signIn();
+      const parserRegistry = createDefaultParserRegistry();
+      const httpClient = createMockHttpClient();
+
+      const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+        chapterCount: 3,
+        cachedCount: 3,
+        bookmarkChapterIndex: 1,
+        bookmarkScrollProgress: 0.1,
+      });
+      const t0 = new Date(Date.now() - 120_000).toISOString();
+      await novelRepo.updateSyncMetadata?.(seeded.id, {
+        lastReadAt: t0,
+        createdAt: t0,
+        updatedAt: t0,
+      });
+
+      const realSyncEngine = new SyncEngine({
+        bridge,
+        novelRepository: novelRepo,
+        chapterRepository: chapterRepo,
+        appSettingsRepository: appSettingsRepo,
+        parserRegistry,
+        httpClient,
+      });
+
+      const callOrder: string[] = [];
+      let notifyUpdateStarted!: () => void;
+      const updateStarted = new Promise<void>((r) => {
+        notifyUpdateStarted = r;
+      });
+      let releaseUpdate!: () => void;
+      const updateGate = new Promise<void>((r) => {
+        releaseUpdate = r;
+      });
+      let gateEnabled = false;
+
+      const origUpdate = novelRepo.updateBookmark.bind(novelRepo);
+      const updateSpy = vi
+        .spyOn(novelRepo, "updateBookmark")
+        .mockImplementation(async (id, chIdx, prog) => {
+          if (gateEnabled) {
+            callOrder.push(`updateBookmark:start:${prog}`);
+            notifyUpdateStarted();
+            await updateGate;
+            await origUpdate(id, chIdx, prog);
+            callOrder.push(`updateBookmark:end:${prog}`);
+            return;
+          }
+          await origUpdate(id, chIdx, prog);
+        });
+
+      const origPushFile = bridge.pushFile.bind(bridge);
+      const pushFileSpy = vi
+        .spyOn(bridge, "pushFile")
+        .mockImplementation(async (content: string) => {
+          callOrder.push("pushFile");
+          return origPushFile(content);
+        });
+
+      // AppContent と同じ順序（useBackgroundAutoPull 先 -> useReader 後）で同時マウント
+      const { result, unmount } = renderHook(
+        () => {
+          useBackgroundAutoPull();
+          return useReader({ novelId: seeded.id, chapterIndex: 1 });
+        },
+        {
+          wrapper: createWrapper({
+            novelRepository: novelRepo,
+            chapterRepository: chapterRepo,
+            settingsRepository: settingsRepo,
+            appSettingsRepository: appSettingsRepo,
+            cloudSyncBridge: bridge,
+            syncEngine: realSyncEngine,
+            httpClient,
+          }),
+        },
+      );
+      await waitFor(() => expect(result.current.isLoading).toBe(false));
+      // 起動時 Pull 完了を待機
+      await waitFor(() => {
+        expect(realSyncEngine.getLastPullCompletedAt()).not.toBeNull();
+      });
+
+      updateSpy.mockClear();
+      pushFileSpy.mockClear();
+      callOrder.length = 0;
+
+      // 事前の保留 Push（古い SQLite 0.1）＋ 300ms デバウンス待機中の最新スクロール（0.77）
+      void realSyncEngine.notifyChanged(10_000);
+      act(() => {
+        void result.current.updateScrollProgress(0.77);
+      });
+
+      gateEnabled = true;
+      const origVis = Object.getOwnPropertyDescriptor(
+        document,
+        "visibilityState",
+      );
+      try {
+        Object.defineProperty(document, "visibilityState", {
+          value: "hidden",
+          configurable: true,
+        });
+        act(() => {
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+        await updateStarted;
+        // ゲート待機中に pushFile が先行実行されていないこと、および追加の flushBookmark も同一フライトに合流すること
+        expect(pushFileSpy).not.toHaveBeenCalled();
+        const extraFlushP = result.current.flushBookmark();
+        releaseUpdate();
+        await act(async () => {
+          await extraFlushP;
+        });
+
+        await waitFor(() => {
+          expect(pushFileSpy).toHaveBeenCalledTimes(1);
+        });
+        expect(updateSpy).toHaveBeenCalledTimes(1);
+        expect(callOrder).toEqual([
+          "updateBookmark:start:0.77",
+          "updateBookmark:end:0.77",
+          "pushFile",
+        ]);
+        const pushed = validateSyncState((await bridge.pullFile())!);
+        expect(pushed.novels[seeded.id].bookmarkScrollProgress).toBe(0.77);
+      } finally {
+        if (origVis) {
+          Object.defineProperty(document, "visibilityState", origVis);
+        }
+        unmount();
       }
     });
   });
