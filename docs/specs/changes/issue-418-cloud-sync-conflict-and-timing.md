@@ -182,7 +182,7 @@ export interface ActiveReaderConflictHandler {
   - `evaluateRemoteBookmark(candidate)` が `"conflict"` を返した場合、Stage 1 では **ローカル DB のしおり（`bookmarkChapterIndex` / `bookmarkScrollProgress` / `lastReadAt`）をリモート値へ上書きしない**。一方、`isFavorite`/`updatedAt` LWW・既知 `readChapterIds` 和集合・`totalChapters` 補完（非破壊項目）は通常通り反映する。
   - **範囲外しおりの Stage 1 暫定保護**: Stage 1 時点で `remoteChapterIndex > localNovel.totalChapters`（またはローカル該当話行が未登録で `deferredTocTargets` 送り）であっても、`activeReaderHandler?.getActiveNovelId() === novelId` であれば **Stage 1 内で即座に `evaluateRemoteBookmark(candidate)` を呼び出す**（別話競合は目次取得なしで判定可能）。`"conflict"` 返却時、またはアクティブ表示に関わらず範囲外リモートしおりの `remoteLastReadAt` がローカルより新しい場合は、Stage 1 ロック解放前に `pendingConflictBookmarks` へ暫定登録し、Stage 2 完了前の Trailing Push や `hidden`/`exitApp` `flushDebouncedPush()` によるリモートしおり上書き消失を防止する。
   - `pendingConflictBookmarks: Map<string, { bookmarkChapterIndex: number; bookmarkScrollProgress: number; lastReadAt: string | null; totalChapters: number }>` は、`buildMergedSyncNovels`（Push マージ）において対象 `novelId` が存在する限り保持中リモートしおりを優先維持する（`isFavorite` / `readChapterIds` / `totalChapters` は通常通りマージ）。
-  - **ハンドラ解除時の保持・クリア境界**: `SCR-03` アンマウントや `novelId` 切替で `activeReaderHandler` が解除されても、**未解決の `pendingConflictBookmarks` は無条件削除しない**（アンマウント直後の Push によるリモート上書き防止）。解除は以下の 3 条件のいずれかでのみ行う：① ユーザー明示選択（`"move"` / `"keep"`）後の `clearPendingConflictBookmark(novelId)`、② ローカル作品削除／Tombstone 伝播、③ 対象作品がリーダーで非表示（`activeReaderHandler?.getActiveNovelId() !== novelId`）の状態で後続 Pull/Push Stage 1 が実行され通常 LWW で精算完了した後。
+  - **ハンドラ解除時の保持・クリア境界**: `SCR-03` アンマウントや `novelId` 切替で `activeReaderHandler` が解除されても、**未解決の `pendingConflictBookmarks` は無条件削除しない**（アンマウント直後の Push によるリモート上書き防止）。解除は以下の 3 条件のいずれかでのみ行う：① ユーザー明示選択（`"move"` / `"keep"`）後の `clearPendingConflictBookmark(novelId)`、② ローカル作品削除／Tombstone 伝播、③ 対象作品がリーダーで非表示（`activeReaderHandler?.getActiveNovelId() !== novelId`）かつ範囲内の状態で後続 `pullAndMerge()`（`source: "pull"`）の Stage 1 が実行され通常 LWW で精算完了した後（`source: "push"` 時はアンマウント直後保護のため保持）。
 
 #### 2.3.2 2 段階 `pullAndMerge()`
 
@@ -206,14 +206,14 @@ export interface ActiveReaderConflictHandler {
 
 #### 2.3.3 双方向 `doPushCurrentState()` と二重通知・完了待機境界
 
-- `doPushCurrentState()` で `pullFile()` により `remoteState` を取得・検証した時点で `lastPullCompletedAt = Date.now()` を更新し、Stage 1 と同等のローカル DB 反映（お気に入り LWW・既知既読和集合・しおり LWW / `activeReaderHandler` 判定・範囲外暫定保護）を実行する。
+- `doPushCurrentState()` で `pullFile()` により `remoteState` を取得・検証した上で Stage 1 ローカル DB 反映（お気に入り LWW・既知既読和集合・しおり LWW / `activeReaderHandler` 判定・範囲外暫定保護）を実行し、Stage 1 完了直後に `lastPullCompletedAt = Date.now()` を更新する（Stage 1 失敗時に 60 秒クールダウンを誤抑止しない）。
 - **二重反映・二重通知の抑止**: `notifyPullCompleted({ pulled: true, mergedNovels })` は **Stage 1 で実際にローカル DB 変更または新規競合判定が 1 件以上発生した場合（`appliedLocalChangesCount > 0`）のみ** 発火する。これにより、`pullAndMerge()` 直後の Trailing Push や `sync()`（`pullAndMerge` → `pushCurrentState`）で同一 `remoteState` に対する不要な二重通知は発生しない。
 - **Stage 2 の実行・エラー境界**: `pushCurrentState()` は `pushFile()` 完了後に即 resolve する（`hidden` / `TR-13` `2000ms` 終了フラッシュが外部小説サイトの目次 HTTP を待たないようにするため）。`doPushCurrentState()` で新たな `deferredTocTargets` が見つかった場合のみ、`inFlightStage2NovelIds` で重複排除した上で Stage 2 を fire-and-forget バックグラウンド実行する（作品単位 `try/catch` に加え外側にも `.catch(() => {})` を付与し UnhandledRejection を防止）。
 
 #### 2.3.4 `flushDebouncedPush()` の拡張
 
 - 現行は `debounceTimer !== null` のときのみ実行しているが、`this.debounceTimer !== null || this.hasUnsyncedChanges` のいずれかが真であれば即時フラッシュする（どちらも偽なら 0ms の no-op）。
-- `flushDebouncedPush()` 実行中にデバウンスタイマーが存在する場合は解除してから `pushCurrentState()` を完了待機し、失敗時は例外を飲み込んで `hasUnsyncedChanges = true` を保持する（呼び出し元の `hidden` / `exitApp` をクラッシュさせない）。
+- `flushDebouncedPush()` 実行中にデバウンスタイマーが存在する場合は解除してから `pushCurrentState()` を完了待機し、失敗時は例外を再スローしつつ（401 失効時を除く）`hasUnsyncedChanges = true` を保持する（呼び出し元の `hidden` / `exitApp` / `useBackgroundAutoPull` は `.catch(() => {})` で捕捉しクラッシュさせない）。
 
 ### 2.4 アプリルート統一自動 Pull・休止/終了時 Push フラッシュ
 

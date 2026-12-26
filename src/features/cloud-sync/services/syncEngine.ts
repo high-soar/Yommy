@@ -644,6 +644,7 @@ export class SyncEngine {
     currentLocalNovel: NovelRecord,
     chapters: Awaited<ReturnType<ChapterRepository["listChaptersByNovelId"]>>,
     skipBookmark: boolean,
+    source: "pull" | "push",
   ): Promise<number> {
     let changes = 0;
 
@@ -752,6 +753,16 @@ export class SyncEngine {
             this.pendingConflictBookmarks.delete(novelId);
             changes++;
           }
+        } else if (
+          source === "pull" &&
+          !isActiveInReader &&
+          (remoteNovel.bookmarkChapterIndex === null ||
+            isBookmarkChapterInLocal) &&
+          this.pendingConflictBookmarks.has(novelId)
+        ) {
+          // 非アクティブ状態の Pull Stage 1 でローカル最新を正として通常 LWW 精算完了したため保護を解除
+          // （source === "push" ではアンマウント直後 Push によるリモート上書き防止のため保持する）
+          this.pendingConflictBookmarks.delete(novelId);
         }
       }
     }
@@ -796,6 +807,7 @@ export class SyncEngine {
 
   private async applyRemoteStateStage1(
     remoteState: YommySyncState,
+    source: "pull" | "push",
   ): Promise<Stage1Result> {
     // 1. Tombstone 削除伝播（Remote -> Local）
     await this.propagateTombstones(
@@ -856,6 +868,7 @@ export class SyncEngine {
           localNovel,
           chapters,
           false,
+          source,
         );
 
         if (needsTocRefresh) {
@@ -882,6 +895,7 @@ export class SyncEngine {
 
   private async runStage2DeferredTocTargets(
     targets: DeferredTocTarget[],
+    source: "pull" | "push",
   ): Promise<void> {
     let stage2MergedCount = 0;
 
@@ -998,13 +1012,17 @@ export class SyncEngine {
             pending !== undefined &&
             this.parseTimestamp(pending.lastReadAt) >
               this.parseTimestamp(target.remoteNovel.lastReadAt);
+          const isOlderThanLocal =
+            this.parseTimestamp(reloaded.lastReadAt) >
+            this.parseTimestamp(target.remoteNovel.lastReadAt);
 
           await this.applyExistingNovelFields(
             target.novelId,
             target.remoteNovel,
             reloaded,
             chapters,
-            isOlderThanPending,
+            isOlderThanPending || isOlderThanLocal,
+            source,
           );
           return true;
         });
@@ -1063,8 +1081,10 @@ export class SyncEngine {
     }
 
     const remoteState = validateSyncState(rawContent);
-    const { deferredTocTargets } =
-      await this.applyRemoteStateStage1(remoteState);
+    const { deferredTocTargets } = await this.applyRemoteStateStage1(
+      remoteState,
+      "pull",
+    );
 
     const now = Date.now();
     this.lastPullCompletedAt = now;
@@ -1084,7 +1104,7 @@ export class SyncEngine {
     );
 
     if (deferredTocTargets.length > 0) {
-      await this.runStage2DeferredTocTargets(deferredTocTargets);
+      await this.runStage2DeferredTocTargets(deferredTocTargets, "pull");
     }
 
     // 未同期のローカル変更が残っている場合（タイマー保留中や前回オフライン失敗後）、Pull マージ後に追撃 Push を実行する (R1-23)
@@ -1308,9 +1328,9 @@ export class SyncEngine {
       const remoteRaw = await this.deps.bridge.pullFile();
       if (remoteRaw) {
         remoteState = validateSyncState(remoteRaw);
-        this.lastPullCompletedAt = Date.now();
         // Stage 1 ローカル反映（Tombstone・お気に入り LWW・既知既読和集合・しおり LWW / 競合保護）
-        const stage1 = await this.applyRemoteStateStage1(remoteState);
+        const stage1 = await this.applyRemoteStateStage1(remoteState, "push");
+        this.lastPullCompletedAt = Date.now();
         appliedLocalChangesCount = stage1.appliedLocalChangesCount;
         deferredTocTargets = stage1.deferredTocTargets;
       }
@@ -1368,7 +1388,9 @@ export class SyncEngine {
       this.doPushCurrentState(),
     );
     if (deferredTocTargets.length > 0) {
-      void this.runStage2DeferredTocTargets(deferredTocTargets).catch(() => {});
+      void this.runStage2DeferredTocTargets(deferredTocTargets, "push").catch(
+        () => {},
+      );
     }
   }
 
@@ -1436,7 +1458,9 @@ export class SyncEngine {
         await this.pushCurrentState();
         if (resolve) resolve();
       } catch (err) {
-        this.hasUnsyncedChanges = true;
+        if (!isUnauthorizedError(err)) {
+          this.hasUnsyncedChanges = true;
+        }
         if (reject) reject(err);
         throw err;
       }
