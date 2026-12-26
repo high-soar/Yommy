@@ -32,8 +32,8 @@ docs/
 │   │   ├── kakuyomu.md                # カクヨム パーサー・スクレイピング仕様書（kakuyomu.jp）
 │   │   └── narou.md                   # 小説家になろう パーサー・スクレイピング仕様書（ncode.syosetu.com）
 │   └── changes/                       # [差分仕様 (Delta Specs)] 要望（親Issue）ごとの設計差分・テスト計画・Sub-issue分割
-│       ├── issue-418-cloud-sync-conflict-and-timing.md # [Review (#418)] Google Drive同期前の読書開始時におけるしおり上書き防止（進捗競合ダイアログ選択）と同期タイミング・順序の改善の差分仕様 (#418)
 │       └── archive/                   # 完了済みの差分仕様アーカイブ（親Issueクローズ時に git mv で移動）
+│           ├── issue-418-cloud-sync-conflict-and-timing.md # [Archived] Google Drive同期前の読書開始時におけるしおり上書き防止（進捗競合ダイアログ選択）と同期タイミング・順序の改善の差分仕様 (#418)
 │           ├── issue-394-reader-seekbar-ux.md # [Archived] リーダーのページシークバー（RTL）の既読領域塗りつぶしと視認性・操作性改善の差分仕様 (#394)
 │           ├── issue-395-background-update-check-queue.md # [Archived] 作品更新確認の CacheScheduler バックグラウンドキュー統合設計 (#395)
 │           ├── issue-375-bookmark-advance-on-update.md # [Archived] 最新話末尾しおり時の新着話追加に伴うしおり自動進行およびクラウド同期進捗連携の差分仕様 (#375)

@@ -42,7 +42,7 @@ tags:
     ho-44,
   ]
 related_specs:
-  - docs/specs/changes/issue-418-cloud-sync-conflict-and-timing.md
+  - docs/specs/changes/archive/issue-418-cloud-sync-conflict-and-timing.md
   - docs/specs/changes/archive/issue-395-background-update-check-queue.md
   - docs/specs/changes/archive/issue-371-version-release-automation.md
   - docs/specs/changes/archive/issue-344-priority-cache-scheduler.md
