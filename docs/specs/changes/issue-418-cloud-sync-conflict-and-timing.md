@@ -132,11 +132,13 @@ export interface CacheScheduler {
 ```
 
 - **優先度・割り込み仕様**:
-  - `'update'` 優先度と同等（`high > medium > update/rateLimited > low`）として単一スケジューラワーカーで直列化する。
+  - `updateQueue` とは独立した内部 FIFO キュー `rateLimitedQueue` で管理し、`UpdateCheckProgress`（`isCheckingUpdates`, `current`, `total`）へ一切影響させない。
+  - `updateQueue` とは `'update'` 同等優先度の到着順 FIFO（`high > medium > update/rateLimited > low`）として単一スケジューラワーカーで直列化する。
   - 既存の `lastNetworkRequestCompletedAt` を共有し、直近ネットワーク完了から `PREFETCH_INTERVAL_MS`（`1500ms`）未満であれば残り時間をスリープしてから `fn(signal)` を実行する。
-  - 上位優先度 `'high'` が到着した場合は `AbortSignal` で 0ms 中断し、`'medium'` が到着した場合はスリープ中のみ即時退避して後続で再実行する。
-  - `cancelNovelTasks(novelId)`（`options.novelId` 一致時）、`cancelAllTasks()`、または `dispose()` によって中断された場合は例外を送出せず `null` を返す。
-  - `fn(signal)` の完了（成功・失敗問わず）時に `lastNetworkRequestCompletedAt = Date.now()` を更新する。
+  - **`'high'` 割り込み時**: 実行中・待機中の試行を `AbortSignal`（`reason: "preempted"`）で 0ms 中断し、**`rateLimitedQueue` の先頭へ再投入して `'high'` / `'medium'` 完了後に新しい `AbortSignal` で自動再試行する**（呼び出し元 Promise は pending のまま維持し、`null` を返さない）。
+  - **`'medium'` 割り込み時**: 1.5 秒レート制限スリープ中のみ退避・先頭再配置して後続で自動再実行し、`fn(signal)` 実行開始後は現試行完了を待つ。
+  - **`null` 返却条件**: `cancelNovelTasks(novelId)`（`options?.novelId` 一致時）・`cancelAllTasks()`・`dispose()` によって明示的にキャンセルされた場合のみ例外を送出せず `null` を返す。
+  - **例外伝播とタイムスタンプ更新ガード**: `fn(signal)` が非 Abort 例外を投げた／reject した場合は呼び出し元 Promise をそのまま reject する。完了時（成功・非 Abort 失敗いずれも）の `lastNetworkRequestCompletedAt = Date.now()` 更新は **`!attemptSignal.aborted` ガード下でのみ** 実行する（中断直後の不要な 1.5 秒待機を抑止）。
 
 #### 2.2.2 `src/app/ServiceProvider.tsx`
 
@@ -172,11 +174,15 @@ export interface ActiveReaderConflictHandler {
 }
 ```
 
-- `SyncEngine` に `registerActiveReaderHandler(handler: ActiveReaderConflictHandler): () => void` を追加する（戻り値で登録解除）。
-- **競合判定時の保護動作（DB & Push）**:
+- **`SyncEngine` 公開メソッド契約**:
+  - `registerActiveReaderHandler(handler: ActiveReaderConflictHandler): () => void`（戻り値で登録解除）
+  - `clearPendingConflictBookmark(novelId: string): void`（明示解決完了時に保持中のリモートしおり保護を解除）
+  - `getLastPullCompletedAt(): number | null`（直近 Pull / 双方向 Push のリモート検証完了エポック ms、未完了時は `null`）
+- **競合判定・範囲外しおり保護（DB & Push）**:
   - `evaluateRemoteBookmark(candidate)` が `"conflict"` を返した場合、Stage 1 では **ローカル DB のしおり（`bookmarkChapterIndex` / `bookmarkScrollProgress` / `lastReadAt`）をリモート値へ上書きしない**。一方、`isFavorite`/`updatedAt` LWW・既知 `readChapterIds` 和集合・`totalChapters` 補完（非破壊項目）は通常通り反映する。
-  - さらに、この競合が解決される（`"move"` / `"keep"` 完了または対象リーダー離脱によるハンドラ解除）まで、`SyncEngine` 内部の `pendingConflictBookmarks: Map<string, { bookmarkChapterIndex: number; bookmarkScrollProgress: number; lastReadAt: string | null; totalChapters: number }>` にリモートしおりを保持する。
-  - `buildMergedSyncNovels`（Push マージ）では、対象 `novelId` が `pendingConflictBookmarks` に存在する場合、**ユーザーの明示的な選択前にローカルの未確認しおりや `now` 時刻でリモートしおりを上書きしない**よう、保持中のリモートしおりを優先維持する（ただし `isFavorite` / `readChapterIds` / `totalChapters` は通常通りマージする）。
+  - **範囲外しおりの Stage 1 暫定保護**: Stage 1 時点で `remoteChapterIndex > localNovel.totalChapters`（またはローカル該当話行が未登録で `deferredTocTargets` 送り）であっても、`activeReaderHandler?.getActiveNovelId() === novelId` であれば **Stage 1 内で即座に `evaluateRemoteBookmark(candidate)` を呼び出す**（別話競合は目次取得なしで判定可能）。`"conflict"` 返却時、またはアクティブ表示に関わらず範囲外リモートしおりの `remoteLastReadAt` がローカルより新しい場合は、Stage 1 ロック解放前に `pendingConflictBookmarks` へ暫定登録し、Stage 2 完了前の Trailing Push や `hidden`/`exitApp` `flushDebouncedPush()` によるリモートしおり上書き消失を防止する。
+  - `pendingConflictBookmarks: Map<string, { bookmarkChapterIndex: number; bookmarkScrollProgress: number; lastReadAt: string | null; totalChapters: number }>` は、`buildMergedSyncNovels`（Push マージ）において対象 `novelId` が存在する限り保持中リモートしおりを優先維持する（`isFavorite` / `readChapterIds` / `totalChapters` は通常通りマージ）。
+  - **ハンドラ解除時の保持・クリア境界**: `SCR-03` アンマウントや `novelId` 切替で `activeReaderHandler` が解除されても、**未解決の `pendingConflictBookmarks` は無条件削除しない**（アンマウント直後の Push によるリモート上書き防止）。解除は以下の 3 条件のいずれかでのみ行う：① ユーザー明示選択（`"move"` / `"keep"`）後の `clearPendingConflictBookmark(novelId)`、② ローカル作品削除／Tombstone 伝播、③ 対象作品がリーダーで非表示（`activeReaderHandler?.getActiveNovelId() !== novelId`）の状態で後続 Pull/Push Stage 1 が実行され通常 LWW で精算完了した後。
 
 #### 2.3.2 2 段階 `pullAndMerge()`
 
@@ -188,19 +194,21 @@ export interface ActiveReaderConflictHandler {
   3. ローカル既存作品に対し、`isFavorite`/`updatedAt` LWW・ローカルに存在する `readChapterIds` の和集合・範囲内しおり（`remoteChapterIndex <= Math.max(localNovel.totalChapters, remoteNovel.totalChapters)` かつローカル章が存在する場合）を即時反映する。
      - `activeReaderHandler?.getActiveNovelId() === novelId` の場合は `evaluateRemoteBookmark(candidate)` を呼び出し、`"conflict"` の場合は DB しおり上書きを保留し `pendingConflictBookmarks` に登録する。
      - `"apply"` またはリーダー未表示時は既存 LWW ルール（`lastReadAt` 比較・旧形式 `undefined` 互換・末尾到達時の新着自動進行 `lastReadAt` 保持）を即時適用する。
-  4. 目次取得が必要な作品（未登録の新規作品、または `remoteNovel.totalChapters > localNovel.totalChapters` / 未登録 `readChapterIds` / 範囲外 `bookmarkChapterIndex` を持つ既存作品）を `deferredTocTargets` としてキューに積む。
+  4. 目次取得が必要な作品（未登録の新規作品、または `remoteNovel.totalChapters > localNovel.totalChapters` / 未登録 `readChapterIds` / 範囲外 `bookmarkChapterIndex` を持つ既存作品）を `deferredTocTargets` としてキューに積む（範囲外かつ新しいリモートしおりは上記 §2.3.1 に従い Stage 1 ロック解放前に `pendingConflictBookmarks` へ暫定登録済み）。
   5. `lastPullCompletedAt = Date.now()` および `cloud_sync_last_synced_at` を更新し、`notifyPullCompleted({ pulled: true, mergedNovels })` を即時発火する（これにより既存作品のしおり競合ダイアログ・本棚/詳細更新が新規作品の目次 HTTP 待ちなしで即座に表示される）。
-- **Stage 2（長期 Drive ロック外・`cacheScheduler.runRateLimitedTask` 経由）**:
-  1. `deferredTocTargets` の各作品について、`cacheScheduler?.runRateLimitedTask`（未注入時は直接実行）経由で `parseNovelUrl`（SSRF 検証）→ `fetchFullNovelIndex` を実行する。
-  2. HTTP 取得前後に短い `runExclusive` ブロックで Tombstone（削除済み復活防止）および最新 DB 状態を再検証してから、`upsertNovelWithToc(..., { updateOnly: true })`（新規は `upsertNovelWithToc` + `updateSyncMetadata`）と未反映しおり・既読マージを適用する（ここでも `activeReaderHandler` の `"conflict"` 判定を適用する）。
-  3. Stage 2 で 1 件以上の DB 反映が行われた場合は、再度 `notifyPullCompleted({ pulled: true, mergedNovels: stage2Count })` を発火する。
+- **Stage 2（長期 Drive ロック外・`cacheScheduler.runRateLimitedTask` 経由・`inFlightStage2NovelIds` 重複排除）**:
+  1. `deferredTocTargets` の各作品について、`inFlightStage2NovelIds: Set<string>` で重複投入を防ぎつつ、`cacheScheduler?.runRateLimitedTask`（未注入時は直接実行）経由で `parseNovelUrl`（SSRF 検証）→ `fetchFullNovelIndex` を作品単位の `try/catch`（警告ログ出力して継続）で実行する。
+  2. HTTP 取得前後に短い `runExclusive` ブロックで Tombstone（`deleted_novels` / `getNovelById` による削除済み復活防止）、最新 DB `lastReadAt`、および最新 `pendingConflictBookmarks` を再検証する。Stage 1〜Stage 2 間に新しい Pull/Push が完了してより新しい `lastReadAt` が DB または `pendingConflictBookmarks` に記録されていた場合は古い `remoteNovel` のしおり適用をスキップし、巻き戻しを防ぐ。
+  3. 検証通過時のみ `upsertNovelWithToc(..., { updateOnly: true })`（新規は `upsertNovelWithToc` + `updateSyncMetadata`）と未反映しおり・既読マージを適用する（ここでも `activeReaderHandler` の `"conflict"` 判定を適用する）。
+  4. Stage 2 で 1 件以上の DB 反映が行われた場合は、再度 `notifyPullCompleted({ pulled: true, mergedNovels: stage2Count })` を発火する。
 - **Trailing Push**:
   - Stage 1・Stage 2 完了後、`hasUnsyncedChanges === true` の場合はデバウンスを解除して `pushCurrentState()` を即時実行する（ただし `pendingConflictBookmarks` に残る未解決競合作品のしおりは保持される）。
 
-#### 2.3.3 双方向 `doPushCurrentState()`
+#### 2.3.3 双方向 `doPushCurrentState()` と二重通知・完了待機境界
 
-- Push 実行時に `pullFile()` で取得した `remoteState` に対し、Tombstone 伝播だけでなく Stage 1 と同等のローカル DB 反映（お気に入り LWW・既知既読和集合・しおり LWW / `activeReaderHandler` 判定）・`lastPullCompletedAt` 更新・`notifyPullCompleted` 発火を行う。
-- `pushFile()` 完了後、`deferredTocTargets` が存在する場合は Stage 2 をバックグラウンド実行（`runRateLimitedTask` 経由）し、反映完了時に再度 `notifyPullCompleted` を発火する。
+- `doPushCurrentState()` で `pullFile()` により `remoteState` を取得・検証した時点で `lastPullCompletedAt = Date.now()` を更新し、Stage 1 と同等のローカル DB 反映（お気に入り LWW・既知既読和集合・しおり LWW / `activeReaderHandler` 判定・範囲外暫定保護）を実行する。
+- **二重反映・二重通知の抑止**: `notifyPullCompleted({ pulled: true, mergedNovels })` は **Stage 1 で実際にローカル DB 変更または新規競合判定が 1 件以上発生した場合（`appliedLocalChangesCount > 0`）のみ** 発火する。これにより、`pullAndMerge()` 直後の Trailing Push や `sync()`（`pullAndMerge` → `pushCurrentState`）で同一 `remoteState` に対する不要な二重通知は発生しない。
+- **Stage 2 の実行・エラー境界**: `pushCurrentState()` は `pushFile()` 完了後に即 resolve する（`hidden` / `TR-13` `2000ms` 終了フラッシュが外部小説サイトの目次 HTTP を待たないようにするため）。`doPushCurrentState()` で新たな `deferredTocTargets` が見つかった場合のみ、`inFlightStage2NovelIds` で重複排除した上で Stage 2 を fire-and-forget バックグラウンド実行する（作品単位 `try/catch` に加え外側にも `.catch(() => {})` を付与し UnhandledRejection を防止）。
 
 #### 2.3.4 `flushDebouncedPush()` の拡張
 
@@ -257,19 +265,23 @@ await appBridge.exitApp();
 #### 2.5.1 `src/features/reader/hooks/useReader.ts`
 
 1. **セッション基準時刻と自己生成時刻の追跡**:
-   - `sessionBaselineLastReadAtRef: React.MutableRefObject<string | null>`: リーダー表示開始時（または `"keep"` / `"move"` 完了時）の DB `lastReadAt` を保持する。
-   - `selfGeneratedReadAtSetRef: React.MutableRefObject<Set<string>>`: 自端末の `useReader` が書き込んだ `lastReadAt` を記録し、自分の書き込みに由来する再通知を競合誤判定から除外する。
+   - `sessionBaselineLastReadAtRef: React.MutableRefObject<string | null>`: リーダー表示開始時（または非競合リモート適用・`"keep"` / `"move"` 完了時）の DB `lastReadAt` を保持する。**自端末の `goToChapter` や 300ms デバウンス保存では `sessionBaselineLastReadAtRef` を進めない**。
+   - `selfGeneratedReadAtSetRef: React.MutableRefObject<Set<string>>`: `novelRepository.updateBookmark()` は内部で `new Date().toISOString()` を生成するため、呼び出し前時刻ではなく **毎回 `await novelRepository.getNovelById(novelId)` で読み戻した DB 上の `lastReadAt`**（非 null）を登録し、自己書き込み由来の再通知を競合誤判定から除外する。
+   - `novelId` が切り替わった際は、`sessionBaselineLastReadAtRef`, `selfGeneratedReadAtSetRef`, `pendingSameChapterConflictRef`, `hasMeasuredTotalPagesRef`, `bookmarkConflict` をすべてリセットする。
 2. **起動直後の不要 `updateBookmark` 抑止**:
-   - `resolveChapterBody` 実行前後に同期ハンドラで競合候補を検出した場合（または初回 Pull が既に競合を返した場合）、**初期ロード時の `updateBookmark(targetNovel.id, targetChapterIndex, 0)` をスキップ**し、タブレット側のしおりと `last_read_at` を保護したままダイアログでユーザーに選択させる。
+   - `loadInitialData` では `await resolveChapterBody` の **前に** `currentChapterIndexRef.current = targetIndex` および `sessionBaselineLastReadAtRef.current = targetNovel.lastReadAt ?? null` を初期化する。
+   - `resolveChapterBody` 実行前後に `evaluateRemoteBookmark` で競合（または保留中同一話競合）を検出した場合、保留デバウンスタイマー停止・`hasPendingBookmarkRef.current = false` とした上で **初期ロード時の `updateBookmark(targetNovel.id, targetChapterIndex, 0)` をスキップ** し、`currentChapterIndex`・本文表示・競合ダイアログ表示を正常に完了させる。
    - また、競合ダイアログ表示中（`bookmarkConflictRef.current !== null`）は自動保存（300ms デバウンス）・単一画面短文自動保存（`1.0`）・`flushBookmark()` をすべて抑止する。
-3. **`ActiveReaderConflictHandler` 登録と競合判定ルール**:
+3. **`ActiveReaderConflictHandler` 登録・`subscribePullCompleted` 責務分離・競合判定ルール**:
    - マウント中、`syncEngine?.registerActiveReaderHandler(...)` で以下を登録し、アンマウント時に解除する。
+   - **`getActiveNovelId()`**: 初期ロード中（`resolveChapterBody` 待機中）の取りこぼしを防ぐため、`novelId ?? novelRef.current?.id ?? null` を返す。
+   - **`evaluateRemoteBookmark` と `subscribePullCompleted` の責務分離**: `evaluateRemoteBookmark` 内で競合 state（`bookmarkConflict` / `pendingSameChapterConflictRef`）更新・デバウンスタイマー停止・`hasPendingBookmarkRef.current = false` を直接実行する。既存 `subscribePullCompleted` にあった旧競合判定および旧 `else { bookmarkConflictRef.current = null; setBookmarkConflict(null); }` クリア処理は撤廃し、`subscribePullCompleted` は「非破壊メタデータ（`totalChapters`, `latestEpisodePublishedAt`, `hasNewUpdate`, `isFavorite`, `updatedAt`）反映」および「`bookmarkConflictRef.current === null && pendingSameChapterConflictRef.current === null && !hasPendingBookmarkRef.current` の場合のみの非競合しおり同期」に限定する。
    - **話数が異なる場合**: `remoteChapterIndex !== currentChapterIndex` かつ `remoteLastReadAt` が `sessionBaselineLastReadAtRef` より新しく（`Date.parse` 比較、`NaN` ガード、`selfGeneratedReadAtSetRef` 非包含）→ 常に `"conflict"`。
    - **話数が同じ場合**: `remoteLastReadAt` が `sessionBaselineLastReadAtRef` より新しく（自己生成除外）、かつ：
      - `Math.abs(remoteScrollProgress - currentScrollProgress) + SAME_CHAPTER_CONFLICT_PROGRESS_EPSILON >= SAME_CHAPTER_CONFLICT_PROGRESS_THRESHOLD`（`0.20`）
-     - 実効 `"paged"` モードの場合:
-       - `totalPages` が確定済み（`totalPagesRef.current > 1`）であれば、さらに `Math.abs(remotePage - currentPage) >= SAME_CHAPTER_CONFLICT_MIN_PAGE_DIFF`（`2`）を満たす場合のみ `"conflict"`。
-       - `totalPages` が未確定（初回レイアウト計測前）の場合は `pendingSameChapterConflictRef` に候補を一時保持し、最初の確定 `setTotalPages` 通知時点で上記条件を再評価して競合なら `bookmarkConflict` をセット、非競合ならリモートしおりを安全適用する。
+     - 実効 `"paged"` モードの場合（明示フラグ `hasMeasuredTotalPagesRef: boolean` を使用。初期値 `false`、章/モード/作品切替で `false` リセット、`setTotalPages(validTotal)` 呼び出し時に `validTotal === 1` でも `true` 化）:
+       - `hasMeasuredTotalPagesRef.current === true` であれば、`Math.abs(remotePage - currentPage) >= SAME_CHAPTER_CONFLICT_MIN_PAGE_DIFF`（`2`）を満たす場合のみ `"conflict"`（確定 `totalPages === 1` の短文話はページ差 `0 < 2` のため非競合）。
+       - `hasMeasuredTotalPagesRef.current === false`（初回レイアウト計測前）の場合は `"conflict"` を返して `pendingConflictBookmarks` を保護しつつ、ダイアログはまだ開かず `pendingSameChapterConflictRef` に候補を保持する。最初の `setTotalPages(validTotal)` 通知時点で再評価し、ページ差 `>= 2` なら `BookmarkConflictDialog` を開き、`< 2`（`validTotal === 1` 含む）なら `pendingSameChapterConflictRef = null`・`syncEngine?.clearPendingConflictBookmark(novelId)` を実行し、`!hasUserChangedPageRef.current && !hasPendingBookmarkRef.current` の場合に限りサイレント反映（`updateBookmark` → `updateSyncMetadata({ lastReadAt: remoteLastReadAt })`、`notifyChanged()` 非実行）する。
 4. **`visibilitychange -> "hidden"` 連携**:
    - `hasPendingBookmarkRef.current === true` のとき `await flushBookmark()` を完了させた後に `void syncEngine?.flushDebouncedPush().catch(() => {})` を実行する（未保存変更がなくても `syncEngine` 側の `hasUnsyncedChanges` はアプリルート `useBackgroundAutoPull` の `hidden` リスナーでもフラッシュされる）。
 5. **型契約拡張（`GoToChapterOptions` / `BookmarkConflictState`）**:
@@ -299,11 +311,11 @@ export interface BookmarkConflictState {
 ```
 
 6. **`resolveBookmarkConflict("move" | "keep")`**:
-   - **`"move"`**:
-     - **同一話数の場合（in-place 復元）**: HTTP 再取得や章再ロードを行わず、現在表示中の本文のまま `initialScrollProgress` / `scrollProgress` を `remoteScrollProgress` へ更新（実効 `"paged"` 時は `targetPage` を再算出して `currentPage` へ反映、`hasUserChangedPageRef.current = false`）、`updateSyncMetadata`（または `preserveLastReadAt`）でリモート `lastReadAt` を維持し、解決完了後に `sessionBaselineLastReadAtRef` 更新・`bookmarkConflict` クリア・`syncEngine.clearPendingConflictBookmark(novelId)` を実行する。
-     - **異なる話数の場合**: `remoteChapterIndex > totalChapters` の場合は先に `refreshNovelIndex` / `fetchFullNovelIndex` で最新目次を補完し、その後 `goToChapter(remoteChapterIndex, { initialProgress: remoteScrollProgress ?? 0, preserveChapterOnError: true, preserveLastReadAt: remoteLastReadAt })` を呼び出す。成功（`true`）時のみ `sessionBaselineLastReadAtRef` 更新・`bookmarkConflict` クリア・`syncEngine.clearPendingConflictBookmark(novelId)` を行う（失敗時はダイアログを開いたまま現在話を維持）。
+   - **`"move"`**（DB 書込順序統一：`updateBookmark` → `updateSyncMetadata({ lastReadAt })`、`notifyChanged()` は呼ばない）:
+     - **同一話数の場合（in-place 復元）**: HTTP 再取得や章再ロードを行わず、現在表示中の本文のまま `initialScrollProgress` / `scrollProgress` を `remoteScrollProgress` へ更新（実効 `"paged"` 時は `targetPage` を再算出して `currentPage` へ反映、`hasUserChangedPageRef.current = false`）し、`await novelRepository.updateBookmark(novelId, currentChapterIndex, clampedProgress)` 実行後に `remoteLastReadAt !== undefined` であれば `await novelRepository.updateSyncMetadata(novelId, { lastReadAt: remoteLastReadAt })` を実行してリモート `lastReadAt` を維持する（既存 `updateSyncMetadata` は `bookmark_scroll_progress` を更新しないため必ず 2 ステップで実行）。続けて `getNovelById(novelId)` で再同期し、`sessionBaselineLastReadAtRef` 更新・`bookmarkConflict` クリア・`syncEngine?.clearPendingConflictBookmark(novelId)` を実行する。
+     - **異なる話数の場合**: `remoteChapterIndex > totalChapters` の場合は先に `refreshNovelIndex` / `fetchFullNovelIndex` で最新目次を補完し、その後 `goToChapter(remoteChapterIndex, { initialProgress: remoteScrollProgress ?? 0, preserveChapterOnError: true, preserveLastReadAt: remoteLastReadAt })`（内部で `updateBookmark` → `preserveLastReadAt !== undefined` 時に `updateSyncMetadata({ lastReadAt: preserveLastReadAt })`、`notifyChanged()` 非実行）を呼び出す。成功（`true`）時のみ `getNovelById(novelId)` 再同期・`sessionBaselineLastReadAtRef` 更新・`bookmarkConflict` クリア・`syncEngine?.clearPendingConflictBookmark(novelId)` を行う（失敗時はダイアログを開いたまま現在話を維持）。
    - **`"keep"`**:
-     - 現在表示中の話数・進捗率で `persistBookmark(novelRef.current, currentChapterIndexRef.current, scrollProgressRef.current)` を実行し、DB 更新（`last_read_at = now`）・`selfGeneratedReadAtSetRef` 登録・`sessionBaselineLastReadAtRef` 更新・`syncEngine.clearPendingConflictBookmark(novelId)`・`syncEngine.notifyChanged()`・`bookmarkConflict` クリアを実行する。
+     - 現在表示中の話数・進捗率で `persistBookmark(novelRef.current, currentChapterIndexRef.current, scrollProgressRef.current)` を実行し、`getNovelById(novelId)` で読み戻した `lastReadAt` を `selfGeneratedReadAtSetRef` に登録・`sessionBaselineLastReadAtRef` 更新・`syncEngine?.clearPendingConflictBookmark(novelId)`・`syncEngine?.notifyChanged()`・`bookmarkConflict` クリアを実行する。
 
 #### 2.5.2 `src/features/reader/components/BookmarkConflictDialog.tsx`
 
@@ -347,7 +359,7 @@ export interface BookmarkConflictDialogProps {
 ### 3.1 単体テスト（UT / 100% C0・C1・Functions）
 
 - `src/shared/constants/bookmark.test.ts`: 新規定数と閾値境界（`0.1999`, `0.2`, `0.2 - 1e-10`, ページ差 `1` vs `2`）を検証。
-- `src/features/cache/services/cacheScheduler.test.ts`: `runRateLimitedTask` の共有 1.5 秒レート制限、`'high'` 割り込み、`cancelNovelTasks` / `cancelAllTasks` / `dispose` 時の `null` 返却、失敗時タイムスタンプ更新を検証。
+- `src/features/cache/services/cacheScheduler.test.ts`: `runRateLimitedTask` の共有 1.5 秒レート制限、`rateLimitedQueue` 独立管理、`'high'` 割り込み先頭再投入・`'medium'` スリープ中退避、`cancelNovelTasks` / `cancelAllTasks` / `dispose` 時の `null` 返却、非 Abort 例外 reject 伝播、`!attemptSignal.aborted` タイムスタンプガードを検証。あわせて MK1 では既存 `: CacheScheduler` 型モック（`useNovelDetail.test.ts`, `useReader.test.ts`, `useStorageCache.test.tsx` 等）へ `runRateLimitedTask` スタブを追加する。
 - `src/app/ServiceProvider.test.tsx`: `cacheScheduler` 先行生成および `SyncEngine` への DI 注入を検証。
 - `src/features/cloud-sync/services/syncEngine.test.ts`: 2 段階 `pullAndMerge()`（Stage 1 即時通知・Stage 2 `runRateLimitedTask` 遅延補完・Tombstone 再検証）、`registerActiveReaderHandler`（`"conflict"` 時 DB しおり保護と `pendingConflictBookmarks` による Push 上書き防止）、双方向 `doPushCurrentState()`、`flushDebouncedPush()`（タイマーなし＋`hasUnsyncedChanges === true` 時の送信／偽時 no-op）を検証。
 - `src/features/cloud-sync/hooks/useBackgroundAutoPull.test.ts`: 起動時 1 回 Pull、`visible` 60 秒クールダウン判定、`hidden` 時 `flushDebouncedPush()` 呼び出しを検証。
@@ -375,11 +387,11 @@ export interface BookmarkConflictDialogProps {
 
 ## 4. Sub-issue 分割計画（3 本）
 
-| Sub-issue | 種別 | タイトル案                                                                                                        | 主な対象ファイル                                                                                                                                                                                         | マージ区分         |
-| :-------: | :--: | :---------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------------- |
-| **MK 1**  |  MK  | しおり競合閾値定数・`CacheScheduler.runRateLimitedTask`・2段階Pull/双方向Push・アプリルート統一自動Pull/終了Flush | `src/shared/constants/bookmark.ts`, `src/features/cache/*`, `src/app/ServiceProvider.tsx`, `src/features/cloud-sync/*`, `src/App.tsx`, `src/features/bookshelf/hooks/useBookshelf.ts` (+ 各 `.test.*`)   | AI 自律マージ可    |
-| **MK 2**  |  MK  | リーダー進捗競合ダイアログ（同一話20%＋paged 2p差・進捗復元・初期上書き抑止）とVRT                                | `src/features/reader/hooks/useReader.ts`, `src/features/reader/components/BookmarkConflictDialog.*`, `ReaderPage.*`, `ReaderContainer.*` (+ 各 `.test.*`, VRT スナップショット)                          | AI 自律マージ可    |
-|  **IT**   |  IT  | `SCN-05` 結合テスト拡充・差分仕様アーカイブ（`#418` 完了ゲート）                                                  | `test/it/scenarios/scn05-cloud-sync.spec.ts`, `docs/specs/changes/archive/issue-418-cloud-sync-conflict-and-timing.md`, `docs/index.md`, `docs/quality/bug-and-handover-log.md`（HO-44は実機一括時精算） | **人間承認マージ** |
+| Sub-issue | 種別 | タイトル案                                                                                                        | 主な対象ファイル                                                                                                                                                                                                                                                                                                                                                            | マージ区分         |
+| :-------: | :--: | :---------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------------- |
+| **MK 1**  |  MK  | しおり競合閾値定数・`CacheScheduler.runRateLimitedTask`・2段階Pull/双方向Push・アプリルート統一自動Pull/終了Flush | `src/shared/constants/bookmark.ts`, `src/features/cache/*`, `src/app/ServiceProvider.tsx`, `src/features/cloud-sync/*`, `src/App.tsx`, `src/features/bookshelf/hooks/useBookshelf.ts` (+ 各 `.test.*`)                                                                                                                                                                      | AI 自律マージ可    |
+| **MK 2**  |  MK  | リーダー進捗競合ダイアログ（同一話20%＋paged 2p差・進捗復元・初期上書き抑止）とVRT                                | `src/features/reader/hooks/useReader.ts`, `src/features/reader/components/BookmarkConflictDialog.*`, `ReaderPage.*`, `ReaderContainer.*` (+ 各 `.test.*`, VRT スナップショット)                                                                                                                                                                                             | AI 自律マージ可    |
+|  **IT**   |  IT  | `SCN-05` 結合テスト拡充・差分仕様アーカイブ（`#418` 完了ゲート）                                                  | `test/it/scenarios/scn05-cloud-sync.spec.ts`, `git mv` による `docs/specs/changes/issue-418-cloud-sync-conflict-and-timing.md` → `docs/specs/changes/archive/` 移動（`status: "Completed (Archived)"` 更新・相対リンク補正）, 参照元正本・`docs/index.md`・`docs/quality/bug-and-handover-log.md` の `related_specs` 更新（`npm run lint:okf` PASS、HO-44は実機一括時精算） | **人間承認マージ** |
 
 ※全 Sub-issue に `--milestone "Milestone v1.5 (Cloud Sync Conflict Choice & Lifecycle Timing)"` を継承付与する。
 
