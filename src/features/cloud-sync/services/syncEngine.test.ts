@@ -6437,7 +6437,7 @@ describe("syncEngine", () => {
       releaseFetchC();
       await expect(pullJoinFailPromise).resolves.toEqual({
         pulled: true,
-        mergedNovels: 1,
+        mergedNovels: 3,
       });
       expect(await novelRepo.getNovelById(`kakuyomu:${workIdC}`)).toBeNull();
 

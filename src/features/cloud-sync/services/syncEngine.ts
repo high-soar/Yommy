@@ -375,7 +375,11 @@ export function isUnauthorizedError(err: unknown): boolean {
   );
 }
 
+type PendingConflictBookmarkKind =
+  "reader_conflict" | "out_of_range_provisional";
+
 interface PendingConflictBookmark {
+  kind: PendingConflictBookmarkKind;
   bookmarkChapterIndex: number;
   bookmarkScrollProgress: number;
   lastReadAt: string | null;
@@ -414,7 +418,7 @@ export class SyncEngine {
   private pullCompletedListeners = new Set<(result: PullMergeResult) => void>();
   private activeReaderHandler: ActiveReaderConflictHandler | null = null;
   private pendingConflictBookmarks = new Map<string, PendingConflictBookmark>();
-  private inFlightStage2NovelIds = new Set<string>();
+  private inFlightStage2Tasks = new Map<string, Promise<boolean>>();
   private lastPullCompletedAt: number | null = null;
 
   constructor(private readonly deps: SyncEngineDependencies) {}
@@ -466,6 +470,7 @@ export class SyncEngine {
   ): boolean {
     return (
       a !== undefined &&
+      a.kind === b.kind &&
       a.bookmarkChapterIndex === b.bookmarkChapterIndex &&
       a.bookmarkScrollProgress === b.bookmarkScrollProgress &&
       a.lastReadAt === b.lastReadAt &&
@@ -501,6 +506,48 @@ export class SyncEngine {
     }
   }
 
+  private async runExclusiveAbortable<T>(
+    fn: () => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T | null> {
+    if (!signal) {
+      return this.runExclusive(fn);
+    }
+    if (signal.aborted) {
+      return null;
+    }
+
+    const previousLock = this.syncLock;
+    let release!: () => void;
+    this.syncLock = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    let onAbort!: () => void;
+    const abortPromise = new Promise<void>((resolve) => {
+      onAbort = resolve;
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      await Promise.race([previousLock, abortPromise]);
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
+
+    if (signal.aborted) {
+      void previousLock.then(release);
+      return null;
+    }
+
+    this.activeOperations++;
+    try {
+      return await fn();
+    } finally {
+      this.activeOperations--;
+      release();
+    }
+  }
+
   private async handleUnauthorized(err: unknown): Promise<void> {
     if (isUnauthorizedError(err)) {
       this.hasUnsyncedChanges = false;
@@ -528,7 +575,8 @@ export class SyncEngine {
   private async propagateTombstones(
     deletedNovels: Record<string, string>,
     remoteNovels?: Record<string, SyncNovelData>,
-  ): Promise<void> {
+  ): Promise<number> {
+    let deletedCount = 0;
     for (const [novelId, deletedAtStr] of Object.entries(deletedNovels)) {
       const remoteDeletedAt = Date.parse(deletedAtStr);
       if (remoteNovels && remoteNovels[novelId]) {
@@ -545,9 +593,11 @@ export class SyncEngine {
         if (remoteDeletedAt >= localCreated) {
           this.pendingConflictBookmarks.delete(novelId);
           await this.deps.novelRepository.deleteNovel(novelId, remoteDeletedAt);
+          deletedCount++;
         }
       }
     }
+    return deletedCount;
   }
 
   private async fetchVerifiedNovelIndex(
@@ -683,6 +733,7 @@ export class SyncEngine {
         if (action === "conflict") {
           conflictDetected = true;
           const nextPending: PendingConflictBookmark = {
+            kind: "reader_conflict",
             bookmarkChapterIndex: remoteNovel.bookmarkChapterIndex,
             bookmarkScrollProgress: remoteNovel.bookmarkScrollProgress ?? 0.0,
             lastReadAt: remoteNovel.lastReadAt,
@@ -703,7 +754,14 @@ export class SyncEngine {
             !isBookmarkChapterInLocal
           ) {
             // 範囲外リモートしおりを Stage 2 完了前の Trailing Push / hidden flush から暫定保護する
+            // 同一作品に既に reader_conflict が登録されている場合は格下げしない (R1-02)
+            const prevPending = this.pendingConflictBookmarks.get(novelId);
+            const nextKind: PendingConflictBookmarkKind =
+              prevPending?.kind === "reader_conflict"
+                ? "reader_conflict"
+                : "out_of_range_provisional";
             this.pendingConflictBookmarks.set(novelId, {
+              kind: nextKind,
               bookmarkChapterIndex: remoteNovel.bookmarkChapterIndex,
               bookmarkScrollProgress: remoteNovel.bookmarkScrollProgress ?? 0.0,
               lastReadAt: remoteNovel.lastReadAt,
@@ -754,14 +812,21 @@ export class SyncEngine {
             changes++;
           }
         } else if (
-          source === "pull" &&
-          !isActiveInReader &&
-          (remoteNovel.bookmarkChapterIndex === null ||
-            isBookmarkChapterInLocal) &&
-          this.pendingConflictBookmarks.has(novelId)
+          (source === "pull" &&
+            !isActiveInReader &&
+            (remoteNovel.bookmarkChapterIndex === null ||
+              isBookmarkChapterInLocal) &&
+            this.pendingConflictBookmarks.has(novelId)) ||
+          (this.pendingConflictBookmarks.get(novelId)?.kind ===
+            "out_of_range_provisional" &&
+            localLastRead >
+              this.parseTimestamp(
+                this.pendingConflictBookmarks.get(novelId)!.lastReadAt,
+              ))
         ) {
-          // 非アクティブ状態の Pull Stage 1 でローカル最新を正として通常 LWW 精算完了したため保護を解除
-          // （source === "push" ではアンマウント直後 Push によるリモート上書き防止のため保持する）
+          // 非アクティブ状態の Pull Stage 1 でローカル最新を正として通常 LWW 精算完了したか、
+          // 範囲外暫定保護（out_of_range_provisional）よりローカル読書が進行したため保護を解除 (R1-02)
+          // （reader_conflict は source === "push" ではアンマウント直後 Push によるリモート上書き防止のため保持する）
           this.pendingConflictBookmarks.delete(novelId);
         }
       }
@@ -810,7 +875,7 @@ export class SyncEngine {
     source: "pull" | "push",
   ): Promise<Stage1Result> {
     // 1. Tombstone 削除伝播（Remote -> Local）
-    await this.propagateTombstones(
+    const deletedCount = await this.propagateTombstones(
       remoteState.deletedNovels,
       remoteState.novels,
     );
@@ -822,7 +887,7 @@ export class SyncEngine {
     );
 
     const deferredTocTargets: DeferredTocTarget[] = [];
-    let appliedLocalChangesCount = 0;
+    let appliedLocalChangesCount = deletedCount;
 
     // 2. Stage 1（外部 HTTP 通信 0 回）で既存作品反映・競合判定・deferred 収集
     for (const [novelId, remoteNovel] of Object.entries(remoteState.novels)) {
@@ -893,71 +958,15 @@ export class SyncEngine {
     return { appliedLocalChangesCount, deferredTocTargets };
   }
 
-  private async runStage2DeferredTocTargets(
-    targets: DeferredTocTarget[],
+  private async runSingleStage2Target(
+    target: DeferredTocTarget,
     source: "pull" | "push",
-  ): Promise<void> {
-    let stage2MergedCount = 0;
-
-    for (const target of targets) {
-      if (this.inFlightStage2NovelIds.has(target.novelId)) {
-        continue;
-      }
-      this.inFlightStage2NovelIds.add(target.novelId);
-
-      try {
-        const executeFetch = async (
-          signal?: AbortSignal,
-        ): Promise<ParsedNovelIndex | null> => {
-          const stillValid = await this.runExclusive(async () => {
-            const tombstones =
-              (await this.deps.novelRepository.getDeletedNovels?.()) ?? [];
-            const tombstoneMap = new Map(
-              tombstones.map((t) => [t.id, t.deletedAt]),
-            );
-            if (
-              await this.isBlockedByLocalTombstone(
-                target.novelId,
-                target.remoteNovel,
-                tombstoneMap,
-              )
-            ) {
-              this.pendingConflictBookmarks.delete(target.novelId);
-              return false;
-            }
-            if (target.kind === "existing") {
-              const cur = await this.deps.novelRepository.getNovelById(
-                target.novelId,
-              );
-              return cur !== null;
-            }
-            return true;
-          });
-
-          if (!stillValid || signal?.aborted) {
-            return null;
-          }
-
-          return this.fetchVerifiedNovelIndex(
-            target.remoteNovel.canonicalUrl,
-            target.remoteNovel.siteType,
-            target.remoteNovel.remoteWorkId,
-            signal,
-          );
-        };
-
-        const parsedIndex = this.deps.cacheScheduler
-          ? await this.deps.cacheScheduler.runRateLimitedTask(
-              (signal) => executeFetch(signal),
-              { novelId: target.novelId },
-            )
-          : await executeFetch();
-
-        if (!parsedIndex) {
-          continue;
-        }
-
-        const merged = await this.runExclusive(async () => {
+  ): Promise<boolean> {
+    try {
+      const executeFetch = async (
+        signal?: AbortSignal,
+      ): Promise<ParsedNovelIndex | null> => {
+        const stillValid = await this.runExclusiveAbortable(async () => {
           const tombstones =
             (await this.deps.novelRepository.getDeletedNovels?.()) ?? [];
           const tombstoneMap = new Map(
@@ -973,70 +982,153 @@ export class SyncEngine {
             this.pendingConflictBookmarks.delete(target.novelId);
             return false;
           }
-
-          const currentLocal = await this.deps.novelRepository.getNovelById(
-            target.novelId,
-          );
-          if (target.kind === "new" && !currentLocal) {
-            await this.saveNewNovelFromIndex(
-              target.novelId,
-              target.remoteNovel,
-              parsedIndex,
-            );
-            return true;
-          }
-
-          if (!currentLocal) {
-            this.pendingConflictBookmarks.delete(target.novelId);
-            return false;
-          }
-
-          const upserted = await this.deps.novelRepository.upsertNovelWithToc(
-            parsedIndex,
-            new Date().toISOString(),
-            { updateOnly: true },
-          );
-          const reloaded =
-            upserted ??
-            (await this.deps.novelRepository.getNovelById(target.novelId));
-          if (!reloaded) {
-            this.pendingConflictBookmarks.delete(target.novelId);
-            return false;
-          }
-          const chapters =
-            await this.deps.chapterRepository.listChaptersByNovelId(
+          if (target.kind === "existing") {
+            const cur = await this.deps.novelRepository.getNovelById(
               target.novelId,
             );
-          const pending = this.pendingConflictBookmarks.get(target.novelId);
-          const isOlderThanPending =
-            pending !== undefined &&
-            this.parseTimestamp(pending.lastReadAt) >
-              this.parseTimestamp(target.remoteNovel.lastReadAt);
-          const isOlderThanLocal =
-            this.parseTimestamp(reloaded.lastReadAt) >
-            this.parseTimestamp(target.remoteNovel.lastReadAt);
+            return cur !== null;
+          }
+          return true;
+        }, signal);
 
-          await this.applyExistingNovelFields(
+        if (!stillValid || signal?.aborted) {
+          return null;
+        }
+
+        return this.fetchVerifiedNovelIndex(
+          target.remoteNovel.canonicalUrl,
+          target.remoteNovel.siteType,
+          target.remoteNovel.remoteWorkId,
+          signal,
+        );
+      };
+
+      const parsedIndex = this.deps.cacheScheduler
+        ? await this.deps.cacheScheduler.runRateLimitedTask(
+            (signal) => executeFetch(signal),
+            { novelId: target.novelId },
+          )
+        : await executeFetch();
+
+      if (!parsedIndex) {
+        return false;
+      }
+
+      return await this.runExclusive(async () => {
+        const tombstones =
+          (await this.deps.novelRepository.getDeletedNovels?.()) ?? [];
+        const tombstoneMap = new Map(
+          tombstones.map((t) => [t.id, t.deletedAt]),
+        );
+        if (
+          await this.isBlockedByLocalTombstone(
             target.novelId,
             target.remoteNovel,
-            reloaded,
-            chapters,
-            isOlderThanPending || isOlderThanLocal,
-            source,
+            tombstoneMap,
+          )
+        ) {
+          this.pendingConflictBookmarks.delete(target.novelId);
+          return false;
+        }
+
+        const currentLocal = await this.deps.novelRepository.getNovelById(
+          target.novelId,
+        );
+        if (target.kind === "new" && !currentLocal) {
+          await this.saveNewNovelFromIndex(
+            target.novelId,
+            target.remoteNovel,
+            parsedIndex,
           );
           return true;
-        });
-
-        if (merged) {
-          stage2MergedCount++;
         }
-      } catch (err) {
-        console.warn(
-          `[SyncEngine] Stage 2 TOC sync failed for novel ${target.novelId}, skipping:`,
-          err,
+
+        if (!currentLocal) {
+          this.pendingConflictBookmarks.delete(target.novelId);
+          return false;
+        }
+
+        const upserted = await this.deps.novelRepository.upsertNovelWithToc(
+          parsedIndex,
+          new Date().toISOString(),
+          { updateOnly: true },
         );
-      } finally {
-        this.inFlightStage2NovelIds.delete(target.novelId);
+        const reloaded =
+          upserted ??
+          (await this.deps.novelRepository.getNovelById(target.novelId));
+        if (!reloaded) {
+          this.pendingConflictBookmarks.delete(target.novelId);
+          return false;
+        }
+        const chapters =
+          await this.deps.chapterRepository.listChaptersByNovelId(
+            target.novelId,
+          );
+        const pending = this.pendingConflictBookmarks.get(target.novelId);
+        const isOlderThanPending =
+          pending !== undefined &&
+          this.parseTimestamp(pending.lastReadAt) >
+            this.parseTimestamp(target.remoteNovel.lastReadAt);
+        const isOlderThanLocal =
+          this.parseTimestamp(reloaded.lastReadAt) >
+          this.parseTimestamp(target.remoteNovel.lastReadAt);
+
+        if (
+          pending?.kind === "out_of_range_provisional" &&
+          this.parseTimestamp(reloaded.lastReadAt) >
+            this.parseTimestamp(pending.lastReadAt)
+        ) {
+          // HTTP 待機中にローカル読書が進んだ場合は範囲外暫定保護を解除し、後続 Push の巻き戻しを防止 (R1-02)
+          this.pendingConflictBookmarks.delete(target.novelId);
+        }
+
+        await this.applyExistingNovelFields(
+          target.novelId,
+          target.remoteNovel,
+          reloaded,
+          chapters,
+          isOlderThanPending || isOlderThanLocal,
+          source,
+        );
+        return true;
+      });
+    } catch (err) {
+      console.warn(
+        `[SyncEngine] Stage 2 TOC sync failed for novel ${target.novelId}, skipping:`,
+        err,
+      );
+      return false;
+    }
+  }
+
+  private async runStage2DeferredTocTargets(
+    targets: DeferredTocTarget[],
+    source: "pull" | "push",
+  ): Promise<void> {
+    let stage2MergedCount = 0;
+
+    for (const target of targets) {
+      const existingTask = this.inFlightStage2Tasks.get(target.novelId);
+      if (existingTask) {
+        if (source === "pull") {
+          const merged = await existingTask;
+          if (merged) {
+            stage2MergedCount++;
+          }
+        }
+        continue;
+      }
+
+      const taskPromise = this.runSingleStage2Target(target, source).finally(
+        () => {
+          this.inFlightStage2Tasks.delete(target.novelId);
+        },
+      );
+      this.inFlightStage2Tasks.set(target.novelId, taskPromise);
+
+      const merged = await taskPromise;
+      if (merged) {
+        stage2MergedCount++;
       }
     }
 
@@ -1256,7 +1348,19 @@ export class SyncEngine {
         }
       }
     }
-    for (const [id, pending] of this.pendingConflictBookmarks.entries()) {
+    for (const [id, pending] of Array.from(
+      this.pendingConflictBookmarks.entries(),
+    )) {
+      if (
+        pending.kind === "out_of_range_provisional" &&
+        localNovels[id] &&
+        this.parseTimestamp(localNovels[id].lastReadAt) >
+          this.parseTimestamp(pending.lastReadAt)
+      ) {
+        // 範囲外暫定保護より新しいローカル読書進捗が存在するため暫定保護を解除してローカル最新を Push (R1-02)
+        this.pendingConflictBookmarks.delete(id);
+        continue;
+      }
       if (merged[id]) {
         merged[id] = {
           ...merged[id],
@@ -1314,17 +1418,18 @@ export class SyncEngine {
     return mergedDeletedNovels;
   }
 
-  private async doPushCurrentState(): Promise<DeferredTocTarget[]> {
+  private async doPushCurrentState(
+    deferredTocTargetsOut: DeferredTocTarget[],
+  ): Promise<void> {
     const authState = await this.deps.bridge.getAuthState();
     if (authState.status !== "connected") {
       this.hasUnsyncedChanges = false;
-      return [];
+      return;
     }
 
+    let appliedLocalChangesCount = 0;
     try {
       let remoteState: YommySyncState | null = null;
-      let appliedLocalChangesCount = 0;
-      let deferredTocTargets: DeferredTocTarget[] = [];
       const remoteRaw = await this.deps.bridge.pullFile();
       if (remoteRaw) {
         remoteState = validateSyncState(remoteRaw);
@@ -1332,7 +1437,7 @@ export class SyncEngine {
         const stage1 = await this.applyRemoteStateStage1(remoteState, "push");
         this.lastPullCompletedAt = Date.now();
         appliedLocalChangesCount = stage1.appliedLocalChangesCount;
-        deferredTocTargets = stage1.deferredTocTargets;
+        deferredTocTargetsOut.push(...stage1.deferredTocTargets);
       }
 
       const localSyncNovels = await this.buildSyncNovels();
@@ -1368,29 +1473,31 @@ export class SyncEngine {
 
       const now = Date.now();
       await this.deps.appSettingsRepository.setCloudSyncLastSyncedAt?.(now);
-
+    } catch (err) {
+      await this.handleUnauthorized(err);
+      throw err;
+    } finally {
       if (appliedLocalChangesCount > 0) {
         this.notifyPullCompleted({
           pulled: true,
           mergedNovels: appliedLocalChangesCount,
         });
       }
-
-      return deferredTocTargets;
-    } catch (err) {
-      await this.handleUnauthorized(err);
-      throw err;
     }
   }
 
   async pushCurrentState(): Promise<void> {
-    const deferredTocTargets = await this.runExclusive(() =>
-      this.doPushCurrentState(),
-    );
-    if (deferredTocTargets.length > 0) {
-      void this.runStage2DeferredTocTargets(deferredTocTargets, "push").catch(
-        () => {},
+    const deferredTocTargets: DeferredTocTarget[] = [];
+    try {
+      await this.runExclusive(() =>
+        this.doPushCurrentState(deferredTocTargets),
       );
+    } finally {
+      if (deferredTocTargets.length > 0) {
+        void this.runStage2DeferredTocTargets(deferredTocTargets, "push").catch(
+          () => {},
+        );
+      }
     }
   }
 
