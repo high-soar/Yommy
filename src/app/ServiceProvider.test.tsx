@@ -18,6 +18,7 @@ import { SQLiteConnection } from "@capacitor-community/sqlite";
 import * as inMemoryDbModule from "../storage/adapter/inMemoryDb";
 import { resetTestDb } from "../storage/adapter/inMemoryDb";
 import initSqlJs from "sql.js/dist/sql-wasm-inline.js";
+import * as schemaModule from "../storage/schema";
 import { DDL_STATEMENTS } from "../storage/schema";
 import { CapacitorAppBridge, MockAppBridge } from "../bridges/app";
 import { MockCloudSyncBridge } from "../bridges/cloud-sync/mockCloudSyncBridge";
@@ -1250,7 +1251,7 @@ describe("ServiceProvider", () => {
   });
 
   describe("CacheScheduler 統合・安定参照・アンマウント破棄", () => {
-    it("デフォルトの cacheScheduler が生成・提供され、services 参照更新を伴う再レンダリングでも再生成・dispose されず、アンマウント時のみ dispose されること", async () => {
+    it("デフォルトの cacheScheduler が生成・提供され、同一 services 参照での再レンダリングでは再生成・dispose されず、アンマウント時のみ dispose されること", async () => {
       const disposeSpy = vi.fn();
       const fakeScheduler: CacheScheduler = {
         enqueuePrefetch: vi.fn(),
@@ -1291,8 +1292,9 @@ describe("ServiceProvider", () => {
         );
       };
 
+      const stableServices = {};
       const { rerender, unmount } = render(
-        <ServiceProvider services={{}}>
+        <ServiceProvider services={stableServices}>
           <Consumer />
         </ServiceProvider>,
       );
@@ -1314,9 +1316,9 @@ describe("ServiceProvider", () => {
       ).toBe(fakeScheduler);
       expect(disposeSpy).not.toHaveBeenCalled();
 
-      // 親の再レンダリングで新しい services オブジェクトが渡されても再生成・dispose されないこと
+      // 同一 services 参照での再レンダリングでは再生成・dispose されないこと
       rerender(
-        <ServiceProvider services={{}}>
+        <ServiceProvider services={stableServices}>
           <Consumer />
         </ServiceProvider>,
       );
@@ -1332,6 +1334,280 @@ describe("ServiceProvider", () => {
       // アンマウント時のみ dispose() が呼ばれること
       unmount();
       expect(disposeSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it("services 参照更新による再初期化時は旧 cacheScheduler を dispose し、新 Repository 群（同一 DB）に結合した新 cacheScheduler を生成すること (R1-28)", async () => {
+      const disposeSpies = [vi.fn(), vi.fn()];
+      const makeScheduler = (
+        dispose: ReturnType<typeof vi.fn>,
+      ): CacheScheduler => ({
+        enqueuePrefetch: vi.fn(),
+        enqueueBatchCache: vi.fn(),
+        enqueueUpdateCheck: vi.fn().mockResolvedValue(undefined),
+        refreshNovelIndex: vi.fn().mockResolvedValue(null),
+        getUpdateCheckProgress: vi.fn(() => ({
+          isCheckingUpdates: false,
+          status: "idle" as const,
+          current: 0,
+          total: 0,
+          pausedReason: "none" as const,
+        })),
+        subscribeUpdateCheckProgress: vi.fn(() => () => {}),
+        subscribeNovelUpdated: vi.fn(() => () => {}),
+        pauseNovelTasks: vi.fn(),
+        cancelNovelTasks: vi.fn(),
+        cancelAllTasks: vi.fn(),
+        isNovelBatchCaching: vi.fn(() => false),
+        getNovelProgress: vi.fn(() => null),
+        subscribeProgress: vi.fn(() => () => {}),
+        syncNovelProgress: vi.fn(),
+        runRateLimitedTask: vi.fn().mockResolvedValue(null),
+        dispose,
+      });
+      const schedulers = [
+        makeScheduler(disposeSpies[0]),
+        makeScheduler(disposeSpies[1]),
+      ];
+      let callCount = 0;
+      const createSpy = vi
+        .spyOn(cacheSchedulerModule, "createCacheScheduler")
+        .mockImplementation(() => schedulers[callCount++]);
+
+      let latestContext: ServiceContextValue | null = null;
+      const Consumer: React.FC = () => {
+        const services = useServices();
+        latestContext = services;
+        return (
+          <div data-testid="reinit-scheduler-status">
+            {services.isReady ? "ready" : "pending"}
+          </div>
+        );
+      };
+
+      const { rerender, unmount } = render(
+        <ServiceProvider services={{}}>
+          <Consumer />
+        </ServiceProvider>,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByTestId("reinit-scheduler-status")).toHaveTextContent(
+          "ready",
+        );
+      });
+
+      const firstContext = latestContext!;
+      expect(createSpy).toHaveBeenCalledTimes(1);
+      expect(createSpy.mock.calls[0]?.[0].novelRepository).toBe(
+        firstContext.novelRepository,
+      );
+      expect(firstContext.cacheScheduler).toBe(schedulers[0]);
+
+      // services の参照が変更された場合、旧 CacheScheduler を dispose し新 DB の Repository に結合した新インスタンスを生成する
+      rerender(
+        <ServiceProvider services={{}}>
+          <Consumer />
+        </ServiceProvider>,
+      );
+
+      await waitFor(() => {
+        expect(createSpy).toHaveBeenCalledTimes(2);
+        expect(latestContext?.cacheScheduler).toBe(schedulers[1]);
+      });
+
+      expect(disposeSpies[0]).toHaveBeenCalledTimes(1);
+      expect(disposeSpies[1]).not.toHaveBeenCalled();
+      expect(latestContext!.novelRepository).not.toBe(
+        firstContext.novelRepository,
+      );
+      expect(createSpy.mock.calls[1]?.[0].novelRepository).toBe(
+        latestContext!.novelRepository,
+      );
+      expect(createSpy.mock.calls[1]?.[0].chapterRepository).toBe(
+        latestContext!.chapterRepository,
+      );
+      expect(createSpy.mock.calls[1]?.[0].queueRepository).toBe(
+        latestContext!.queueRepository,
+      );
+
+      unmount();
+      expect(disposeSpies[0]).toHaveBeenCalledTimes(1);
+      expect(disposeSpies[1]).toHaveBeenCalledTimes(1);
+    });
+
+    it("React.StrictMode 二重マウントで 1 回目 createInMemoryDb が 2 回目完了後に遅延解決しても、破棄側 DB が close され window.__yommyServices と CacheScheduler が現役 DB に一致すること (R1-28)", async () => {
+      const origCreateInMemoryDb = inMemoryDbModule.createInMemoryDb;
+      const realDb1 = await origCreateInMemoryDb();
+      const realDb2 = await origCreateInMemoryDb();
+      const closeSpy1 = vi.spyOn(realDb1, "close");
+      const closeSpy2 = vi.spyOn(realDb2, "close");
+
+      let releaseDb1!: () => void;
+      const db1Gate = new Promise<void>((resolve) => {
+        releaseDb1 = resolve;
+      });
+      let createCalls = 0;
+      vi.spyOn(inMemoryDbModule, "createInMemoryDb").mockImplementation(
+        async () => {
+          createCalls += 1;
+          if (createCalls === 1) {
+            await db1Gate;
+            return realDb1;
+          }
+          return realDb2;
+        },
+      );
+      const createSchedulerSpy = vi.spyOn(
+        cacheSchedulerModule,
+        "createCacheScheduler",
+      );
+
+      let latestContext: ServiceContextValue | null = null;
+      const Consumer: React.FC = () => {
+        const services = useServices();
+        latestContext = services;
+        return (
+          <div data-testid="strictmode-ready">
+            {services.isReady ? "ready" : "pending"}
+          </div>
+        );
+      };
+
+      const { unmount } = render(
+        <React.StrictMode>
+          <ServiceProvider>
+            <Consumer />
+          </ServiceProvider>
+        </React.StrictMode>,
+      );
+
+      // 2 回目（現役マウント）の初期化が先に完了する
+      await waitFor(() => {
+        expect(screen.getByTestId("strictmode-ready")).toHaveTextContent(
+          "ready",
+        );
+      });
+
+      const activeContext = latestContext!;
+      expect(activeContext.databaseAdapter).toBe(realDb2);
+      expect(window.__yommyServices).toBe(activeContext);
+      expect(createSchedulerSpy).toHaveBeenCalledTimes(1);
+      expect(createSchedulerSpy.mock.calls[0]?.[0].novelRepository).toBe(
+        activeContext.novelRepository,
+      );
+
+      // アンマウント済みの 1 回目 createInMemoryDb を遅延解決させる
+      releaseDb1();
+
+      await waitFor(() => {
+        expect(closeSpy1).toHaveBeenCalledTimes(1);
+      });
+
+      // 破棄側 init が ownedCacheSchedulerRef や window.__yommyServices を汚染しないこと
+      expect(closeSpy2).not.toHaveBeenCalled();
+      expect(createSchedulerSpy).toHaveBeenCalledTimes(1);
+      expect(window.__yommyServices).toBe(activeContext);
+      expect(window.__yommyServices?.databaseAdapter).toBe(realDb2);
+
+      unmount();
+    });
+
+    it("initializeDatabaseSchema 実行中またはネイティブ SQLite 初期化中にアンマウントされた場合、自己生成 DB を安全 close し onUpdate・window.__yommyServices を更新しないこと (R1-28)", async () => {
+      delete window.__yommyServices;
+      const origCreateInMemoryDb = inMemoryDbModule.createInMemoryDb;
+      let capturedOnUpdate: (() => void) | undefined;
+      let createdAdapter: inMemoryDbModule.InMemoryDatabaseAdapter | null =
+        null;
+      let closeSpy: ReturnType<typeof vi.spyOn> | null = null;
+      vi.spyOn(inMemoryDbModule, "createInMemoryDb").mockImplementationOnce(
+        async (initialData, onUpdate) => {
+          capturedOnUpdate = onUpdate;
+          createdAdapter = await origCreateInMemoryDb(initialData, onUpdate);
+          // close() 失敗時も安全に握りつぶされることを併せて検証
+          closeSpy = vi
+            .spyOn(createdAdapter, "close")
+            .mockRejectedValueOnce(new Error("close failed"));
+          return createdAdapter;
+        },
+      );
+
+      let notifySchemaStarted!: () => void;
+      const schemaStarted = new Promise<void>((resolve) => {
+        notifySchemaStarted = resolve;
+      });
+      let releaseSchema!: () => void;
+      const schemaGate = new Promise<void>((resolve) => {
+        releaseSchema = resolve;
+      });
+      const origInitSchema = schemaModule.initializeDatabaseSchema;
+      vi.spyOn(schemaModule, "initializeDatabaseSchema").mockImplementationOnce(
+        async (adapter) => {
+          notifySchemaStarted();
+          await schemaGate;
+          return origInitSchema(adapter);
+        },
+      );
+
+      const { unmount } = render(
+        <ServiceProvider>
+          <div>スキーマ初期化中アンマウント</div>
+        </ServiceProvider>,
+      );
+
+      await schemaStarted;
+      unmount();
+      // アンマウント後に onUpdate が発火しても localStorage へ書き込まれないこと
+      capturedOnUpdate?.();
+      expect(localStorage.getItem("yommy_sqlite_db_backup")).toBeNull();
+
+      releaseSchema();
+      await waitFor(() => {
+        expect(closeSpy).toHaveBeenCalledTimes(1);
+      });
+      expect(window.__yommyServices).toBeUndefined();
+
+      // ネイティブ SQLite 初期化中にアンマウントされた場合も close され window.__yommyServices を更新しないこと
+      const isNativeSpy = vi
+        .spyOn(Capacitor, "isNativePlatform")
+        .mockReturnValue(true);
+      let notifyNativeStarted!: () => void;
+      const nativeStarted = new Promise<void>((resolve) => {
+        notifyNativeStarted = resolve;
+      });
+      let releaseNative!: () => void;
+      const nativeGate = new Promise<void>((resolve) => {
+        releaseNative = resolve;
+      });
+      const mockConn = {
+        open: vi.fn().mockResolvedValue(undefined),
+        execute: vi.fn().mockResolvedValue({ changes: {} }),
+        run: vi.fn().mockResolvedValue({ changes: {} }),
+        query: vi.fn().mockResolvedValue({ values: [] }),
+        close: vi.fn().mockResolvedValue(undefined),
+      } as unknown as SQLiteDBConnection;
+      vi.spyOn(
+        SQLiteConnection.prototype,
+        "createConnection",
+      ).mockImplementationOnce(async () => {
+        notifyNativeStarted();
+        await nativeGate;
+        return mockConn;
+      });
+
+      const nativeRender = render(
+        <ServiceProvider>
+          <div>ネイティブ初期化中アンマウント</div>
+        </ServiceProvider>,
+      );
+      await nativeStarted;
+      nativeRender.unmount();
+      releaseNative();
+
+      await waitFor(() => {
+        expect(mockConn.close).toHaveBeenCalledTimes(1);
+      });
+      expect(window.__yommyServices).toBeUndefined();
+      isNativeSpy.mockRestore();
     });
 
     it("services.cacheScheduler を外部注入した場合はそのインスタンスがそのまま提供され、デフォルト生成やアンマウント時 dispose は行われないこと", async () => {
