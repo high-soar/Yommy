@@ -5,7 +5,13 @@ import { composeStories } from "@storybook/react";
 import * as stories from "./BookmarkConflictDialog.stories";
 import { BookmarkConflictDialog } from "./BookmarkConflictDialog";
 
-const { Default, Resolving, Closed } = composeStories(stories);
+const {
+  Default,
+  Resolving,
+  SameChapterPaged,
+  ScrollOrDifferentChapter,
+  Closed,
+} = composeStories(stories);
 
 describe("BookmarkConflictDialog", () => {
   describe("Storybook Stories 検証 (composeStories)", () => {
@@ -45,6 +51,122 @@ describe("BookmarkConflictDialog", () => {
       expect(
         screen.getByTestId("bookmark-conflict-keep-button"),
       ).toBeDisabled();
+    });
+
+    it("SameChapterPaged ストーリーで同一話・ページめくりモードの位置ラベル（ページ番号＋進捗%）が表示されること (AC-RD-39)", () => {
+      render(<SameChapterPaged />);
+      expect(screen.getByTestId("bookmark-conflict-message")).toHaveTextContent(
+        "別の端末で第3話 12ページ目（60%）まで読み進められています（現在は第3話 2ページ目（10%）を表示中）。どちらの位置から読みますか？",
+      );
+      expect(
+        screen.getByTestId("bookmark-conflict-move-button"),
+      ).toHaveTextContent("第3話 12ページ目（60%）へ移動する");
+      expect(
+        screen.getByTestId("bookmark-conflict-keep-button"),
+      ).toHaveTextContent("第3話 2ページ目（10%）のまま読む");
+    });
+
+    it("ScrollOrDifferentChapter ストーリーで別話／スクロールモードの位置ラベル（進捗%）が表示されること (AC-RD-39)", () => {
+      render(<ScrollOrDifferentChapter />);
+      expect(screen.getByTestId("bookmark-conflict-message")).toHaveTextContent(
+        "別の端末で第15話（40%）まで読み進められています（現在は第10話（0%）を表示中）。どちらの位置から読みますか？",
+      );
+      expect(
+        screen.getByTestId("bookmark-conflict-move-button"),
+      ).toHaveTextContent("第15話（40%）へ移動する");
+      expect(
+        screen.getByTestId("bookmark-conflict-keep-button"),
+      ).toHaveTextContent("第10話（0%）のまま読む");
+    });
+  });
+
+  describe("進捗率・表示モード別フォーマット境界値の検証 (Issue #418)", () => {
+    it("同一話でもスクロールモードまたはページ番号省略時はページ番号を含めず進捗%のみ表示すること", () => {
+      const { rerender } = render(
+        <BookmarkConflictDialog
+          isOpen={true}
+          currentChapterIndex={3}
+          remoteChapterIndex={3}
+          currentScrollProgress={0.12}
+          remoteScrollProgress={0.68}
+          effectivePagingMode="scroll"
+          currentPage={2}
+          remotePage={7}
+        />,
+      );
+      expect(screen.getByTestId("bookmark-conflict-message")).toHaveTextContent(
+        "別の端末で第3話（68%）まで読み進められています（現在は第3話（12%）を表示中）。どちらの位置から読みますか？",
+      );
+
+      rerender(
+        <BookmarkConflictDialog
+          isOpen={true}
+          currentChapterIndex={3}
+          remoteChapterIndex={3}
+          currentScrollProgress={0.12}
+          remoteScrollProgress={0.68}
+          effectivePagingMode="paged"
+        />,
+      );
+      expect(screen.getByTestId("bookmark-conflict-message")).toHaveTextContent(
+        "別の端末で第3話（68%）まで読み進められています（現在は第3話（12%）を表示中）。どちらの位置から読みますか？",
+      );
+    });
+
+    it("進捗率が範囲外や非有限数の場合は 0%〜100% にクランプして表示すること", () => {
+      render(
+        <BookmarkConflictDialog
+          isOpen={true}
+          currentChapterIndex={2}
+          remoteChapterIndex={5}
+          currentScrollProgress={-0.3}
+          remoteScrollProgress={1.4}
+        />,
+      );
+      expect(screen.getByTestId("bookmark-conflict-message")).toHaveTextContent(
+        "別の端末で第5話（100%）まで読み進められています（現在は第2話（0%）を表示中）。どちらの位置から読みますか？",
+      );
+
+      render(
+        <BookmarkConflictDialog
+          isOpen={true}
+          currentChapterIndex={2}
+          remoteChapterIndex={5}
+          currentScrollProgress={Number.NaN}
+          remoteScrollProgress={0.5}
+        />,
+      );
+      expect(
+        screen.getAllByTestId("bookmark-conflict-message")[1],
+      ).toHaveTextContent(
+        "別の端末で第5話（50%）まで読み進められています（現在は第2話（0%）を表示中）。どちらの位置から読みますか？",
+      );
+    });
+
+    it("片方の進捗率のみ指定された場合でも進捗フォーマットで表示し、未指定側を 0% とすること", () => {
+      const { rerender } = render(
+        <BookmarkConflictDialog
+          isOpen={true}
+          currentChapterIndex={1}
+          remoteChapterIndex={3}
+          remoteScrollProgress={0.45}
+        />,
+      );
+      expect(screen.getByTestId("bookmark-conflict-message")).toHaveTextContent(
+        "別の端末で第3話（45%）まで読み進められています（現在は第1話（0%）を表示中）。どちらの位置から読みますか？",
+      );
+
+      rerender(
+        <BookmarkConflictDialog
+          isOpen={true}
+          currentChapterIndex={1}
+          remoteChapterIndex={3}
+          currentScrollProgress={0.25}
+        />,
+      );
+      expect(screen.getByTestId("bookmark-conflict-message")).toHaveTextContent(
+        "別の端末で第3話（0%）まで読み進められています（現在は第1話（25%）を表示中）。どちらの位置から読みますか？",
+      );
     });
   });
 
