@@ -14,7 +14,7 @@ import { useBackgroundUpdateCheck } from "./features/cache/hooks/useBackgroundUp
 import { BottomTabBar, type BottomTab } from "./shared/ui/BottomTabBar";
 
 /** アプリ終了時の Push フラッシュ待機上限（ms、Issue #418） */
-export const EXIT_PUSH_FLUSH_TIMEOUT_MS = 0;
+export const EXIT_PUSH_FLUSH_TIMEOUT_MS = 2000;
 
 /**
  * 現在のルート名および探索元からアクティブな下部タブを判定する
@@ -75,7 +75,11 @@ export const AppContent: React.FC<AppContentProps> = ({
   initialShowExitToast = false,
 }) => {
   const router = useRouter();
-  const { appBridge } = useServices();
+  const { appBridge, syncEngine } = useServices();
+  const syncEngineRef = useRef(syncEngine);
+  useEffect(() => {
+    syncEngineRef.current = syncEngine;
+  }, [syncEngine]);
   useBackgroundAutoPull();
   useBackgroundUpdateCheck();
   const isReader = router.route.name === "reader";
@@ -105,6 +109,20 @@ export const AppContent: React.FC<AppContentProps> = ({
         if (now - lastBackPressTimeRef.current <= 2000) {
           clearToastTimer();
           setShowExitToast(false);
+          let timeoutId: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              syncEngineRef.current?.flushDebouncedPush?.().catch(() => {}) ??
+                Promise.resolve(),
+              new Promise<void>((resolve) => {
+                timeoutId = setTimeout(resolve, EXIT_PUSH_FLUSH_TIMEOUT_MS);
+              }),
+            ]);
+          } finally {
+            if (timeoutId !== undefined) {
+              clearTimeout(timeoutId);
+            }
+          }
           await appBridge.exitApp();
         } else {
           lastBackPressTimeRef.current = now;

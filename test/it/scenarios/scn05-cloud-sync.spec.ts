@@ -943,9 +943,9 @@ test.describe("SCN-05 (Issue #342): 画面ロック・復帰時のクラウド�
       readChapterIndexes: [1, 2, 3],
     });
 
-    // 3. 5分未満（60秒）ロック復帰では自動 Pull / ダイアログ表示が起きないこと
+    // 3. 60秒未満（30秒）ロック復帰では自動 Pull / ダイアログ表示が起きないこと
     await triggerVisibilityChange(page, "hidden");
-    await triggerVisibilityChange(page, "visible", 60_000);
+    await triggerVisibilityChange(page, "visible", 30_000);
     await expect(
       page.getByTestId("bookmark-conflict-dialog"),
     ).not.toBeVisible();
