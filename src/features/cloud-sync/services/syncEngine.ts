@@ -478,6 +478,16 @@ export class SyncEngine {
     );
   }
 
+  private isOutOfRangeProvisionalSuperseded(
+    pending: PendingConflictBookmark | undefined,
+    localLastReadMs: number,
+  ): boolean {
+    return (
+      pending?.kind === "out_of_range_provisional" &&
+      localLastReadMs > this.parseTimestamp(pending.lastReadAt)
+    );
+  }
+
   private notifyPullCompleted(result: PullMergeResult): void {
     for (const listener of Array.from(this.pullCompletedListeners)) {
       try {
@@ -817,12 +827,10 @@ export class SyncEngine {
             (remoteNovel.bookmarkChapterIndex === null ||
               isBookmarkChapterInLocal) &&
             this.pendingConflictBookmarks.has(novelId)) ||
-          (this.pendingConflictBookmarks.get(novelId)?.kind ===
-            "out_of_range_provisional" &&
-            localLastRead >
-              this.parseTimestamp(
-                this.pendingConflictBookmarks.get(novelId)!.lastReadAt,
-              ))
+          this.isOutOfRangeProvisionalSuperseded(
+            this.pendingConflictBookmarks.get(novelId),
+            localLastRead,
+          )
         ) {
           // 非アクティブ状態の Pull Stage 1 でローカル最新を正として通常 LWW 精算完了したか、
           // 範囲外暫定保護（out_of_range_provisional）よりローカル読書が進行したため保護を解除 (R1-02)
@@ -1074,9 +1082,10 @@ export class SyncEngine {
           this.parseTimestamp(target.remoteNovel.lastReadAt);
 
         if (
-          pending?.kind === "out_of_range_provisional" &&
-          this.parseTimestamp(reloaded.lastReadAt) >
-            this.parseTimestamp(pending.lastReadAt)
+          this.isOutOfRangeProvisionalSuperseded(
+            pending,
+            this.parseTimestamp(reloaded.lastReadAt),
+          )
         ) {
           // HTTP 待機中にローカル読書が進んだ場合は範囲外暫定保護を解除し、後続 Push の巻き戻しを防止 (R1-02)
           this.pendingConflictBookmarks.delete(target.novelId);
@@ -1352,10 +1361,11 @@ export class SyncEngine {
       this.pendingConflictBookmarks.entries(),
     )) {
       if (
-        pending.kind === "out_of_range_provisional" &&
         localNovels[id] &&
-        this.parseTimestamp(localNovels[id].lastReadAt) >
-          this.parseTimestamp(pending.lastReadAt)
+        this.isOutOfRangeProvisionalSuperseded(
+          pending,
+          this.parseTimestamp(localNovels[id].lastReadAt),
+        )
       ) {
         // 範囲外暫定保護より新しいローカル読書進捗が存在するため暫定保護を解除してローカル最新を Push (R1-02)
         this.pendingConflictBookmarks.delete(id);
