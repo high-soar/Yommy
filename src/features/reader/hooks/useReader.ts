@@ -1277,6 +1277,14 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
       ) {
         const pending = pendingSameChapterConflictRef.current;
         pendingSameChapterConflictRef.current = null;
+        const targetNovelId = pending.novelId;
+        const targetChapterIdx = currentChapterIndexRef.current;
+        if (
+          novelRef.current?.id !== targetNovelId ||
+          pending.remoteChapterIndex !== targetChapterIdx
+        ) {
+          return;
+        }
         const currentProgress = clampProgress(scrollProgressRef.current);
         const remoteProgress = clampProgress(pending.remoteScrollProgress);
         const curPage = Math.max(
@@ -1287,7 +1295,6 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
         const progressDiff = Math.abs(remoteProgress - currentProgress);
 
         if (
-          pending.remoteChapterIndex === currentChapterIndexRef.current &&
           progressDiff + SAME_CHAPTER_CONFLICT_PROGRESS_EPSILON >=
             SAME_CHAPTER_CONFLICT_PROGRESS_THRESHOLD &&
           Math.abs(remPage - curPage) >= SAME_CHAPTER_CONFLICT_MIN_PAGE_DIFF
@@ -1303,10 +1310,8 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
           return;
         }
 
-        syncEngine?.clearPendingConflictBookmark?.(pending.novelId);
+        syncEngine?.clearPendingConflictBookmark?.(targetNovelId);
         if (!hasUserChangedPageRef.current && !hasPendingBookmarkRef.current) {
-          const targetNovelId = pending.novelId;
-          const targetChapterIdx = currentChapterIndexRef.current;
           const nextPage = calculatePageFromProgress(
             remoteProgress,
             validTotal,
@@ -1329,7 +1334,13 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
               });
               const reloaded =
                 await novelRepository.getNovelById(targetNovelId);
-              if (!isMountedRef.current) return;
+              if (
+                !isMountedRef.current ||
+                novelRef.current?.id !== targetNovelId ||
+                currentChapterIndexRef.current !== targetChapterIdx
+              ) {
+                return;
+              }
               if (reloaded) {
                 setNovel(reloaded);
                 novelRef.current = reloaded;
@@ -1462,7 +1473,12 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
         try {
           const latestNovel = await novelRepository.getNovelById(targetNovelId);
           const currentInMemoryNovel = novelRef.current;
-          if (!isMountedRef.current || !latestNovel || !currentInMemoryNovel) {
+          if (
+            !isMountedRef.current ||
+            !latestNovel ||
+            !currentInMemoryNovel ||
+            currentInMemoryNovel.id !== targetNovelId
+          ) {
             return;
           }
 
@@ -1485,11 +1501,18 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
           }
 
           const prevLastReadAt = currentInMemoryNovel.lastReadAt;
+          const nextLastReadAt = latestNovel.lastReadAt ?? null;
+          const isSelfGeneratedReadAt =
+            nextLastReadAt !== null &&
+            selfGeneratedReadAtSetRef.current.has(nextLastReadAt);
           novelRef.current = latestNovel;
           setNovel(latestNovel);
-          sessionBaselineLastReadAtRef.current = latestNovel.lastReadAt ?? null;
+          if (!isSelfGeneratedReadAt) {
+            sessionBaselineLastReadAtRef.current = nextLastReadAt;
+          }
 
           if (
+            !isSelfGeneratedReadAt &&
             latestNovel.bookmarkChapterIndex ===
               currentChapterIndexRef.current &&
             latestNovel.lastReadAt !== prevLastReadAt &&
@@ -2052,6 +2075,12 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
 
         if (ok) {
           const refreshed = await novelRepository.getNovelById(currentNovel.id);
+          if (
+            !isMountedRef.current ||
+            novelRef.current?.id !== currentNovel.id
+          ) {
+            return true;
+          }
           if (refreshed) {
             setNovel(refreshed);
             novelRef.current = refreshed;
