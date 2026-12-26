@@ -2,8 +2,8 @@
 type: spec-feature
 title: "設定画面仕様書（SCR-05: Settings）"
 description: 小説リーダーの組版設定（縦書き/横書き、ページ送りモード、4カラーテーマ、文字サイズ、行間、フォント種別、画面余白、ハードウェア音量キー送り）の一括カスタマイズ・永続化、ルビ・傍点を含むサンプル文章プレビュー、Google Drive クラウド同期連携、ストレージ・本文キャッシュ管理、および下部タブ・OSバックキー連携を提供する設定画面（SCR-05）の正本仕様。
-status: "Approved"
-updated: "2026-12-13"
+status: "Review (#418)"
+updated: "2026-12-26"
 tags:
   [
     settings,
@@ -39,8 +39,10 @@ tags:
     release-automation,
     ho-40,
     ho-43,
+    ho-44,
   ]
 related_specs:
+  - docs/specs/changes/issue-418-cloud-sync-conflict-and-timing.md
   - docs/specs/changes/archive/issue-395-background-update-check-queue.md
   - docs/specs/changes/archive/issue-371-version-release-automation.md
   - docs/specs/changes/archive/issue-344-priority-cache-scheduler.md
@@ -454,8 +456,8 @@ export interface UseCloudSyncResult {
    - `isSyncing = true` を設定し、`syncEngine.sync()`（Pull → マージ → Push）を実行する。
    - 完了時に `cloud_sync_last_synced_at` を現在時刻で `app_settings` へ更新し、`isSyncing = false` とする。
    - 失敗時は直前の状態を維持し、`error` をセットして画面上に通知する。
-5. **自動 Pull 完了購読による最終同期日時の自動最新化（`subscribePullCompleted`、`R1-23`）**:
-   - `syncEngine?.subscribePullCompleted` を購読し、バックグラウンド自動 Pull 等により `result.pulled === true` で完了した際、`appSettingsRepository.getCloudSyncLastSyncedAt()`（未定義時は `appSettingsRepository.getSetting("cloud_sync_last_synced_at")` フォールバック）から最新の `lastSyncedAt` を再取得して State を自動更新する。
+5. **自動 Pull 完了購読による最終同期日時の自動最新化（`subscribePullCompleted`、`R1-23` / `v1.5` Issue #418）**:
+   - `syncEngine?.subscribePullCompleted` を購読し、2 段階 Pull の Stage 1 / Stage 2 完了および双方向 Push によるローカル反映完了（`result.pulled === true`）のたびに、`appSettingsRepository.getCloudSyncLastSyncedAt()`（未定義時は `appSettingsRepository.getSetting("cloud_sync_last_synced_at")` フォールバック）から最新の `lastSyncedAt` を再取得して State を自動更新する。
 
 ### 4.4 `useStorageCache` フック契約・キャッシュ整理パイプライン（v0.5 新設: Issue #170）
 
