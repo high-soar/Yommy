@@ -3081,12 +3081,13 @@ describe("syncEngine", () => {
       await engine.pushCurrentState();
       const pushed2 = validateSyncState((await bridge.pullFile())!);
       const merged2 = pushed2.novels["kakuyomu:16817330658027210412"];
-      expect(merged2.bookmarkChapterIndex).toBe(1);
+      // 双方向 Push (Issue #418): ケース1のリモート第3話がローカル DB に反映済みのため、null しおり受信時は第3話が維持される
+      expect(merged2.bookmarkChapterIndex).toBe(3);
       expect(merged2.lastReadAt).toBe("2026-10-26T00:00:00.000Z");
 
       // ケース3: ローカルの方が lastReadAt / updatedAt ともに新しい（またはリモート lastReadAt が null）場合、ローカルの値を維持すること
       await db.execute(
-        "UPDATE novels SET last_read_at = NULL, updated_at = '2026-10-30T00:00:00.000Z', is_favorite = 0 WHERE id = ?;",
+        "UPDATE novels SET bookmark_chapter_index = 1, last_read_at = NULL, updated_at = '2026-10-30T00:00:00.000Z', is_favorite = 0 WHERE id = ?;",
         ["kakuyomu:16817330658027210412"],
       );
       const remoteStateOlder: YommySyncState = {
@@ -4208,6 +4209,11 @@ describe("syncEngine", () => {
       expect(pushed3.novels[novelId].bookmarkChapterIndex).toBe(3);
       expect(pushed3.novels[novelId].bookmarkScrollProgress).toBe(0.0);
 
+      // ケース3で双方向 Push によりローカルが第3話へ更新されているため、同一話数フォールバック検証前にローカルを第2話(0.65)へ戻す
+      await novelRepo.updateBookmark(novelId, 2, 0.65);
+      await novelRepo.updateSyncMetadata?.(novelId, {
+        lastReadAt: "2026-10-25T10:00:00.000Z",
+      });
       await bridge.pushFile(
         JSON.stringify({
           ...pushed1,
@@ -4684,6 +4690,11 @@ describe("syncEngine", () => {
       expect(pushed.novels[novelId].bookmarkScrollProgress).toBe(0.98);
 
       // 2. 旧形式 (bookmarkScrollProgress === undefined) かつ最終話: 自動進行せず 0.0 フォールバック
+      // 双方向 Push (Issue #418) でケース1の (oldTotal, 0.98) がローカル DB へ反映済みのため、別話未読状態へリセットしてから検証する
+      await novelRepo.updateBookmark(novelId, 1, 0.0);
+      await novelRepo.updateSyncMetadata?.(novelId, {
+        lastReadAt: tOld,
+      });
       await bridge.pushFile(
         JSON.stringify({
           version: 1,
@@ -4703,6 +4714,9 @@ describe("syncEngine", () => {
       expect(pushed.novels[novelId].bookmarkScrollProgress).toBe(0.0);
 
       // 3. 勝者の totalChapters === 0: 自動進行しない
+      await novelRepo.updateSyncMetadata?.(novelId, {
+        lastReadAt: tOld,
+      });
       await bridge.pushFile(
         JSON.stringify({
           version: 1,
@@ -4724,6 +4738,9 @@ describe("syncEngine", () => {
       expect(pushed.novels[novelId].bookmarkScrollProgress).toBe(1.0);
 
       // 4. 双方とも同じ totalChapters (totalInFixture) で末尾到達: 自動進行しない
+      await novelRepo.updateSyncMetadata?.(novelId, {
+        lastReadAt: tOld,
+      });
       await bridge.pushFile(
         JSON.stringify({
           version: 1,
