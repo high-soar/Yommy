@@ -2,7 +2,12 @@ import { render, screen, waitFor, act } from "@testing-library/react";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { composeStories } from "@storybook/react";
 import * as stories from "./App.stories";
-import { App, AppContent, getActiveTab } from "./App";
+import {
+  App,
+  AppContent,
+  EXIT_PUSH_FLUSH_TIMEOUT_MS,
+  getActiveTab,
+} from "./App";
 import { MockAppBridge } from "./bridges/app/mockAppBridge";
 import { resetTestDb } from "./storage/adapter/inMemoryDb";
 import { ServiceProvider } from "./app/ServiceProvider";
@@ -835,6 +840,99 @@ describe("App コンポーネント", () => {
       });
       expect(mockAppBridge.exitAppCalled).toBe(true);
       expect(screen.queryByTestId("exit-app-toast")).not.toBeInTheDocument();
+    });
+
+    it("本棚画面 (SCR-01) の2回バックキー終了時、flushDebouncedPush を待機し 2000ms タイムアウト保護で必ず exitApp すること (AC-BS-12, TR-13, Issue #418)", async () => {
+      expect(EXIT_PUSH_FLUSH_TIMEOUT_MS).toBe(2000);
+      vi.useFakeTimers();
+      try {
+        const { bookshelfSpy } = spyAllAppChildren();
+        const mockAppBridge = new MockAppBridge();
+        const order: string[] = [];
+        let releaseFlush!: () => void;
+        const mockSyncEngine = {
+          pullAndMerge: vi
+            .fn()
+            .mockResolvedValue({ pulled: false, mergedNovels: 0 }),
+          getLastPullCompletedAt: vi.fn(() => Date.now()),
+          subscribePullCompleted: vi.fn(() => () => {}),
+          flushDebouncedPush: vi.fn(
+            () =>
+              new Promise<void>((resolve) => {
+                order.push("flush:start");
+                releaseFlush = () => {
+                  order.push("flush:done");
+                  resolve();
+                };
+              }),
+          ),
+        };
+        const origExitApp = mockAppBridge.exitApp.bind(mockAppBridge);
+        vi.spyOn(mockAppBridge, "exitApp").mockImplementation(async () => {
+          order.push("exitApp");
+          return origExitApp();
+        });
+
+        render(
+          <ServiceProvider
+            services={{
+              appBridge: mockAppBridge,
+              syncEngine: mockSyncEngine as unknown as NonNullable<
+                React.ComponentProps<typeof ServiceProvider>["services"]
+              >["syncEngine"],
+            }}
+          >
+            <RouterProvider initialPath="/">
+              <AppContent />
+            </RouterProvider>
+          </ServiceProvider>,
+        );
+
+        await vi.waitFor(() => {
+          expect(window.__yommyServices?.isReady).toBe(true);
+          expect(bookshelfSpy).toHaveBeenCalled();
+        });
+
+        // Case A: flushDebouncedPush がタイムアウト内に完了 → 完了後に exitApp
+        await act(async () => {
+          await mockAppBridge.triggerBackButton();
+        });
+        let exitPromise!: Promise<void>;
+        await act(async () => {
+          exitPromise = mockAppBridge.triggerBackButton();
+          await Promise.resolve();
+        });
+        expect(mockSyncEngine.flushDebouncedPush).toHaveBeenCalledTimes(1);
+        expect(mockAppBridge.exitAppCalled).toBe(false);
+
+        await act(async () => {
+          releaseFlush();
+          await exitPromise;
+        });
+        expect(order).toEqual(["flush:start", "flush:done", "exitApp"]);
+
+        // Case B: flushDebouncedPush がハングしても 2000ms で exitApp が呼ばれること
+        mockAppBridge.exitAppCalled = false;
+        mockSyncEngine.flushDebouncedPush.mockImplementationOnce(
+          () => new Promise<void>(() => {}),
+        );
+        await act(async () => {
+          await mockAppBridge.triggerBackButton();
+        });
+        let hangExitPromise!: Promise<void>;
+        await act(async () => {
+          hangExitPromise = mockAppBridge.triggerBackButton();
+          await Promise.resolve();
+        });
+        expect(mockAppBridge.exitAppCalled).toBe(false);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(EXIT_PUSH_FLUSH_TIMEOUT_MS);
+          await hangExitPromise;
+        });
+        expect(mockAppBridge.exitAppCalled).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("本棚画面 (SCR-01) で2秒以上経過後に再度戻るボタンを押下した場合は exitApp は呼ばれず再度トーストが表示されること (TR-13)", async () => {

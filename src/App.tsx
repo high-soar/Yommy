@@ -13,6 +13,9 @@ import { useBackgroundAutoPull } from "./features/cloud-sync/hooks/useBackground
 import { useBackgroundUpdateCheck } from "./features/cache/hooks/useBackgroundUpdateCheck";
 import { BottomTabBar, type BottomTab } from "./shared/ui/BottomTabBar";
 
+/** アプリ終了時の Push フラッシュ待機上限（ms、Issue #418） */
+export const EXIT_PUSH_FLUSH_TIMEOUT_MS = 0;
+
 /**
  * 現在のルート名および探索元からアクティブな下部タブを判定する
  */

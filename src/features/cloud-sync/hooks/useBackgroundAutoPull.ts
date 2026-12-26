@@ -1,8 +1,11 @@
 import { useEffect, useRef } from "react";
 import { useServices } from "../../../app/ServiceProvider";
 
-/** バックグラウンド休止後の自動 Pull を発動する最小経過時間（5分 = 300,000ms） */
-export const BACKGROUND_SYNC_THRESHOLD_MS = 5 * 60 * 1000;
+/** フォアグラウンド復帰時の自動 Pull クールダウン間隔（60秒、Issue #418） */
+export const AUTO_PULL_COOLDOWN_MS = 5 * 60 * 1000;
+
+/** 後方互換エイリアス（旧 5 分定数を参照するテスト/呼び出し元の段階的移行用） */
+export const BACKGROUND_SYNC_THRESHOLD_MS = AUTO_PULL_COOLDOWN_MS;
 
 /**
  * 全画面共通のバックグラウンド（画面ロック）復帰時自動 Pull フック。
