@@ -58,7 +58,7 @@ export interface CacheScheduler {
     novelIds: string[],
     options?: { force?: boolean },
   ): Promise<void>;
-  /** 作品詳細（SCR-02）からの単体目次更新を high 優先度（0ms 割り込み）で実行し、取得した目次または削除/中断時 null を返す */
+  /** 作品詳細（SCR-02）単体目次更新およびリーダー（SCR-03）競合移動時の目次補完を high 優先度（0ms 割り込み）で実行し、取得した目次または削除/中断時 null を返す */
   refreshNovelIndex(
     novelId: string,
     options?: { signal?: AbortSignal },

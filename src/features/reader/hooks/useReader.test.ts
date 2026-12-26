@@ -11492,10 +11492,7 @@ describe("useReader", () => {
         const t1 = new Date(Date.now() - 60_000).toISOString();
         await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
 
-        let notifySettingsCalled!: () => void;
-        const settingsCalled = new Promise<void>((r) => {
-          notifySettingsCalled = r;
-        });
+        let isSettingsCalled = false;
         let releaseSettings!: () => void;
         const settingsGate = new Promise<void>((r) => {
           releaseSettings = r;
@@ -11504,7 +11501,7 @@ describe("useReader", () => {
           settingsRepo.getReaderSettings.bind(settingsRepo);
         vi.spyOn(settingsRepo, "getReaderSettings").mockImplementationOnce(
           async () => {
-            notifySettingsCalled();
+            isSettingsCalled = true;
             await settingsGate;
             return origGetSettings();
           },
@@ -11524,7 +11521,7 @@ describe("useReader", () => {
           },
         );
 
-        await settingsCalled;
+        await waitFor(() => expect(isSettingsCalled).toBe(true));
         // 初期化確定前に null / T0 / T1 が複数回着信 -> 最新 T1 を保持しつつ conflict 返却・ダイアログ未表示
         act(() => {
           expect(
@@ -11609,10 +11606,7 @@ describe("useReader", () => {
         const t3 = new Date(Date.now() - 30_000).toISOString();
         await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
 
-        let notifySettingsCalled!: () => void;
-        const settingsCalled = new Promise<void>((r) => {
-          notifySettingsCalled = r;
-        });
+        let isSettingsCalled = false;
         let releaseSettings!: () => void;
         const settingsGate = new Promise<void>((r) => {
           releaseSettings = r;
@@ -11621,7 +11615,7 @@ describe("useReader", () => {
           settingsRepo.getReaderSettings.bind(settingsRepo);
         vi.spyOn(settingsRepo, "getReaderSettings").mockImplementationOnce(
           async () => {
-            notifySettingsCalled();
+            isSettingsCalled = true;
             await settingsGate;
             return origGetSettings();
           },
@@ -11640,7 +11634,7 @@ describe("useReader", () => {
           },
         );
 
-        await settingsCalled;
+        await waitFor(() => expect(isSettingsCalled).toBe(true));
         act(() => {
           expect(
             mock.getActiveHandler()?.evaluateRemoteBookmark({
@@ -11700,10 +11694,7 @@ describe("useReader", () => {
         const t2 = new Date(Date.now() - 30_000).toISOString();
         await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
 
-        let notifySettingsCalled!: () => void;
-        const settingsCalled = new Promise<void>((r) => {
-          notifySettingsCalled = r;
-        });
+        let isSettingsCalled = false;
         let releaseSettings!: () => void;
         const settingsGate = new Promise<void>((r) => {
           releaseSettings = r;
@@ -11712,7 +11703,7 @@ describe("useReader", () => {
           settingsRepo.getReaderSettings.bind(settingsRepo);
         vi.spyOn(settingsRepo, "getReaderSettings").mockImplementationOnce(
           async () => {
-            notifySettingsCalled();
+            isSettingsCalled = true;
             await settingsGate;
             return origGetSettings();
           },
@@ -11750,7 +11741,7 @@ describe("useReader", () => {
           },
         );
 
-        await settingsCalled;
+        await waitFor(() => expect(isSettingsCalled).toBe(true));
         act(() => {
           expect(
             mock.getActiveHandler()?.evaluateRemoteBookmark({
@@ -11781,7 +11772,6 @@ describe("useReader", () => {
       }
 
       // 4) 初期設定が paged モードのとき、設定確定前に着信した同一話 >=20% 候補は pendingSameChapterConflictRef へ保留され setTotalPages 後に再評価されること
-      //    および別 novelId のバッファ候補は破棄しつつ clearPendingConflictBookmark を呼ぶこと
       {
         const db = await resetTestDb();
         const novelRepo = new SqlNovelRepository(db);
@@ -11797,10 +11787,7 @@ describe("useReader", () => {
         const t2 = new Date(Date.now() - 30_000).toISOString();
         await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
 
-        let notifySettingsCalled!: () => void;
-        const settingsCalled = new Promise<void>((r) => {
-          notifySettingsCalled = r;
-        });
+        let isSettingsCalled = false;
         let releaseSettings!: () => void;
         const settingsGate = new Promise<void>((r) => {
           releaseSettings = r;
@@ -11809,7 +11796,7 @@ describe("useReader", () => {
           settingsRepo.getReaderSettings.bind(settingsRepo);
         vi.spyOn(settingsRepo, "getReaderSettings").mockImplementationOnce(
           async () => {
-            notifySettingsCalled();
+            isSettingsCalled = true;
             await settingsGate;
             return origGetSettings();
           },
@@ -11828,7 +11815,7 @@ describe("useReader", () => {
           },
         );
 
-        await settingsCalled;
+        await waitFor(() => expect(isSettingsCalled).toBe(true));
         act(() => {
           expect(
             mock.getActiveHandler()?.evaluateRemoteBookmark({
@@ -11923,24 +11910,50 @@ describe("useReader", () => {
             remoteScrollProgress: 0.6,
           }),
         );
+        unmount();
+      }
 
-        // 縦書きへ戻して再度保留状態を作り、changePagingMode("scroll") でも即再評価されること
-        await act(async () => {
-          await result.current.resolveBookmarkConflict("keep");
-          await result.current.toggleWritingMode();
+      // 1b) changePagingMode("scroll") で実効 scroll へ切替時も pendingSameChapterConflictRef が即再評価され競合ダイアログが開くこと
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 3,
+          cachedCount: 3,
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: 0.1,
         });
-        const t3 = new Date(Date.now() - 10_000).toISOString();
+        const t1 = new Date(Date.now() - 120_000).toISOString();
+        const t2 = new Date(Date.now() - 30_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+        const mock = createSyncEngineMock();
+
+        const { result, unmount } = renderHook(
+          () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
+          {
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              syncEngine: mock.syncEngine,
+            }),
+          },
+        );
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+
         act(() => {
           expect(
             mock.getActiveHandler()?.evaluateRemoteBookmark({
               novelId: seeded.id,
               remoteChapterIndex: 1,
               remoteScrollProgress: 0.8,
-              remoteLastReadAt: t3,
+              remoteLastReadAt: t2,
               remoteTotalChapters: 3,
               localChapterIndex: 1,
               localScrollProgress: 0.1,
-              localLastReadAt: t2,
+              localLastReadAt: t1,
             }),
           ).toBe("conflict");
         });
