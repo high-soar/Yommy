@@ -2,8 +2,8 @@
 type: spec-architecture
 title: 3層アーキテクチャと共通インターフェース契約（App 全体正本）
 description: Http/Bridge、Parser、Storage、Viewer/UIの3層分離構造、ディレクトリ規約、およびTypeScript基底インターフェース契約の正本。
-status: "Approved"
-updated: "2026-12-13"
+status: "Review (#418)"
+updated: "2026-12-26"
 tags:
   - architecture
   - parser
@@ -66,7 +66,9 @@ tags:
   - update-check
   - background-update
   - ho-43
+  - ho-44
 related_specs:
+  - docs/specs/changes/issue-418-cloud-sync-conflict-and-timing.md
   - docs/specs/changes/archive/issue-395-background-update-check-queue.md
   - docs/specs/changes/archive/issue-375-bookmark-advance-on-update.md
   - docs/specs/changes/archive/issue-371-version-release-automation.md
@@ -304,7 +306,7 @@ Yommy/
     │   │       └── cacheScheduler.ts  # 0ms割り込み・1.5s共有レート制限・download_queue同期・作品更新確認・自動再開スケジューラ実装
     │   └── cloud-sync/                # クラウド同期（Google Drive appDataFolder・SyncEngine）（Issue #120, #342）
     │       ├── types.ts               # YommySyncState, SyncNovelData 等の同期データ型定義
-    │       ├── hooks/                 # useBackgroundAutoPull.ts（全画面 5分復帰自動 Pull フック）
+    │       ├── hooks/                 # useBackgroundAutoPull.ts（アプリルート統一自動 Pull：起動時1回・visible 60秒クールダウン・hidden時Pushフラッシュ）
     │       └── services/
     │           └── syncEngine.ts      # スキーマ検証・競合マージ・デバウンス同期エンジン・完了購読
     ├── parsers/                       # 【1. Parser Layer（スクレイピング・DOM解析層）】
@@ -761,8 +763,9 @@ export interface SettingsRepository {
 }
 ```
 
-- **しおり末尾判定共通定数（`src/shared/constants/bookmark.ts`、`v1.3` Issue #375）**:
+- **しおり末尾判定・競合閾値共通定数（`src/shared/constants/bookmark.ts`、`v1.3` Issue #375 / `v1.5` Issue #418）**:
   - Storage 層（`SqlNovelRepository.upsertNovelWithToc`）・Reader 層（`ReaderView` / `useReader`）・Cloud Sync 層（`SyncEngine`）で末尾到達判定基準を一本化するため、`BOOKMARK_END_PROGRESS_THRESHOLD = 0.99`、`SCROLL_END_SNAP_TOLERANCE_PX = 5`、および `isBookmarkAtEnd(progress: number): boolean` を共有する。
+  - さらに同一話内しおり進捗競合の判定基準を一本化するため、`SAME_CHAPTER_CONFLICT_PROGRESS_THRESHOLD = 0.2`、`SAME_CHAPTER_CONFLICT_PROGRESS_EPSILON = 1e-9`、および `SAME_CHAPTER_CONFLICT_MIN_PAGE_DIFF = 2` を共有する。
   - `NovelRepository.upsertNovelWithToc` は更新前が「当時最終話の末尾到達（`isBookmarkAtEnd(existing.bookmarkScrollProgress)`）」かつ `remote_chapter_id` 基準で直後に新着話が追加された場合、同一トランザクション内で `bookmark_chapter_index` を直後の新着話先頭（`bookmark_scroll_progress = 0`）へ自動進行させ、`novels.last_read_at`・`novels.updated_at` および移動先 `chapters.is_read = 0` を保持する。
 
 ### 3.5 Application Router 契約（`src/app/router.tsx`）
@@ -1033,6 +1036,11 @@ export interface CacheScheduler {
   ): () => void;
   /** DOMインポート等の外部保存後にキュー・進捗を再同期 */
   syncNovelProgress(novelId: string): Promise<void>;
+  /** バックグラウンド同期の目次補完等、共有1.5秒レート制限・'update'同等優先度で単発タスクを実行する（キャンセル/破棄時は null、v1.5 Issue #418） */
+  runRateLimitedTask<T>(
+    fn: (signal: AbortSignal) => Promise<T>,
+    options?: { novelId?: string },
+  ): Promise<T | null>;
   /** ServiceProvider アンマウント時に全メモリタイマー・コントローラ・リスナーを破棄 */
   dispose(): void;
 }
@@ -1110,8 +1118,13 @@ export interface CloudSyncBridge {
   - 既読状態のマージ: 両端末の既読エピソード ID の和集合（Union）を採用する。
 - **自動同期トリガーと排他・デバウンス制御**:
   - 未連携時のガード: `cloudSyncBridge.getAuthState()` が `connected` 状態でない場合、`pullAndMerge()` および `pushCurrentState()` は通信を行わず即座に安全にリターンする（R1-14）。
-  - 自動 Pull と保留変更の自動 Push（`hasUnsyncedChanges`、`R1-23`）: アプリ起動時（`useBookshelf` 初回マウント）、および全画面共通のバックグラウンド復帰時（`useBackgroundAutoPull` により `AppContent` ルートで監視、休止から 5 分 `300,000ms` 以上経過、`v1.1` Issue #342 にて本棚限定から全画面へ拡張）に `pullAndMerge()` を自動実行する。`SyncEngine` は `scheduleDebouncedPush()` で `hasUnsyncedChanges = true` を記録（`cancelDebouncedPush()`・未連携時・`pushFile` 成功時に `false` クリア）しており、`pullAndMerge()` で `doPullAndMerge()` を完了した後に `hasUnsyncedChanges === true` が残っている場合は進行中デバウンスを解除して `pushCurrentState()` を即時実行する（送信失敗時は例外を送出せず `hasUnsyncedChanges = true` を保持して次回再送に備える）。
-  - Pull 完了購読通知（`SyncEngine.subscribePullCompleted`、`v1.1` Issue #342 / `R1-23`）: `pullAndMerge()` 完了時に `{ pulled, mergedNovels }` を購読リスナーへ通知し、現在表示中の画面フック（`useBookshelf` サイレント再取得、`useNovelDetail` しおり・既読表示サイレント自動更新、`useReader` しおり話数競合検知、`useCloudSync` 最終同期日時再取得、`useStorageCache` ストレージ容量サイレント再集計）へ安全に伝播する。
+  - **2 段階 `pullAndMerge()` と双方向 Push（`v1.5` Issue #418）**:
+    - Stage 1（排他ロック `runExclusive` 内・外部 HTTP 通信 0 回）で Tombstone 伝播・`isFavorite`/`updatedAt` LWW・既知 `readChapterIds` 和集合・範囲内しおり反映および `activeReaderHandler`（`registerActiveReaderHandler`）競合判定を即時実行し、`lastPullCompletedAt` / `cloud_sync_last_synced_at` を更新して `notifyPullCompleted({ pulled: true, mergedNovels })` を先行発火する。
+    - Stage 2（長期 Drive ロック外・`cacheScheduler.runRateLimitedTask` 経由）で新規作品および差分目次補完対象作品の `parseNovelUrl` → `fetchFullNovelIndex` を実行し、取得前後に短い `runExclusive` で Tombstone と最新 DB を再検証して反映完了時に再度 `notifyPullCompleted` を発火する。
+    - `doPushCurrentState()` も取得した `remoteState` の `novels` に対し Stage 1 ローカル反映・`lastPullCompletedAt` 更新・`notifyPullCompleted` 発火および `pushFile()` 後の Stage 2 遅延補完を実行する。
+    - `registerActiveReaderHandler` の `evaluateRemoteBookmark(candidate)` が `"conflict"` を返した場合、ローカル DB のしおり（`bookmarkChapterIndex` / `bookmarkScrollProgress` / `lastReadAt`）を上書きせず `pendingConflictBookmarks` にリモートしおりを保持し、ユーザー選択または解除まで Push マージ（`buildMergedSyncNovels`）でのリモートしおり上書きを防止する。
+  - 自動 Pull と保留変更の自動 Push（`hasUnsyncedChanges`、`R1-23` / `v1.5` Issue #418）: `useBackgroundAutoPull` をアプリルート（`AppContent`）へ一本化し、アプリ起動時（`isReady === true` で 1 回）および `visibilitychange -> "visible"` 復帰時（`lastPullCompletedAt === null` または `Date.now() - lastPullCompletedAt >= AUTO_PULL_COOLDOWN_MS`［60 秒］、後方互換エイリアス `BACKGROUND_SYNC_THRESHOLD_MS`）に `pullAndMerge()` を自動実行する（`useBookshelf` マウントごとの重複 Pull は廃止）。`SyncEngine` は `scheduleDebouncedPush()` で `hasUnsyncedChanges = true` を記録しており、`pullAndMerge()` 完了後に残存していれば即時 Push を実行する。また `visibilitychange -> "hidden"` 時および `App.tsx` の `TR-13` 終了時（最大 `2000ms` タイムアウト保護）に `flushDebouncedPush()`（`debounceTimer !== null || hasUnsyncedChanges` 時にフラッシュ）を呼び出す。
+  - Pull 完了購読通知（`SyncEngine.subscribePullCompleted`、`v1.1` Issue #342 / `R1-23` / `v1.5` Issue #418）: Stage 1 / Stage 2 および双方向 Push によるローカル反映完了時に `{ pulled, mergedNovels }` を購読リスナーへ通知し、現在表示中の画面フック（`useBookshelf`、`useNovelDetail`、`useReader`、`useCloudSync`、`useStorageCache`）へ安全に伝播する。
   - 自動 Push: 本棚作品追加・削除、お気に入り（★）登録・解除（`SCR-01` / `SCR-02` での `toggleFavorite`）、およびリーダー話数遷移・既読更新・しおり進捗保存時に 2〜3秒（2500ms）デバウンス付き非同期実行（`syncEngine.notifyChanged()`）。なおリーダー未操作離脱時の `flushBookmark()` スキップ時は `notifyChanged()` を発火しない（`v1.1` Issue #342）。
   - 多重並行実行防止（排他制御・Single-flight）: `SyncEngine` 内部に排他制御機構（`isSyncing` フラグおよび FIFO キュー排他制御）を導入し、`pullAndMerge`、`pushCurrentState`、`sync` が同時に重なって実行されないよう安全にガードする。`sync()` が実行中に重複して呼び出された場合、実行中の Promise を再利用して単一実行に合流（Single-flight）させる。`scheduleDebouncedPush()` では生成した Promise に内部で `.catch(() => {})` を登録し、未処理例外（`UnhandledPromiseRejection`）を防止するとともに、`cancelDebouncedPush()` 実行時には保留中の Promise ハンドラーを漏れなく `resolve()` して呼び出し元のハングを防止する（R2-09）。
 
@@ -1293,7 +1306,7 @@ export interface WebViewDomBridge {
 
 ## 4. テスト環境での DI（依存性注入）と決定論的初期化
 
-- `src/app/ServiceProvider.tsx` を介して `HttpClientBridge`、`AppBridge`、`CloudSyncBridge`、`VolumeKeyBridge`、`WebViewDomBridge`、各 `Repository`（および基底の `DatabaseAdapter`）、`fetchFullNovelIndex`、およびアプリ共有 `cacheScheduler?: CacheScheduler`（`fallbackDefaultsRef` 同等の `useRef` による再レンダリング時参照安定化 `R1-24`・生成時に `fetchFullNovelIndex` 注入・プロバイダアンマウント時 `dispose()` 解放）を React Context 経由で提供する。
+- `src/app/ServiceProvider.tsx` を介して `HttpClientBridge`、`AppBridge`、`CloudSyncBridge`、`VolumeKeyBridge`、`WebViewDomBridge`、各 `Repository`（および基底の `DatabaseAdapter`）、`fetchFullNovelIndex`、アプリ共有 `cacheScheduler?: CacheScheduler`（`fallbackDefaultsRef` 同等の `useRef` による再レンダリング時参照安定化 `R1-24`・生成時に `fetchFullNovelIndex` 注入・プロバイダアンマウント時 `dispose()` 解放）、および `cacheScheduler` を注入済みの `syncEngine`（`cacheScheduler` を先に初期化して `new SyncEngine({ ..., cacheScheduler })` へ注入、`v1.5` Issue #418）を React Context 経由で提供する。
 - **Android / iOS ネイティブ実行時**: `Capacitor.isNativePlatform()` によりネイティブ環境を自動検知し、`CapacitorHttpClient`、`CapacitorAppBridge`、`CapacitorCloudSyncBridge`、`CapacitorVolumeKeyBridge`、`CapacitorWebViewDomBridge`、および `createDefaultNativeSqliteAdapter`（`CapacitorSqliteAdapter` ＋ `src/storage/schema.ts` の DDL 初期化）を注入する。
 - **Web ブラウザ / Dev 実行時**: `createInMemoryDb`（`sql.js`）および `localStorage` への Base64 バイナリバックアップ（`yommy_sqlite_db_backup`）によるハイブリッド永続化を提供し、`createDefaultMockHttpClient`、`MockAppBridge`、`MockCloudSyncBridge`、`MockVolumeKeyBridge`、および `MockWebViewDomBridge` を使用する。既存 DB バイナリからの復元時にも `initializeDatabaseSchema` によるスキーママイグレーションを確実に実行する。
 - **UT（Vitest）/ Storybook / Playwright IT 実行時**: `MockHttpClient` ＋ `MockAppBridge` ＋ `MockCloudSyncBridge` ＋ `MockVolumeKeyBridge` ＋ `MockWebViewDomBridge` ＋ `InMemoryDatabaseAdapter` を注入し、各テストの開始前に `resetTestDb()` を呼び出して 100% 決定論的な状態で検証する。
@@ -1356,7 +1369,7 @@ Android Debug APK の継続的な検証と上書きインストール（`INSTALL
 | **`AC-AB-03`** | 目次画面からの階層復帰     | `SCR-02` でバックボタン押下時、本棚画面（`SCR-01`）へ復帰すること（`TR-07`）。                                                                                                                                                                                         | `SYS-REQ-01, 16` | `src/App.test.tsx` / `SCN-01`           |
 | **`AC-AB-04`** | 設定画面からの直前復帰     | `SCR-05` でバックボタン押下時、直前に開いていた画面へ正確に復帰すること（`TR-12`）。                                                                                                                                                                                   |   `SYS-REQ-16`   | `src/App.test.tsx` / `SCN-01`           |
 | **`AC-AB-05`** | 本棚での終了確認トースト   | `SCR-01`（`/`）でバックボタン 1 回目押下時、アプリは終了せず「もう一度バックボタンを押すと終了します」のトーストが表示され、2秒後に自動消滅すること（`TR-13`）。                                                                                                       |   `SYS-REQ-16`   | `src/App.test.tsx` / `SCN-01`           |
-| **`AC-AB-06`** | 本棚での二重押下アプリ終了 | `SCR-01`（`/`）でトースト表示中（2秒以内）に再度バックボタンを押下したとき、`appBridge.exitApp()` が呼び出されること（`TR-13`）。                                                                                                                                      |   `SYS-REQ-16`   | `src/App.test.tsx` / `SCN-01`           |
+| **`AC-AB-06`** | 本棚での二重押下アプリ終了 | `SCR-01`（`/`）でトースト表示中（2秒以内）に再度バックボタンを押下したとき、最大 `2000ms` タイムアウト保護付きで `syncEngine.flushDebouncedPush()` を待機した後に `appBridge.exitApp()` が呼び出されること（`TR-13`、`v1.5` Issue #418）。                             | `SYS-REQ-06, 16` | `src/App.test.tsx` / `SCN-05`           |
 
 ### 6.3 Android ビルド・署名・バージョン管理（`AC-APK-xx`）
 

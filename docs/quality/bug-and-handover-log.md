@@ -3,9 +3,10 @@ type: quality-log
 title: 品質記録・バグ記録票 ＆ 申し送り管理シート（Bug & Handover Log）
 description: 製品コードと支援成果物を分離したバグ記録（原因5分類 L/S/D/B/A）および後続タスクへの申し送り事項（HO-xx）を追跡する正本シート。
 status: "Approved"
-updated: "2026-12-13"
+updated: "2026-12-26"
 tags: [quality, bug-log, handover, dre, kaizen]
 related_specs:
+  - docs/specs/changes/issue-418-cloud-sync-conflict-and-timing.md
   - docs/quality/archive/v1.4-reader-seekbar-and-background-update-queue-log.md
   - docs/quality/reports/v1.4-reader-seekbar-and-background-update-queue.md
   - docs/specs/changes/archive/issue-395-background-update-check-queue.md
@@ -142,11 +143,11 @@ related_tests: []
 > - Milestone `v1.3` で解決済みの申し送り（`HO-40`, `HO-41`）: [docs/quality/archive/v1.3-release-automation-and-bookmark-advance-log.md](archive/v1.3-release-automation-and-bookmark-advance-log.md)
 > - Milestone `v1.4` で解決済みの申し送り（`HO-42`, `HO-43`）: [docs/quality/archive/v1.4-reader-seekbar-and-background-update-queue-log.md](archive/v1.4-reader-seekbar-and-background-update-queue-log.md)
 
-現在、未解決（`Open`）の申し送り事項は **0 件** です（すべての既存 `HO-xx` は上記アーカイブにて完了精算済み）。
+現在、未解決（`Open`）の申し送り事項は **1 件** です（`HO-44`）。
 
-| ID  | 起票元 Issue / PR | 申し送り事項の内容                       | 解決先（対象 Issue / 成果物） | 完了ゲート | 状態 (`Open` / `Resolved`) |
-| :-: | :---------------: | :--------------------------------------- | :---------------------------- | :--------: | :------------------------: |
-|  -  |         -         | （現在 Open の申し送り事項はありません） | -                             |     -      |             -              |
+|   ID    | 起票元 Issue / PR | 申し送り事項の内容                                                                                                                                                                                                                                                                | 解決先（対象 Issue / 成果物） |       完了ゲート        | 状態 (`Open` / `Resolved`) |
+| :-----: | :---------------: | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :---------------------------- | :---------------------: | :------------------------: |
+| `HO-44` |      `#418`       | Android 実機 2 端末／休止復帰における Google Drive 同期前読書開始時の進捗競合ダイアログ選択（異話・同一話 20% 以上かつ paged 時 2 ページ以上差・`"move"` 途中位置復元）、60 秒クールダウン自動 Pull、`hidden`/2 回バックキー終了時 Push フラッシュ（最大 2 秒待機）の一括動作確認 | Milestone `v1.5` 実機一括検証 | Milestone `v1.5` 完了前 |           `Open`           |
 
 ---
 
