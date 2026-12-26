@@ -1747,6 +1747,8 @@ test.describe("SCN-05 (Issue #375): クラウド同期進捗率復元・Pull時�
 interface SyncBridgeSpy {
   pullCount: number;
   pushCount: number;
+  authCheckCount: number;
+  authCheckResolvedCount: number;
   pullLatched: boolean;
   hangNextPush: boolean;
   pushHungStarted: boolean;
@@ -1767,6 +1769,8 @@ async function installSyncBridgeSpyInitScript(page: Page): Promise<void> {
     const spy: SyncBridgeSpy = {
       pullCount: 0,
       pushCount: 0,
+      authCheckCount: 0,
+      authCheckResolvedCount: 0,
       pullLatched: false,
       hangNextPush: false,
       pushHungStarted: false,
@@ -1775,6 +1779,8 @@ async function installSyncBridgeSpyInitScript(page: Page): Promise<void> {
       resetCounts() {
         spy.pullCount = 0;
         spy.pushCount = 0;
+        spy.authCheckCount = 0;
+        spy.authCheckResolvedCount = 0;
         spy.pushHungStarted = false;
       },
     };
@@ -1790,8 +1796,18 @@ async function installSyncBridgeSpyInitScript(page: Page): Promise<void> {
       ) {
         (bridge as unknown as { __yommyWrapped?: boolean }).__yommyWrapped =
           true;
+        const origGetAuthState = bridge.getAuthState.bind(bridge);
         const origPull = bridge.pullFile.bind(bridge);
         const origPush = bridge.pushFile.bind(bridge);
+
+        bridge.getAuthState = async () => {
+          spy.authCheckCount += 1;
+          try {
+            return await origGetAuthState();
+          } finally {
+            spy.authCheckResolvedCount += 1;
+          }
+        };
 
         bridge.pullFile = async () => {
           spy.pullCount += 1;
@@ -1858,7 +1874,15 @@ test.describe("SCN-05 (Issue #418): 同期前読書開始時の進捗競合ダ�
   test("起動直後（初期Pull完了前）に別話・途中進捗ありの作品を開いてもリモート上書きされず、Pull完了後の「移動する」で対象話と進捗率が復元される", async ({
     page,
   }) => {
-    // 1. 他端末（タブレット）が第2話・進捗率 0.75 まで読み進めた状態をリモートへ設定（スマホローカルは第1話・0・30分前）
+    // 1. スマホローカルを未読（bookmark=null, last_read_at=null）とし、
+    //    他端末（タブレット）が第2話・進捗率 0.75 まで読み進めた状態をリモートへ設定
+    //    （初期ロードで updateBookmark(1, 0) / notifyChanged() が実際に発火し得る条件で保護を実質検証: No. 605）
+    await page.evaluate(async (novelId) => {
+      await window.__yommyServices!.databaseAdapter.execute(
+        "UPDATE novels SET bookmark_chapter_index = NULL, bookmark_scroll_progress = 0, last_read_at = NULL WHERE id = ?",
+        [novelId],
+      );
+    }, SAMPLE_NOVEL_ID);
     const tabletReadAt = await page.evaluate(() =>
       new Date(Date.now() - 60_000).toISOString(),
     );
@@ -1929,7 +1953,8 @@ test.describe("SCN-05 (Issue #418): 同期前読書開始時の進捗競合ダ�
       lastReadAt: tabletReadAt,
     });
 
-    // 5. 初期 Pull ラッチを解放すると BookmarkConflictDialog が表示される
+    // 5. 初期 Pull ラッチを解放すると BookmarkConflictDialog が表示され、
+    //    初期ロードで notifyChanged() が積まれていても Trailing Push 完了後にリモートしおりが保持されること（No. 605）
     await page.evaluate(() => {
       (window as SpyWindow).__yommySyncSpy?.releasePull?.();
     });
@@ -1942,6 +1967,42 @@ test.describe("SCN-05 (Issue #418): 同期前読書開始時の進捗競合ダ�
     await expect(page.getByTestId("bookmark-conflict-message")).toContainText(
       "第1話（0%）",
     );
+
+    // Trailing Push が実行された後でも Drive 上のリモートしおり（第2話・0.75・tabletReadAt）が上書きされず維持されること
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            (prevPushCount) =>
+              ((window as SpyWindow).__yommySyncSpy?.pushCount ?? 0) >
+              prevPushCount,
+            pushCountBeforeOpen,
+          ),
+        { timeout: 10000 },
+      )
+      .toBe(true);
+
+    const remoteAfterTrailingPush = await page.evaluate(() => {
+      const raw = localStorage.getItem("yommy_mock_gdrive_file");
+      const parsed = raw
+        ? (JSON.parse(raw) as {
+            novels?: Record<
+              string,
+              {
+                bookmarkChapterIndex: number | null;
+                bookmarkScrollProgress?: number;
+                lastReadAt: string | null;
+              }
+            >;
+          })
+        : null;
+      return parsed?.novels?.["kakuyomu:16817330658027210412"] ?? null;
+    });
+    expect(remoteAfterTrailingPush).toMatchObject({
+      bookmarkChapterIndex: 2,
+      bookmarkScrollProgress: 0.75,
+      lastReadAt: tabletReadAt,
+    });
 
     // 6. 「第2話（75%）へ移動する」選択で第2話・途中進捗率（0.75）および該当ページ位置が復元されること
     const moveButton = page.getByTestId("bookmark-conflict-move-button");
@@ -2107,8 +2168,6 @@ test.describe("SCN-05 (Issue #418): 同期前読書開始時の進捗競合ダ�
     const totalPages = Number(
       await readerView.getAttribute("data-total-pages"),
     );
-    const expectedRemotePage75 = Math.round(0.75 * (totalPages - 1)) + 1;
-    expect(expectedRemotePage75 - 1).toBeGreaterThanOrEqual(2);
 
     await installMockVisibilityClock(page);
     await page.evaluate(() =>
@@ -2139,6 +2198,11 @@ test.describe("SCN-05 (Issue #418): 同期前読書開始時の進捗競合ダ�
         }, SAMPLE_NOVEL_ID),
       )
       .toEqual({ progress: 0.15, lastReadAt: iso15 });
+    const expectedPage15 = Math.round(0.15 * (totalPages - 1)) + 1;
+    await expect(readerView).toHaveAttribute(
+      "data-current-page",
+      String(expectedPage15),
+    );
     await expect(
       page.getByTestId("bookmark-conflict-dialog"),
     ).not.toBeVisible();
@@ -2300,6 +2364,20 @@ test.describe("SCN-05 (Issue #418): 同期前読書開始時の進捗競合ダ�
     await page.goBack();
     await expect(page).toHaveURL("/");
 
+    // getAuthState() 解決・マイクロタスク消化後に重複 Pull 非発生を厳密検証（No. 608）
+    await page.evaluate(async () => {
+      await window.__yommyServices!.cloudSyncBridge!.getAuthState();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const spy = (window as SpyWindow).__yommySyncSpy!;
+          return spy.authCheckCount === spy.authCheckResolvedCount;
+        }),
+      )
+      .toBe(true);
     const pullCountAfterNavigation = await page.evaluate(
       () => (window as SpyWindow).__yommySyncSpy?.pullCount ?? 0,
     );
@@ -2326,6 +2404,19 @@ test.describe("SCN-05 (Issue #418): 同期前読書開始時の進捗競合ダ�
     // 4. 30 秒（< 60 秒クールダウン）の visible 復帰では Pull が発動しないこと
     await triggerVisibilityChange(page, "hidden");
     await triggerVisibilityChange(page, "visible", 30_000);
+    await page.evaluate(async () => {
+      await window.__yommyServices!.cloudSyncBridge!.getAuthState();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const spy = (window as SpyWindow).__yommySyncSpy!;
+          return spy.authCheckCount === spy.authCheckResolvedCount;
+        }),
+      )
+      .toBe(true);
     await expect(page.getByTestId("novel-card-bookmark").first()).toHaveText(
       "しおり: 第1話",
     );
@@ -2488,7 +2579,22 @@ test.describe("SCN-05 (Issue #418): 同期前読書開始時の進捗競合ダ�
       }
     });
 
-    await page.getByTestId("novel-card-favorite-button").first().click();
+    // お気に入りトグル完了（setFavorite + notifyChanged() 呼び出し完了）を確実に待機してから2回バックキー終了を発火（No. 606）
+    const hangFavButton = page
+      .getByTestId("novel-card-favorite-button")
+      .first();
+    await expect(hangFavButton).toHaveAttribute("aria-pressed", "true");
+    await hangFavButton.click();
+    await expect(hangFavButton).toHaveAttribute("aria-pressed", "false");
+    await expect
+      .poll(() =>
+        page.evaluate(async (novelId) => {
+          const novel =
+            await window.__yommyServices!.novelRepository.getNovelById(novelId);
+          return novel?.isFavorite ?? null;
+        }, SAMPLE_NOVEL_ID),
+      )
+      .toBe(false);
 
     const hangTiming = await page.evaluate(async () => {
       const appBridge = (
