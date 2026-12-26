@@ -6605,5 +6605,416 @@ describe("syncEngine", () => {
       }
       await pull1Promise;
     });
+
+    it("先行 pushCurrentState の Stage 2 実行中に Drive が T3 > T2 へ更新された状態で pullAndMerge が合流した場合、追加 HTTP なしで T3 のしおり・既読・お気に入りが反映されること (PR #434 Round 1: 5063379085)", async () => {
+      await resetTestDb();
+      const db = await createInMemoryDb();
+      const novelRepo = new SqlNovelRepository(db);
+      const chapterRepo = new SqlChapterRepository(db);
+      const appSettingsRepo = new SqlAppSettingsRepository(db);
+      const bridge = new MockCloudSyncBridge();
+      await bridge.signIn();
+      const parserRegistry = createDefaultParserRegistry();
+      const httpClient = new MockHttpClient();
+
+      const nowMs = Date.now();
+      const t1 = new Date(nowMs - 240_000).toISOString();
+      const t2 = new Date(nowMs - 120_000).toISOString();
+      const t3 = new Date(nowMs - 30_000).toISOString();
+
+      // ケース 1 (kind: "existing"): 既存作品で先行 push Stage 2 (T2) 実行中に Drive が T3 > T2（進捗・新規既読・お気に入り）へ更新された状態で pullAndMerge が合流
+      const existingWorkId = "16817330658027210412";
+      const existingUrl = `https://kakuyomu.jp/works/${existingWorkId}`;
+      const existingId = `kakuyomu:${existingWorkId}`;
+      const parser = parserRegistry.getParser(existingUrl)!;
+      const fullIndex = parser.parseNovelIndex(workIndexHtml, existingUrl);
+      const fullCount = fullIndex.chapters.length;
+      const ch3RemoteId = fullIndex.chapters[2].remoteChapterId;
+      const chLastRemoteId = fullIndex.chapters[fullCount - 1].remoteChapterId;
+
+      await novelRepo.upsertNovelWithToc(
+        { ...fullIndex, chapters: fullIndex.chapters.slice(0, 2) },
+        t1,
+      );
+      await novelRepo.updateBookmark(existingId, 1, 0.1);
+      await novelRepo.updateSyncMetadata?.(existingId, {
+        isFavorite: false,
+        lastReadAt: t1,
+        createdAt: t1,
+        updatedAt: t1,
+      });
+
+      const makeExistingState = (
+        overrides: Partial<SyncNovelData>,
+      ): YommySyncState => ({
+        version: 1,
+        lastSyncedAt: overrides.lastReadAt ?? t2,
+        novels: {
+          [existingId]: {
+            id: existingId,
+            siteType: "kakuyomu",
+            remoteWorkId: existingWorkId,
+            canonicalUrl: existingUrl,
+            title: fullIndex.title,
+            author: fullIndex.author,
+            synopsis: fullIndex.synopsis,
+            totalChapters: fullCount,
+            isFavorite: 0,
+            hasNewUpdate: 0,
+            latestEpisodePublishedAt: null,
+            bookmarkChapterIndex: 3,
+            bookmarkScrollProgress: 0.4,
+            lastReadAt: t2,
+            readChapterIds: [ch3RemoteId],
+            createdAt: t1,
+            updatedAt: t1,
+            ...overrides,
+          },
+        },
+        deletedNovels: {},
+      });
+
+      let notifyFetch1Started!: () => void;
+      const fetch1Started = new Promise<void>((r) => {
+        notifyFetch1Started = r;
+      });
+      let releaseFetch1!: () => void;
+      const fetch1Gate = new Promise<void>((r) => {
+        releaseFetch1 = r;
+      });
+      httpClient.setResponse(existingUrl, async () => {
+        notifyFetch1Started();
+        await fetch1Gate;
+        return {
+          status: 200,
+          url: existingUrl,
+          headers: {},
+          html: workIndexHtml,
+        };
+      });
+      const getHtmlSpy = vi.spyOn(httpClient, "getHtml");
+
+      await bridge.pushFile(JSON.stringify(makeExistingState({})));
+
+      const engine = new SyncEngine({
+        bridge,
+        novelRepository: novelRepo,
+        chapterRepository: chapterRepo,
+        appSettingsRepository: appSettingsRepo,
+        parserRegistry,
+        httpClient,
+      });
+
+      // 先行 pushCurrentState が T2 で Stage 2 を開始（HTTP ラッチ中）
+      await engine.pushCurrentState();
+      await fetch1Started;
+
+      // Stage 2 HTTP 待機中に Drive が T3 > T2（最新話・追加既読・お気に入り ON）へ更新される
+      await bridge.pushFile(
+        JSON.stringify(
+          makeExistingState({
+            bookmarkChapterIndex: fullCount,
+            bookmarkScrollProgress: 0.85,
+            lastReadAt: t3,
+            readChapterIds: [ch3RemoteId, chLastRemoteId],
+            isFavorite: 1,
+            updatedAt: t3,
+          }),
+        ),
+      );
+
+      const notifications: Array<{ pulled: boolean; mergedNovels: number }> =
+        [];
+      const unsubNotif = engine.subscribePullCompleted((r) =>
+        notifications.push(r),
+      );
+      const pullPromise1 = engine.pullAndMerge();
+
+      // Stage 1 通知を待ってから Stage 2 HTTP ラッチを解放
+      await vi.waitFor(() => {
+        expect(notifications.length).toBeGreaterThanOrEqual(1);
+      });
+      releaseFetch1();
+      await pullPromise1;
+      unsubNotif();
+
+      // 追加 HTTP なしで T3 のしおり・追加既読・お気に入りがローカル DB へ反映されること
+      expect(getHtmlSpy).toHaveBeenCalledTimes(1);
+      const localAfter1 = await novelRepo.getNovelById(existingId);
+      expect(localAfter1?.bookmarkChapterIndex).toBe(fullCount);
+      expect(localAfter1?.bookmarkScrollProgress).toBe(0.85);
+      expect(localAfter1?.lastReadAt).toBe(t3);
+      expect(localAfter1?.isFavorite).toBe(true);
+      const chaptersAfter1 =
+        await chapterRepo.listChaptersByNovelId(existingId);
+      expect(chaptersAfter1[fullCount - 1].isRead).toBe(true);
+
+      // ケース 2 (kind: "new"): 新規作品で先行 push Stage 2 (T2) 保存待機中に Drive が T3 > T2 へ更新された状態で pullAndMerge が合流
+      getHtmlSpy.mockClear();
+      const newWorkId = "16817330658027210985";
+      const newUrl = `https://kakuyomu.jp/works/${newWorkId}`;
+      const newId = `kakuyomu:${newWorkId}`;
+      const newHtml = workIndexHtml
+        .replaceAll(existingWorkId, newWorkId)
+        .replaceAll("境界迷宮と異界の魔術師", "合流新規T3作品");
+      const newParsed = parser.parseNovelIndex(newHtml, newUrl);
+      const newLastRemoteId =
+        newParsed.chapters[newParsed.chapters.length - 1].remoteChapterId;
+
+      let notifyFetch2Started!: () => void;
+      const fetch2Started = new Promise<void>((r) => {
+        notifyFetch2Started = r;
+      });
+      let releaseFetch2!: () => void;
+      const fetch2Gate = new Promise<void>((r) => {
+        releaseFetch2 = r;
+      });
+      httpClient.setResponse(newUrl, async () => {
+        notifyFetch2Started();
+        await fetch2Gate;
+        return { status: 200, url: newUrl, headers: {}, html: newHtml };
+      });
+
+      const makeNewState = (
+        overrides: Partial<SyncNovelData>,
+      ): YommySyncState => ({
+        version: 1,
+        lastSyncedAt: overrides.lastReadAt ?? t2,
+        novels: {
+          [newId]: {
+            id: newId,
+            siteType: "kakuyomu",
+            remoteWorkId: newWorkId,
+            canonicalUrl: newUrl,
+            title: "合流新規T3作品",
+            author: "著者",
+            synopsis: "あらすじ",
+            totalChapters: newParsed.chapters.length,
+            isFavorite: 0,
+            hasNewUpdate: 0,
+            latestEpisodePublishedAt: null,
+            bookmarkChapterIndex: 1,
+            bookmarkScrollProgress: 0.2,
+            lastReadAt: t2,
+            readChapterIds: [],
+            createdAt: t1,
+            updatedAt: t2,
+            ...overrides,
+          },
+        },
+        deletedNovels: {},
+      });
+
+      await bridge.pushFile(JSON.stringify(makeNewState({})));
+      await engine.pushCurrentState();
+      await fetch2Started;
+
+      await bridge.pushFile(
+        JSON.stringify(
+          makeNewState({
+            bookmarkChapterIndex: newParsed.chapters.length,
+            bookmarkScrollProgress: 0.9,
+            lastReadAt: t3,
+            readChapterIds: [newLastRemoteId],
+            isFavorite: 1,
+            updatedAt: t3,
+          }),
+        ),
+      );
+
+      let notifyPull2Stage1!: () => void;
+      const pull2Stage1 = new Promise<void>((r) => {
+        notifyPull2Stage1 = r;
+      });
+      const unsubPull2 = engine.subscribePullCompleted(() =>
+        notifyPull2Stage1(),
+      );
+      const pullPromise2 = engine.pullAndMerge();
+      await pull2Stage1;
+      unsubPull2();
+
+      releaseFetch2();
+      await pullPromise2;
+
+      expect(getHtmlSpy).toHaveBeenCalledTimes(1);
+      const localNewAfter = await novelRepo.getNovelById(newId);
+      expect(localNewAfter?.bookmarkChapterIndex).toBe(
+        newParsed.chapters.length,
+      );
+      expect(localNewAfter?.bookmarkScrollProgress).toBe(0.9);
+      expect(localNewAfter?.lastReadAt).toBe(t3);
+      expect(localNewAfter?.isFavorite).toBe(true);
+      const newChaptersAfter = await chapterRepo.listChaptersByNovelId(newId);
+      expect(newChaptersAfter[newChaptersAfter.length - 1].isRead).toBe(true);
+    });
+
+    it("先行 push Stage 2 への pull 合流時に非アクティブ reader_conflict が精算解除され、Tombstone/削除済み/DB例外の合流境界も安全に処理されること (PR #434 Round 1: 5063379085)", async () => {
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      await resetTestDb();
+      const db = await createInMemoryDb();
+      const novelRepo = new SqlNovelRepository(db);
+      const chapterRepo = new SqlChapterRepository(db);
+      const appSettingsRepo = new SqlAppSettingsRepository(db);
+      const bridge = new MockCloudSyncBridge();
+      await bridge.signIn();
+      const parserRegistry = createDefaultParserRegistry();
+      const httpClient = new MockHttpClient();
+
+      const workId = "16817330658027210412";
+      const url = `https://kakuyomu.jp/works/${workId}`;
+      const novelId = `kakuyomu:${workId}`;
+      const parser = parserRegistry.getParser(url)!;
+      const fullIndex = parser.parseNovelIndex(workIndexHtml, url);
+      const fullCount = fullIndex.chapters.length;
+      const nowMs = Date.now();
+      const t1 = new Date(nowMs - 240_000).toISOString();
+      const t2 = new Date(nowMs - 120_000).toISOString();
+      const t3 = new Date(nowMs - 30_000).toISOString();
+
+      await novelRepo.upsertNovelWithToc(
+        { ...fullIndex, chapters: fullIndex.chapters.slice(0, 2) },
+        t1,
+      );
+      await novelRepo.updateBookmark(novelId, 1, 0.1);
+      await novelRepo.updateSyncMetadata?.(novelId, {
+        lastReadAt: t1,
+        createdAt: t1,
+        updatedAt: t1,
+      });
+
+      const remoteState: YommySyncState = {
+        version: 1,
+        lastSyncedAt: t2,
+        novels: {
+          [novelId]: {
+            id: novelId,
+            siteType: "kakuyomu",
+            remoteWorkId: workId,
+            canonicalUrl: url,
+            title: fullIndex.title,
+            author: fullIndex.author,
+            synopsis: fullIndex.synopsis,
+            totalChapters: fullCount,
+            isFavorite: 0,
+            hasNewUpdate: 0,
+            latestEpisodePublishedAt: null,
+            bookmarkChapterIndex: fullCount,
+            bookmarkScrollProgress: 0.5,
+            lastReadAt: t2,
+            readChapterIds: [],
+            createdAt: t1,
+            updatedAt: t1,
+          },
+        },
+        deletedNovels: {},
+      };
+      await bridge.pushFile(JSON.stringify(remoteState));
+
+      // まず未解決 reader_conflict を登録した上でアンマウントし、ローカルを T3 > T2 へ進める
+      let cancelFirstStage2 = true;
+      const { scheduler } = createMockCacheScheduler(async (fn) => {
+        if (cancelFirstStage2) return null;
+        return fn(new AbortController().signal);
+      });
+      const engine = new SyncEngine({
+        bridge,
+        novelRepository: novelRepo,
+        chapterRepository: chapterRepo,
+        appSettingsRepository: appSettingsRepo,
+        parserRegistry,
+        httpClient,
+        cacheScheduler: scheduler,
+      });
+
+      const unreg = engine.registerActiveReaderHandler({
+        getActiveNovelId: () => novelId,
+        evaluateRemoteBookmark: () => "conflict",
+      });
+      await engine.pullAndMerge();
+      unreg();
+      await novelRepo.updateBookmark(novelId, 2, 0.7);
+      await novelRepo.updateSyncMetadata?.(novelId, { lastReadAt: t3 });
+
+      // 先行 pushCurrentState で Stage 2（source: "push"）を起動し HTTP ラッチ中に pullAndMerge（source: "pull"）が合流
+      cancelFirstStage2 = false;
+      let notifyFetchStarted!: () => void;
+      const fetchStarted = new Promise<void>((r) => {
+        notifyFetchStarted = r;
+      });
+      let releaseFetch!: () => void;
+      const fetchGate = new Promise<void>((r) => {
+        releaseFetch = r;
+      });
+      httpClient.setResponse(url, async () => {
+        notifyFetchStarted();
+        await fetchGate;
+        return { status: 200, url, headers: {}, html: workIndexHtml };
+      });
+
+      await engine.pushCurrentState();
+      await fetchStarted;
+
+      let notifyStage1!: () => void;
+      const stage1Done = new Promise<void>((r) => {
+        notifyStage1 = r;
+      });
+      const unsub = engine.subscribePullCompleted(() => notifyStage1());
+      const pullPromise = engine.pullAndMerge();
+      await stage1Done;
+      unsub();
+
+      releaseFetch();
+      await pullPromise;
+
+      // pull 合流で目次が範囲内化＋非アクティブ reader_conflict が精算解除されたため、後続 Push でローカル T3 (ch2/0.7) が送信されること
+      await engine.pushCurrentState();
+      const pushed = validateSyncState((await bridge.pullFile())!);
+      expect(pushed.novels[novelId].bookmarkChapterIndex).toBe(2);
+      expect(pushed.novels[novelId].bookmarkScrollProgress).toBe(0.7);
+      expect(pushed.novels[novelId].lastReadAt).toBe(t3);
+
+      // 境界ケース: reconcileJoinedStage2Target における Tombstone 検出・作品消失・DB 例外
+      const reconcile = (
+        engine as unknown as {
+          reconcileJoinedStage2Target: (
+            t: {
+              novelId: string;
+              remoteNovel: SyncNovelData;
+              kind: "existing";
+            },
+            s: "pull" | "push",
+          ) => Promise<boolean>;
+        }
+      ).reconcileJoinedStage2Target.bind(engine);
+      const target = {
+        novelId,
+        remoteNovel: remoteState.novels[novelId],
+        kind: "existing" as const,
+      };
+
+      // (a) Tombstone 検出時は false を返す
+      const getDelSpy = vi
+        .spyOn(novelRepo, "getDeletedNovels")
+        .mockResolvedValueOnce([{ id: novelId, deletedAt: nowMs - 5_000 }]);
+      await expect(reconcile(target, "pull")).resolves.toBe(false);
+      getDelSpy.mockRestore();
+
+      // (b) currentLocal === null（作品消失）時は false を返す
+      const getByIdNullSpy = vi
+        .spyOn(novelRepo, "getNovelById")
+        .mockResolvedValueOnce(null);
+      await expect(reconcile(target, "pull")).resolves.toBe(false);
+      getByIdNullSpy.mockRestore();
+
+      // (c) DB 例外時は警告ログを出して false を返す
+      const getByIdErrSpy = vi
+        .spyOn(novelRepo, "getNovelById")
+        .mockRejectedValueOnce(new Error("joined reconcile db error"));
+      await expect(reconcile(target, "pull")).resolves.toBe(false);
+      expect(warnSpy).toHaveBeenCalled();
+      getByIdErrSpy.mockRestore();
+
+      warnSpy.mockRestore();
+    });
   });
 });

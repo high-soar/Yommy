@@ -1127,6 +1127,88 @@ describe("App コンポーネント", () => {
       }
     });
 
+    it("本棚画面 (SCR-01) の終了フラッシュがハング待機中に別画面へ遷移した後も、遷移先画面でハードウェア戻るボタンが正常動作し遅延 exitApp が発火しないこと (PR #434 Round 1: 5063379081)", async () => {
+      const { bookshelfSpy, searchSpy, bottomSpy } = spyAllAppChildren();
+      const mockAppBridge = new MockAppBridge();
+      const mockSyncEngine = {
+        pullAndMerge: vi
+          .fn()
+          .mockResolvedValue({ pulled: false, mergedNovels: 0 }),
+        getLastPullCompletedAt: vi.fn(() => Date.now()),
+        subscribePullCompleted: vi.fn(() => () => {}),
+        // 永遠に解決しないハング中の flushDebouncedPush
+        flushDebouncedPush: vi.fn(() => new Promise<void>(() => {})),
+      };
+      const exitAppSpy = vi.spyOn(mockAppBridge, "exitApp");
+
+      render(
+        <ServiceProvider
+          services={{
+            appBridge: mockAppBridge,
+            syncEngine: mockSyncEngine as unknown as NonNullable<
+              React.ComponentProps<typeof ServiceProvider>["services"]
+            >["syncEngine"],
+          }}
+        >
+          <RouterProvider initialPath="/">
+            <AppContent />
+          </RouterProvider>
+        </ServiceProvider>,
+      );
+
+      await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
+        expect(bookshelfSpy).toHaveBeenCalled();
+        expect(bottomSpy).toHaveBeenCalled();
+      });
+
+      vi.useFakeTimers();
+      try {
+        // 1回目押下 → 2回目押下でハングする flushDebouncedPush の待機へ入る
+        await act(async () => {
+          await mockAppBridge.triggerBackButton();
+        });
+        let exitListenerResolved = false;
+        let exitPromise!: Promise<void>;
+        await act(async () => {
+          exitPromise = mockAppBridge.triggerBackButton().then(() => {
+            exitListenerResolved = true;
+          });
+          await Promise.resolve();
+        });
+        expect(mockSyncEngine.flushDebouncedPush).toHaveBeenCalledTimes(1);
+        expect(vi.getTimerCount()).toBe(1);
+
+        // フラッシュ待機中に下部タブで検索画面 (/search) へ遷移する
+        const lastBottomProps = bottomSpy.mock.calls.at(-1)?.[0];
+        await act(async () => {
+          lastBottomProps?.onSelectSearch?.();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(searchSpy).toHaveBeenCalled();
+        expect(vi.getTimerCount()).toBe(0);
+        // 旧エフェクトの Promise.race もクリーンアップで即座に解放されること
+        expect(exitListenerResolved).toBe(true);
+        await exitPromise;
+
+        // 遷移先の検索画面で戻るボタンを押下 → 握りつぶされず本棚画面へ正常復帰すること
+        bookshelfSpy.mockClear();
+        await act(async () => {
+          await mockAppBridge.triggerBackButton();
+        });
+        expect(bookshelfSpy).toHaveBeenCalled();
+
+        // タイムアウト経過後も遅延 exitApp は一切発火しないこと
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(EXIT_PUSH_FLUSH_TIMEOUT_MS + 100);
+        });
+        expect(exitAppSpy).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("App に同一 appBridge を渡して再レンダリングしても ServiceProvider の services 参照が安定し再初期化されないこと (R1-28)", async () => {
       const { bookshelfSpy } = spyAllAppChildren();
       const mockAppBridge = new MockAppBridge();
