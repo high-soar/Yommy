@@ -2591,6 +2591,7 @@ describe("useBookshelf", () => {
         getNovelProgress: vi.fn().mockReturnValue(null),
         subscribeProgress: vi.fn().mockReturnValue(() => {}),
         syncNovelProgress: vi.fn().mockResolvedValue(undefined),
+        runRateLimitedTask: vi.fn().mockResolvedValue(null),
         dispose: vi.fn(),
       };
 

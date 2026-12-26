@@ -93,6 +93,11 @@ export interface CacheScheduler {
   ): () => void;
   /** DOMインポート等の外部保存後にキュー・進捗を再同期 */
   syncNovelProgress(novelId: string): Promise<void>;
+  /** バックグラウンド同期の目次補完など、共有1.5秒レート制限・'update'同等優先度で単発タスクを実行する（キャンセル/破棄時は null） */
+  runRateLimitedTask<T>(
+    fn: (signal: AbortSignal) => Promise<T>,
+    options?: { novelId?: string },
+  ): Promise<T | null>;
   /** ServiceProvider アンマウント時に全メモリタイマー・コントローラを破棄 */
   dispose(): void;
 }

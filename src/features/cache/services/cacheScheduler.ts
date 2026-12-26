@@ -1749,6 +1749,9 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
     novelUpdatedListeners.clear();
   };
 
+  const runRateLimitedTask: CacheScheduler["runRateLimitedTask"] = async () =>
+    null;
+
   return {
     enqueuePrefetch,
     enqueueBatchCache,
@@ -1764,6 +1767,7 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
     getNovelProgress,
     subscribeProgress,
     syncNovelProgress,
+    runRateLimitedTask,
     dispose,
   };
 }

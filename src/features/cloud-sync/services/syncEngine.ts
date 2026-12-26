@@ -10,6 +10,7 @@ import type {
   NovelRepository,
 } from "../../../storage/types";
 import type { SyncNovelData, YommySyncState } from "../types";
+import type { CacheScheduler } from "../../cache/types";
 import { isBookmarkAtEnd } from "../../../shared/constants/bookmark";
 
 export interface SyncEngineDependencies {
@@ -19,6 +20,7 @@ export interface SyncEngineDependencies {
   appSettingsRepository: AppSettingsRepository;
   parserRegistry: ParserRegistry;
   httpClient: HttpClientBridge;
+  cacheScheduler?: CacheScheduler;
 }
 
 export interface ParsedNovelUrl {
