@@ -58,6 +58,8 @@ export interface ActiveReaderConflictHandler {
   evaluateRemoteBookmark(
     candidate: ReaderConflictCandidate,
   ): ActiveReaderConflictAction;
+  /** Push フラッシュ前にリーダーの未保存しおり進捗を SQLite へ即時永続化する任意フック (R1-15) */
+  flushPendingBookmark?: () => Promise<void>;
 }
 
 /**
@@ -415,6 +417,7 @@ export class SyncEngine {
   private activeOperations = 0;
   private syncLock: Promise<void> = Promise.resolve();
   private activeSync: Promise<PullMergeResult> | null = null;
+  private activeFlushPromise: Promise<void> | null = null;
   private pullCompletedListeners = new Set<(result: PullMergeResult) => void>();
   private activeReaderHandler: ActiveReaderConflictHandler | null = null;
   private pendingConflictBookmarks = new Map<string, PendingConflictBookmark>();
@@ -1616,20 +1619,42 @@ export class SyncEngine {
   }
 
   async flushDebouncedPush(): Promise<void> {
-    if (this.debounceTimer !== null || this.hasUnsyncedChanges) {
-      const { resolve, reject } = this.extractPendingHandlers();
-
-      try {
-        await this.pushCurrentState();
-        if (resolve) resolve();
-      } catch (err) {
-        if (!isUnauthorizedError(err)) {
-          this.hasUnsyncedChanges = true;
-        }
-        if (reject) reject(err);
-        throw err;
-      }
+    if (this.activeFlushPromise) {
+      return this.activeFlushPromise;
     }
+
+    const run = (async () => {
+      if (this.activeReaderHandler?.flushPendingBookmark) {
+        try {
+          await this.activeReaderHandler.flushPendingBookmark();
+        } catch (err) {
+          console.error(
+            "[SyncEngine] Active reader flushPendingBookmark failed:",
+            err,
+          );
+        }
+      }
+
+      if (this.debounceTimer !== null || this.hasUnsyncedChanges) {
+        const { resolve, reject } = this.extractPendingHandlers();
+
+        try {
+          await this.pushCurrentState();
+          if (resolve) resolve();
+        } catch (err) {
+          if (!isUnauthorizedError(err)) {
+            this.hasUnsyncedChanges = true;
+          }
+          if (reject) reject(err);
+          throw err;
+        }
+      }
+    })().finally(() => {
+      this.activeFlushPromise = null;
+    });
+
+    this.activeFlushPromise = run;
+    return run;
   }
 
   notifyChanged(delayMs = 2500): Promise<void> {

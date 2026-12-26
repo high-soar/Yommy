@@ -273,6 +273,7 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
     null,
   );
   const hasMeasuredTotalPagesRef = useRef<boolean>(false);
+  const activeFlushBookmarkPromiseRef = useRef<Promise<void> | null>(null);
 
   novelIdRef.current = novelId;
   writingModeRef.current = writingMode;
@@ -478,6 +479,84 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
     [clearBookmarkDebounceTimer, isNewerRemoteReadAt, openBookmarkConflict],
   );
 
+  // しおり永続化・メモリ状態同期・クラウド同期通知の共通ヘルパー
+  const persistBookmark = useCallback(
+    async (
+      targetNovel: NovelRecord | null,
+      chapterIdx: number,
+      progress: number,
+    ): Promise<boolean> => {
+      if (!targetNovel) {
+        return false;
+      }
+      try {
+        await novelRepository.updateBookmark(
+          targetNovel.id,
+          chapterIdx,
+          progress,
+        );
+        hasPendingBookmarkRef.current = false;
+        isAutoSingleScreenSavePendingRef.current = false;
+        if (syncEngine) {
+          syncEngine.notifyChanged().catch(() => {});
+        }
+        if (!isMountedRef.current) {
+          return false;
+        }
+        const reloadedNovel = await novelRepository.getNovelById(
+          targetNovel.id,
+        );
+        if (!isMountedRef.current) {
+          return false;
+        }
+        recordSelfGeneratedReadAt(reloadedNovel);
+        const updatedNovel: NovelRecord = reloadedNovel ?? {
+          ...targetNovel,
+          bookmarkChapterIndex: chapterIdx,
+          bookmarkScrollProgress: progress,
+          lastReadAt: new Date().toISOString(),
+        };
+        setNovel(updatedNovel);
+        novelRef.current = updatedNovel;
+        return true;
+      } catch (err: unknown) {
+        if (isMountedRef.current) {
+          setError(toErrorMessage(err));
+        }
+        return false;
+      }
+    },
+    [novelRepository, recordSelfGeneratedReadAt, syncEngine],
+  );
+
+  // しおり最新値即時保存（未変更時は書き込まず保護: Issue #342、ref 安定化: R1-12、同時呼び出し単一フライト化: R1-15）
+  const flushBookmark = useCallback(async (): Promise<void> => {
+    clearBookmarkDebounceTimer();
+    if (
+      bookmarkConflictRef.current !== null ||
+      pendingSameChapterConflictRef.current !== null
+    ) {
+      return;
+    }
+    if (activeFlushBookmarkPromiseRef.current) {
+      return activeFlushBookmarkPromiseRef.current;
+    }
+    if (!hasPendingBookmarkRef.current) {
+      return;
+    }
+    const flushPromise = (async () => {
+      await persistBookmark(
+        novelRef.current,
+        currentChapterIndexRef.current,
+        scrollProgressRef.current,
+      );
+    })().finally(() => {
+      activeFlushBookmarkPromiseRef.current = null;
+    });
+    activeFlushBookmarkPromiseRef.current = flushPromise;
+    return flushPromise;
+  }, [clearBookmarkDebounceTimer, persistBookmark]);
+
   // novelId 切替時に競合・基準時刻・計測フラグを完全リセット (Issue #418)
   useEffect(() => {
     if (prevNovelIdRef.current !== novelId) {
@@ -491,7 +570,7 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
     }
   }, [novelId]);
 
-  // SyncEngine へアクティブリーダー競合評価ハンドラを登録 (Issue #418)
+  // SyncEngine へアクティブリーダー競合評価・Push 前しおりフラッシュハンドラを登録 (Issue #418, R1-15)
   useEffect(() => {
     if (!syncEngine?.registerActiveReaderHandler) {
       return;
@@ -500,8 +579,9 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
       getActiveNovelId: () =>
         novelIdRef.current ?? novelRef.current?.id ?? null,
       evaluateRemoteBookmark,
+      flushPendingBookmark: flushBookmark,
     });
-  }, [evaluateRemoteBookmark, syncEngine]);
+  }, [evaluateRemoteBookmark, flushBookmark, syncEngine]);
 
   /**
    * 進行中の自動先読み処理を即座に中断する内部関数
@@ -1113,56 +1193,6 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
     [settingsRepository],
   );
 
-  // しおり永続化・メモリ状態同期・クラウド同期通知の共通ヘルパー
-  const persistBookmark = useCallback(
-    async (
-      targetNovel: NovelRecord | null,
-      chapterIdx: number,
-      progress: number,
-    ): Promise<boolean> => {
-      if (!targetNovel) {
-        return false;
-      }
-      try {
-        await novelRepository.updateBookmark(
-          targetNovel.id,
-          chapterIdx,
-          progress,
-        );
-        hasPendingBookmarkRef.current = false;
-        isAutoSingleScreenSavePendingRef.current = false;
-        if (syncEngine) {
-          syncEngine.notifyChanged().catch(() => {});
-        }
-        if (!isMountedRef.current) {
-          return false;
-        }
-        const reloadedNovel = await novelRepository.getNovelById(
-          targetNovel.id,
-        );
-        if (!isMountedRef.current) {
-          return false;
-        }
-        recordSelfGeneratedReadAt(reloadedNovel);
-        const updatedNovel: NovelRecord = reloadedNovel ?? {
-          ...targetNovel,
-          bookmarkChapterIndex: chapterIdx,
-          bookmarkScrollProgress: progress,
-          lastReadAt: new Date().toISOString(),
-        };
-        setNovel(updatedNovel);
-        novelRef.current = updatedNovel;
-        return true;
-      } catch (err: unknown) {
-        if (isMountedRef.current) {
-          setError(toErrorMessage(err));
-        }
-        return false;
-      }
-    },
-    [novelRepository, recordSelfGeneratedReadAt, syncEngine],
-  );
-
   // スクロール進捗率更新（0.0〜1.0 クランプ）および DB 自動保存（300ms デバウンス: R1-12）
   const scheduleBookmarkProgressSave = useCallback(
     (progress: number, isAutoSingleScreen: boolean): void => {
@@ -1414,26 +1444,9 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
     goToPage(currentPageRef.current - 1);
   }, [goToPage]);
 
-  // しおり最新値即時保存（未変更時は書き込まず保護: Issue #342、ref 安定化: R1-12）
-  const flushBookmark = useCallback(async (): Promise<void> => {
-    clearBookmarkDebounceTimer();
-    if (
-      bookmarkConflictRef.current !== null ||
-      pendingSameChapterConflictRef.current !== null
-    ) {
-      return;
-    }
-    if (!hasPendingBookmarkRef.current) {
-      return;
-    }
-    await persistBookmark(
-      novelRef.current,
-      currentChapterIndexRef.current,
-      scrollProgressRef.current,
-    );
-  }, [clearBookmarkDebounceTimer, persistBookmark]);
-
-  // 画面ロック・バックグラウンド移行時に未保存進捗を即時フラッシュ＆ Push (Issue #342, #418)
+  // 画面ロック・バックグラウンド移行時に未保存進捗を即時 SQLite フラッシュ (Issue #342, #418, R1-15)
+  // ※ クラウド Push（syncEngine.flushDebouncedPush）は useBackgroundAutoPull 側へ一本化し、
+  //   SyncEngine.flushDebouncedPush() 先頭で flushPendingBookmark() を先行待機することで単一 Push に統合する。
   useEffect(() => {
     const handleVisibilityChange = () => {
       if (document.visibilityState === "hidden") {
@@ -1445,10 +1458,7 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
           return;
         }
         if (hasPendingBookmarkRef.current) {
-          void (async () => {
-            await flushBookmark();
-            void syncEngine?.flushDebouncedPush?.().catch(() => {});
-          })();
+          void flushBookmark();
         }
       }
     };
@@ -1457,7 +1467,7 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
     return () => {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [clearBookmarkDebounceTimer, flushBookmark, syncEngine]);
+  }, [clearBookmarkDebounceTimer, flushBookmark]);
 
   // クラウド同期 Pull 完了時の非破壊メタデータ反映・非競合しおり同期 (Issue #342, #375, #418)
   useEffect(() => {
