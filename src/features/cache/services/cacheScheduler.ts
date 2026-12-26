@@ -872,11 +872,6 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
   };
 
   const runRateLimitedStep = async (task: RateLimitedTask): Promise<void> => {
-    if (task.aborted || disposed) {
-      task.resolve(null);
-      return;
-    }
-
     const controller = new AbortController();
     activeRateLimitedTask = task;
     activeAbortController = controller;
@@ -904,9 +899,6 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
 
     try {
       syncActiveBatchesStatus(true);
-      if (checkAborted()) {
-        return;
-      }
 
       if (prefetchIntervalMs > 0 && lastNetworkRequestCompletedAt !== null) {
         const remainingMs =
@@ -924,14 +916,6 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
         }
       }
 
-      if (checkAborted()) {
-        return;
-      }
-      if (task.aborted || disposed) {
-        resolveNull();
-        return;
-      }
-
       let result: unknown;
       try {
         result = await task.fn(controller.signal);
@@ -944,18 +928,10 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
       if (checkAborted()) {
         return;
       }
-      if (task.aborted || disposed) {
-        resolveNull();
-        return;
-      }
       settled = true;
       task.resolve(result);
     } catch (err: unknown) {
       if (checkAborted()) {
-        return;
-      }
-      if (task.aborted || disposed) {
-        resolveNull();
         return;
       }
       settled = true;

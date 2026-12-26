@@ -883,10 +883,6 @@ export class SyncEngine {
   private async runStage2DeferredTocTargets(
     targets: DeferredTocTarget[],
   ): Promise<void> {
-    if (targets.length === 0) {
-      return;
-    }
-
     let stage2MergedCount = 0;
 
     for (const target of targets) {

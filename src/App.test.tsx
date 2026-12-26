@@ -934,6 +934,39 @@ describe("App コンポーネント", () => {
           await hangExitPromise;
         });
         expect(mockAppBridge.exitAppCalled).toBe(true);
+
+        // Case C: flushDebouncedPush が reject してもクラッシュせず exitApp が呼ばれること
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(2001);
+        });
+        mockAppBridge.exitAppCalled = false;
+        mockSyncEngine.flushDebouncedPush.mockRejectedValueOnce(
+          new Error("offline"),
+        );
+        await act(async () => {
+          await mockAppBridge.triggerBackButton();
+        });
+        await act(async () => {
+          await mockAppBridge.triggerBackButton();
+        });
+        expect(mockAppBridge.exitAppCalled).toBe(true);
+
+        // Case D: flushDebouncedPush 未実装時は即座に exitApp が呼ばれること
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(2001);
+        });
+        mockAppBridge.exitAppCalled = false;
+        const origFlush = mockSyncEngine.flushDebouncedPush;
+        (mockSyncEngine as Record<string, unknown>).flushDebouncedPush =
+          undefined;
+        await act(async () => {
+          await mockAppBridge.triggerBackButton();
+        });
+        await act(async () => {
+          await mockAppBridge.triggerBackButton();
+        });
+        expect(mockAppBridge.exitAppCalled).toBe(true);
+        mockSyncEngine.flushDebouncedPush = origFlush;
       } finally {
         vi.useRealTimers();
       }

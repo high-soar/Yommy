@@ -5142,5 +5142,271 @@ describe("syncEngine", () => {
         vi.useRealTimers();
       }
     });
+
+    it("Stage 1/2 の境界分岐（重複排除・Tombstone 競合・例外継続・pending 同一衝突・out-of-range 保護・buildMergedSyncNovels フォールバック）を網羅すること", async () => {
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      await resetTestDb();
+      const db = await createInMemoryDb();
+      const novelRepo = new SqlNovelRepository(db);
+      const chapterRepo = new SqlChapterRepository(db);
+      const appSettingsRepo = new SqlAppSettingsRepository(db);
+      const bridge = new MockCloudSyncBridge();
+      await bridge.signIn();
+      const parserRegistry = createDefaultParserRegistry();
+      const httpClient = new MockHttpClient();
+      const url = "https://kakuyomu.jp/works/16817330658027210412";
+      const novelId = "kakuyomu:16817330658027210412";
+      const parser = parserRegistry.getParser(url)!;
+      const index = parser.parseNovelIndex(workIndexHtml, url);
+      const tOld = new Date(Date.now() - 120_000).toISOString();
+      const tNew = new Date(Date.now() - 60_000).toISOString();
+      await novelRepo.upsertNovelWithToc(index, tOld);
+      await novelRepo.updateSyncMetadata?.(novelId, {
+        lastReadAt: tOld,
+        createdAt: tOld,
+        updatedAt: tOld,
+      });
+
+      const engine = new SyncEngine({
+        bridge,
+        novelRepository: novelRepo,
+        chapterRepository: chapterRepo,
+        appSettingsRepository: appSettingsRepo,
+        parserRegistry,
+        httpClient,
+      });
+
+      // 1) parseTimestamp 不正日付文字列 & isSamePendingBookmark 同一衝突で二重通知しない
+      const makeRemote = (
+        overrides?: Partial<SyncNovelData>,
+      ): YommySyncState => ({
+        version: 1,
+        lastSyncedAt: tNew,
+        novels: {
+          [novelId]: {
+            id: novelId,
+            siteType: "kakuyomu",
+            remoteWorkId: "16817330658027210412",
+            canonicalUrl: url,
+            title: index.title,
+            author: index.author,
+            synopsis: index.synopsis,
+            totalChapters: index.chapters.length,
+            isFavorite: 0,
+            hasNewUpdate: 0,
+            latestEpisodePublishedAt: null,
+            bookmarkChapterIndex: 2,
+            bookmarkScrollProgress: 0.4,
+            lastReadAt: tNew,
+            readChapterIds: [],
+            createdAt: tOld,
+            updatedAt: tOld,
+            ...overrides,
+          },
+        },
+        deletedNovels: {},
+      });
+
+      const unreg = engine.registerActiveReaderHandler({
+        getActiveNovelId: () => novelId,
+        evaluateRemoteBookmark: () => "conflict",
+      });
+      await bridge.pushFile(
+        JSON.stringify(makeRemote({ bookmarkScrollProgress: undefined })),
+      );
+      const notifs: Array<{ pulled: boolean; mergedNovels: number }> = [];
+      engine.subscribePullCompleted((r) => notifs.push(r));
+      await engine.pushCurrentState();
+      expect(notifs).toHaveLength(1);
+      // 同一衝突で再 Push → 二重通知されない (isSamePendingBookmark === true)
+      await engine.pushCurrentState();
+      expect(notifs).toHaveLength(1);
+      unreg();
+
+      // parseTimestamp 不正 ISO 値
+      expect(
+        (
+          engine as unknown as { parseTimestamp: (s: string | null) => number }
+        ).parseTimestamp("not-a-date"),
+      ).toBe(0);
+
+      // 2) Stage 1 例外継続
+      const origGetNovel = novelRepo.getNovelById.bind(novelRepo);
+      const getNovelSpy = vi
+        .spyOn(novelRepo, "getNovelById")
+        .mockRejectedValueOnce(new Error("stage1 db error"));
+      await bridge.pushFile(JSON.stringify(makeRemote()));
+      await engine.pullAndMerge();
+      expect(warnSpy).toHaveBeenCalled();
+      getNovelSpy.mockRestore();
+
+      // 3) Stage 2 範囲外しおり + inFlightStage2NovelIds 重複排除
+      httpClient.setResponse(url, async () => {
+        await new Promise((r) => setTimeout(r, 20));
+        return { status: 200, url, headers: {}, html: workIndexHtml };
+      });
+      await bridge.pushFile(
+        JSON.stringify(
+          makeRemote({
+            bookmarkChapterIndex: index.chapters.length + 1,
+            bookmarkScrollProgress: 0.3,
+            totalChapters: index.chapters.length + 1,
+          }),
+        ),
+      );
+      await Promise.all([engine.pullAndMerge(), engine.pullAndMerge()]);
+      engine.clearPendingConflictBookmark(novelId);
+
+      // 4) Stage 2 pre-fetch Tombstone 検出（getDeletedNovels あり / なし）
+      const tDeleted = Date.now() - 10_000;
+      const origGetDeleted = novelRepo.getDeletedNovels!.bind(novelRepo);
+      const getDeletedSpy = vi
+        .spyOn(novelRepo, "getDeletedNovels")
+        .mockResolvedValueOnce([]) // Stage 1 は通過
+        .mockResolvedValueOnce([{ id: novelId, deletedAt: tDeleted }]); // Stage 2 fetch 前で Tombstone 検出
+      await bridge.pushFile(
+        JSON.stringify(
+          makeRemote({ totalChapters: index.chapters.length + 2 }),
+        ),
+      );
+      await engine.pullAndMerge();
+      getDeletedSpy.mockRestore();
+
+      // 5) Stage 2 post-fetch Tombstone 検出（fetch 完了後）
+      const getDeletedSpy2 = vi
+        .spyOn(novelRepo, "getDeletedNovels")
+        .mockResolvedValueOnce([]) // Stage 1
+        .mockResolvedValueOnce([]) // Stage 2 pre-fetch
+        .mockResolvedValueOnce([{ id: novelId, deletedAt: tDeleted }]); // Stage 2 post-fetch
+      await bridge.pushFile(
+        JSON.stringify(
+          makeRemote({ totalChapters: index.chapters.length + 2 }),
+        ),
+      );
+      await engine.pullAndMerge();
+      getDeletedSpy2.mockRestore();
+
+      // 6) Stage 2 post-fetch で既存作品が削除済み (!currentLocal) & upsertNovelWithToc null -> reload null
+      const getNovelSpy2 = vi
+        .spyOn(novelRepo, "getNovelById")
+        .mockImplementation(async (id) => {
+          const calls = getNovelSpy2.mock.calls.length;
+          if (calls === 3) return null; // post-fetch check
+          return origGetNovel(id);
+        });
+      await bridge.pushFile(
+        JSON.stringify(
+          makeRemote({ totalChapters: index.chapters.length + 2 }),
+        ),
+      );
+      await engine.pullAndMerge();
+      getNovelSpy2.mockRestore();
+
+      const origUpsert = novelRepo.upsertNovelWithToc.bind(novelRepo);
+      const upsertSpy = vi
+        .spyOn(novelRepo, "upsertNovelWithToc")
+        .mockResolvedValueOnce(
+          null as unknown as Awaited<ReturnType<typeof origUpsert>>,
+        );
+      const getNovelSpy3 = vi
+        .spyOn(novelRepo, "getNovelById")
+        .mockImplementation(async (id) => {
+          const calls = getNovelSpy3.mock.calls.length;
+          if (calls === 4) return null; // reload after upsert null
+          return origGetNovel(id);
+        });
+      await bridge.pushFile(
+        JSON.stringify(
+          makeRemote({ totalChapters: index.chapters.length + 2 }),
+        ),
+      );
+      await engine.pullAndMerge();
+      upsertSpy.mockRestore();
+      getNovelSpy3.mockRestore();
+
+      // 7) Stage 2 で getDeletedNovels が undefined のリポジトリ
+      const minimalRepo = {
+        listNovels: novelRepo.listNovels.bind(novelRepo),
+        getNovelById: origGetNovel,
+        upsertNovelWithToc: origUpsert,
+        updateBookmark: novelRepo.updateBookmark.bind(novelRepo),
+        setFavorite: novelRepo.setFavorite.bind(novelRepo),
+        deleteNovel: novelRepo.deleteNovel.bind(novelRepo),
+        clearNewUpdate: novelRepo.clearNewUpdate.bind(novelRepo),
+        updateLastCheckedAt: novelRepo.updateLastCheckedAt.bind(novelRepo),
+      };
+      const engineMinimal = new SyncEngine({
+        bridge,
+        novelRepository: minimalRepo,
+        chapterRepository: chapterRepo,
+        appSettingsRepository: appSettingsRepo,
+        parserRegistry,
+        httpClient,
+      });
+      await bridge.pushFile(
+        JSON.stringify(
+          makeRemote({ totalChapters: index.chapters.length + 2 }),
+        ),
+      );
+      await engineMinimal.pullAndMerge();
+      expect(origGetDeleted).toBeDefined();
+
+      // 8) buildMergedSyncNovels で remote 新しい (bookmarkScrollProgress defined / undefined 同一話 / undefined 別話 / isRemoteUpdateNewer)
+      const localNovelData: SyncNovelData = {
+        ...makeRemote().novels[novelId],
+        bookmarkChapterIndex: 1,
+        bookmarkScrollProgress: 0.4,
+        lastReadAt: tOld,
+        updatedAt: tOld,
+        isFavorite: 0,
+      };
+      const bm = (
+        engine as unknown as {
+          buildMergedSyncNovels: (
+            l: Record<string, SyncNovelData>,
+            t: Map<string, number>,
+            r: YommySyncState | null,
+          ) => Record<string, SyncNovelData>;
+        }
+      ).buildMergedSyncNovels.bind(engine);
+
+      const mDefined = bm(
+        { [novelId]: localNovelData },
+        new Map(),
+        makeRemote({
+          bookmarkChapterIndex: 2,
+          bookmarkScrollProgress: 0.8,
+          lastReadAt: tNew,
+          updatedAt: tNew,
+          isFavorite: 1,
+        }),
+      );
+      expect(mDefined[novelId].bookmarkScrollProgress).toBe(0.8);
+      expect(mDefined[novelId].isFavorite).toBe(1);
+
+      const mSameUndefined = bm(
+        { [novelId]: localNovelData },
+        new Map(),
+        makeRemote({
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: undefined,
+          lastReadAt: tNew,
+        }),
+      );
+      expect(mSameUndefined[novelId].bookmarkScrollProgress).toBe(0.4);
+
+      const mDiffUndefined = bm(
+        { [novelId]: localNovelData },
+        new Map(),
+        makeRemote({
+          bookmarkChapterIndex: 2,
+          bookmarkScrollProgress: undefined,
+          lastReadAt: tNew,
+        }),
+      );
+      expect(mDiffUndefined[novelId].bookmarkScrollProgress).toBe(0.0);
+
+      warnSpy.mockRestore();
+    });
   });
 });

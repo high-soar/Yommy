@@ -7156,5 +7156,34 @@ describe("createCacheScheduler", () => {
 
       sched.dispose();
     });
+
+    it("subscribeProgress リスナーが syncActiveBatchesStatus 中に同期 dispose した場合、fn を実行せず null を返すこと", async () => {
+      const novel = await seedNovel(novelRepo, chapterRepo, {
+        workId: "rl-sync-dispose",
+        chapterCount: 1,
+      });
+      const sched = createCacheScheduler({
+        novelRepository: novelRepo,
+        chapterRepository: chapterRepo,
+        queueRepository: queueRepo,
+        httpClient: new MockHttpClient(),
+        parserRegistry: createDefaultParserRegistry(),
+        prefetchIntervalMs: 5000,
+      });
+
+      await sched.enqueueBatchCache(novel.id, [1]);
+      let listenerFired = false;
+      sched.subscribeProgress(novel.id, (p) => {
+        if (!listenerFired && p.status === "preempted") {
+          listenerFired = true;
+          sched.dispose();
+        }
+      });
+
+      const fn = vi.fn(async () => "never");
+      const res = await sched.runRateLimitedTask(fn, { novelId: novel.id });
+      expect(res).toBeNull();
+      expect(fn).not.toHaveBeenCalled();
+    });
   });
 });
