@@ -53,6 +53,16 @@ type HighPriorityTask =
 interface UpdateQueueEntry {
   novelId: string;
   force: boolean;
+  seq: number;
+}
+
+interface RateLimitedTask {
+  novelId?: string;
+  seq: number;
+  aborted: boolean;
+  fn: (signal: AbortSignal) => Promise<unknown>;
+  resolve: (value: unknown) => void;
+  reject: (err: unknown) => void;
 }
 
 interface UpdateCheckState {
@@ -77,6 +87,7 @@ type WorkUnit =
   | { kind: "high"; task: HighPriorityTask }
   | { kind: "medium"; task: PrefetchTask & { priority: "medium" } }
   | { kind: "update"; entry: UpdateQueueEntry }
+  | { kind: "rateLimited"; task: RateLimitedTask }
   | { kind: "low"; batch: NovelBatchState };
 
 function toProgressSnapshot(batch: NovelBatchState): CacheNovelProgress {
@@ -133,6 +144,7 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
   const highQueue: HighPriorityTask[] = [];
   const mediumQueue: PrefetchTask[] = [];
   const updateQueue: UpdateQueueEntry[] = [];
+  const rateLimitedQueue: RateLimitedTask[] = [];
   const batches = new Map<string, NovelBatchState>();
   const lowNovelOrder: string[] = [];
   const listenersByNovel = new Map<
@@ -153,12 +165,15 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
   let activeUpdateNovelId: string | null = null;
   let activeUpdateSupersededByRefresh = false;
   let activeUpdateSleeping = false;
+  let activeRateLimitedTask: RateLimitedTask | null = null;
+  let activeRateLimitedSleeping = false;
   let activeLowNovelId: string | null = null;
   let activeLowSleeping = false;
   let activeAbortController: AbortController | null = null;
   let activeAbortReason: InternalAbortReason | null = null;
   let activeWorkPromise: Promise<void> | null = null;
   let lastNetworkRequestCompletedAt: number | null = null;
+  let nextUpdateTierSeq = 0;
   let globalCancelEpoch = 0;
   const novelCancelEpochs = new Map<string, number>();
   const pendingEnqueues = new Map<string, Promise<void>>();
@@ -210,7 +225,9 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
   const hasHigherPriorityForLow = (): boolean =>
     hasHigherPriorityForUpdate() ||
     updateQueue.length > 0 ||
-    activeUpdateNovelId !== null;
+    activeUpdateNovelId !== null ||
+    rateLimitedQueue.length > 0 ||
+    activeRateLimitedTask !== null;
 
   const hasRefreshTaskForNovel = (novelId: string): boolean =>
     (activeHighOrMediumTask?.kind === "refreshIndex" &&
@@ -294,6 +311,16 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
         const [removed] = mediumQueue.splice(i, 1);
         removed.aborted = true;
         settlePrefetchTask(removed);
+      }
+    }
+  };
+
+  const cancelQueuedRateLimited = (novelId?: string): void => {
+    for (let i = rateLimitedQueue.length - 1; i >= 0; i--) {
+      if (novelId === undefined || rateLimitedQueue[i].novelId === novelId) {
+        const [removed] = rateLimitedQueue.splice(i, 1);
+        removed.aborted = true;
+        removed.resolve(null);
       }
     }
   };
@@ -462,7 +489,7 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
       return;
     }
     activeAbortReason = reason;
-    activeAbortController.abort();
+    activeAbortController.abort(reason);
   };
 
   const runPrefetchTask = async (task: PrefetchTask): Promise<void> => {
@@ -844,6 +871,108 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
     }
   };
 
+  const runRateLimitedStep = async (task: RateLimitedTask): Promise<void> => {
+    if (task.aborted || disposed) {
+      task.resolve(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    activeRateLimitedTask = task;
+    activeAbortController = controller;
+    activeAbortReason = null;
+
+    let shouldRequeueOnPreempt = false;
+    let settled = false;
+
+    const resolveNull = (): void => {
+      if (!settled) {
+        settled = true;
+        task.resolve(null);
+      }
+    };
+
+    const checkAborted = (): boolean => {
+      if (!controller.signal.aborted) {
+        return false;
+      }
+      if (activeAbortReason === "preempted" && !task.aborted && !disposed) {
+        shouldRequeueOnPreempt = true;
+      }
+      return true;
+    };
+
+    try {
+      syncActiveBatchesStatus(true);
+      if (checkAborted()) {
+        return;
+      }
+
+      if (prefetchIntervalMs > 0 && lastNetworkRequestCompletedAt !== null) {
+        const remainingMs =
+          prefetchIntervalMs - (Date.now() - lastNetworkRequestCompletedAt);
+        if (remainingMs > 0) {
+          activeRateLimitedSleeping = true;
+          try {
+            await delay(remainingMs, controller.signal);
+          } catch {
+            checkAborted();
+            return;
+          } finally {
+            activeRateLimitedSleeping = false;
+          }
+        }
+      }
+
+      if (checkAborted()) {
+        return;
+      }
+      if (task.aborted || disposed) {
+        resolveNull();
+        return;
+      }
+
+      let result: unknown;
+      try {
+        result = await task.fn(controller.signal);
+      } finally {
+        if (!controller.signal.aborted) {
+          lastNetworkRequestCompletedAt = Date.now();
+        }
+      }
+
+      if (checkAborted()) {
+        return;
+      }
+      if (task.aborted || disposed) {
+        resolveNull();
+        return;
+      }
+      settled = true;
+      task.resolve(result);
+    } catch (err: unknown) {
+      if (checkAborted()) {
+        return;
+      }
+      if (task.aborted || disposed) {
+        resolveNull();
+        return;
+      }
+      settled = true;
+      task.reject(err);
+    } finally {
+      if (shouldRequeueOnPreempt && !task.aborted && !disposed) {
+        rateLimitedQueue.unshift(task);
+      } else {
+        resolveNull();
+      }
+      activeRateLimitedTask = null;
+      activeRateLimitedSleeping = false;
+      activeAbortController = null;
+      activeAbortReason = null;
+    }
+  };
+
   const runLowStep = async (batch: NovelBatchState): Promise<void> => {
     const chapterIndex = batch.remainingChapterIndexes[0];
     const controller = new AbortController();
@@ -975,8 +1104,17 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
         task: mediumQueue.shift()! as PrefetchTask & { priority: "medium" },
       };
     }
+    if (updateQueue.length > 0 && rateLimitedQueue.length > 0) {
+      if (updateQueue[0].seq <= rateLimitedQueue[0].seq) {
+        return { kind: "update", entry: updateQueue.shift()! };
+      }
+      return { kind: "rateLimited", task: rateLimitedQueue.shift()! };
+    }
     if (updateQueue.length > 0) {
       return { kind: "update", entry: updateQueue.shift()! };
+    }
+    if (rateLimitedQueue.length > 0) {
+      return { kind: "rateLimited", task: rateLimitedQueue.shift()! };
     }
     if (lowNovelOrder.length > 0) {
       const batch = batches.get(lowNovelOrder[0])!;
@@ -1014,6 +1152,8 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
               activeWorkPromise = runPrefetchTask(next.task);
             } else if (next.kind === "update") {
               activeWorkPromise = runUpdateStep(next.entry);
+            } else if (next.kind === "rateLimited") {
+              activeWorkPromise = runRateLimitedStep(next.task);
             } else {
               syncActiveBatchesStatus(false);
               activeWorkPromise = runLowStep(next.batch);
@@ -1096,13 +1236,17 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
           () =>
             activeHighOrMediumTask?.priority === "medium" ||
             activeUpdateNovelId !== null ||
+            activeRateLimitedTask !== null ||
             activeLowNovelId !== null,
         );
       } else {
         mediumQueue.push(task);
         abortActiveIf(
           "preempted",
-          () => activeLowSleeping || activeUpdateSleeping,
+          () =>
+            activeLowSleeping ||
+            activeUpdateSleeping ||
+            activeRateLimitedSleeping,
         );
       }
 
@@ -1174,7 +1318,7 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
           continue;
         }
 
-        added.push({ novelId, force });
+        added.push({ novelId, force, seq: nextUpdateTierSeq++ });
       }
 
       const validAdded = added.filter(
@@ -1301,6 +1445,7 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
         () =>
           activeHighOrMediumTask?.priority === "medium" ||
           activeUpdateNovelId !== null ||
+          activeRateLimitedTask !== null ||
           activeLowNovelId !== null,
       );
       syncActiveBatchesStatus(true);
@@ -1487,6 +1632,7 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
   ) => {
     bumpNovelCancelEpoch(novelId);
     cancelQueuedPrefetches(novelId);
+    cancelQueuedRateLimited(novelId);
 
     const removedUpdateFromQueue = removeNovelFromUpdateQueue(novelId);
     const isActiveUpdateMatch =
@@ -1504,11 +1650,15 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
     if (activeHighOrMediumTask && activeHighOrMediumTask.novelId === novelId) {
       activeHighOrMediumTask.aborted = true;
     }
+    if (activeRateLimitedTask && activeRateLimitedTask.novelId === novelId) {
+      activeRateLimitedTask.aborted = true;
+    }
 
     const isMatchingActive = (): boolean =>
       activeLowNovelId === novelId ||
       activeHighOrMediumTask?.novelId === novelId ||
-      activeUpdateNovelId === novelId;
+      activeUpdateNovelId === novelId ||
+      activeRateLimitedTask?.novelId === novelId;
 
     abortActiveIf("cancelled", isMatchingActive);
 
@@ -1563,6 +1713,7 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
   const cancelAllTasks: CacheScheduler["cancelAllTasks"] = async (options) => {
     globalCancelEpoch += 1;
     cancelQueuedPrefetches();
+    cancelQueuedRateLimited();
     updateQueue.length = 0;
     const affectedNovelIds = Array.from(
       new Set([...batches.keys(), ...pendingEnqueues.keys()]),
@@ -1580,6 +1731,9 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
 
     if (activeHighOrMediumTask) {
       activeHighOrMediumTask.aborted = true;
+    }
+    if (activeRateLimitedTask) {
+      activeRateLimitedTask.aborted = true;
     }
 
     abortActiveIf("cancelled", () => true);
@@ -1732,6 +1886,7 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
     disposed = true;
     globalCancelEpoch += 1;
     cancelQueuedPrefetches();
+    cancelQueuedRateLimited();
     updateQueue.length = 0;
     for (const batch of batches.values()) {
       batch.remainingChapterIndexes = [];
@@ -1743,14 +1898,38 @@ export function createCacheScheduler(deps: CacheSchedulerDeps): CacheScheduler {
     if (activeHighOrMediumTask) {
       activeHighOrMediumTask.aborted = true;
     }
+    if (activeRateLimitedTask) {
+      activeRateLimitedTask.aborted = true;
+    }
     abortActiveIf("cancelled", () => true);
     listenersByNovel.clear();
     updateListeners.clear();
     novelUpdatedListeners.clear();
   };
 
-  const runRateLimitedTask: CacheScheduler["runRateLimitedTask"] = async () =>
-    null;
+  const runRateLimitedTask: CacheScheduler["runRateLimitedTask"] = async <T>(
+    fn: (signal: AbortSignal) => Promise<T>,
+    options?: { novelId?: string },
+  ): Promise<T | null> => {
+    if (disposed) {
+      return null;
+    }
+
+    return await new Promise<T | null>((resolve, reject) => {
+      const task: RateLimitedTask = {
+        novelId: options?.novelId,
+        seq: nextUpdateTierSeq++,
+        aborted: false,
+        fn,
+        resolve: resolve as (value: unknown) => void,
+        reject,
+      };
+      rateLimitedQueue.push(task);
+      abortActiveIf("preempted", () => activeLowNovelId !== null);
+      syncActiveBatchesStatus(true);
+      kickWorker();
+    });
+  };
 
   return {
     enqueuePrefetch,

@@ -407,17 +407,6 @@ export const ServiceProvider: React.FC<ServiceProviderProps> = ({
             ? new CapacitorWebViewDomBridge()
             : defaults.webViewDomBridge);
 
-        const syncEngine =
-          services?.syncEngine ??
-          new SyncEngine({
-            bridge: cloudSyncBridge,
-            novelRepository,
-            chapterRepository,
-            appSettingsRepository,
-            parserRegistry,
-            httpClient,
-          });
-
         const resolvedFetchFullNovelIndex =
           services?.fetchFullNovelIndex ?? fetchFullNovelIndex;
 
@@ -435,6 +424,18 @@ export const ServiceProvider: React.FC<ServiceProviderProps> = ({
           }
           cacheScheduler = ownedCacheSchedulerRef.current;
         }
+
+        const syncEngine =
+          services?.syncEngine ??
+          new SyncEngine({
+            bridge: cloudSyncBridge,
+            novelRepository,
+            chapterRepository,
+            appSettingsRepository,
+            parserRegistry,
+            httpClient,
+            cacheScheduler,
+          });
 
         const newContext: ServiceContextValue = {
           httpClient,

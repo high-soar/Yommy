@@ -6638,32 +6638,34 @@ describe("createCacheScheduler", () => {
     };
 
     it("UpdateCheckProgress を変更せず独立キューで実行し、updateQueue と到着順 FIFO で直列化されること", async () => {
+      const workId1 = "16817330658027219001";
+      const workId2 = "16817330658027219002";
       const n1 = await seedNovel(novelRepo, chapterRepo, {
-        workId: "rl-fifo-1",
+        workId: workId1,
         chapterCount: 2,
       });
       const n2 = await seedNovel(novelRepo, chapterRepo, {
-        workId: "rl-fifo-2",
+        workId: workId2,
         chapterCount: 2,
       });
       const order: string[] = [];
       const http = new MockHttpClient();
-      http.setResponse(`https://kakuyomu.jp/works/rl-fifo-1`, async () => {
+      http.setResponse(`https://kakuyomu.jp/works/${workId1}`, async () => {
         order.push("update:n1");
         return {
           status: 200,
-          url: "https://kakuyomu.jp/works/rl-fifo-1",
+          url: `https://kakuyomu.jp/works/${workId1}`,
           headers: {},
-          html: buildIndexHtml("rl-fifo-1", 2),
+          html: buildIndexHtml(workId1, 2),
         };
       });
-      http.setResponse(`https://kakuyomu.jp/works/rl-fifo-2`, async () => {
+      http.setResponse(`https://kakuyomu.jp/works/${workId2}`, async () => {
         order.push("update:n2");
         return {
           status: 200,
-          url: "https://kakuyomu.jp/works/rl-fifo-2",
+          url: `https://kakuyomu.jp/works/${workId2}`,
           headers: {},
-          html: buildIndexHtml("rl-fifo-2", 2),
+          html: buildIndexHtml(workId2, 2),
         };
       });
       const sched = createCacheScheduler({
