@@ -989,9 +989,9 @@ test.describe("SCN-05 (Issue #342): 画面ロック・復帰時のクラウド�
     );
     await expect(dialog).toBeVisible();
 
-    // 6. 「第3話へ移動する」押下で第3話へ遷移すること
+    // 6. 「第3話（0%）へ移動する」押下で第3話へ遷移すること
     const moveButton = page.getByTestId("bookmark-conflict-move-button");
-    await expect(moveButton).toHaveText("第3話へ移動する");
+    await expect(moveButton).toHaveText("第3話（0%）へ移動する");
     await moveButton.click();
 
     await expect(dialog).not.toBeVisible();
@@ -1036,7 +1036,7 @@ test.describe("SCN-05 (Issue #342): 画面ロック・復帰時のクラウド�
       )
       .toBeGreaterThan(0);
 
-    // 2. 他端末の第3話と競合させて「第1話のまま読む」選択時は第1話のまま新しい lastReadAt でリモート同期されること
+    // 2. 他端末の第3話と競合させて「第1話（100%）のまま読む」選択時は第1話のまま新しい lastReadAt でリモート同期されること
     await advanceMockClock(page, 10_000);
     const remoteConflictIso = await page.evaluate(() =>
       new Date(Date.now() - 1_000).toISOString(),
@@ -1050,7 +1050,7 @@ test.describe("SCN-05 (Issue #342): 画面ロック・復帰時のクラウド�
     const dialog = page.getByTestId("bookmark-conflict-dialog");
     await expect(dialog).toBeVisible({ timeout: 10000 });
     const keepButton = page.getByTestId("bookmark-conflict-keep-button");
-    await expect(keepButton).toHaveText("第1話のまま読む");
+    await expect(keepButton).toHaveText("第1話（100%）のまま読む");
     await keepButton.click();
 
     await expect(dialog).not.toBeVisible();
