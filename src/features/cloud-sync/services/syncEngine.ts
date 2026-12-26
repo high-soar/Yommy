@@ -37,6 +37,29 @@ export interface PullMergeResult {
   mergedNovels: number;
 }
 
+export interface ReaderConflictCandidate {
+  novelId: string;
+  remoteChapterIndex: number;
+  remoteScrollProgress: number;
+  remoteLastReadAt: string | null;
+  remoteTotalChapters: number;
+  /** ローカル DB 更新前のしおり話数・進捗・最終閲覧日時 */
+  localChapterIndex: number | null;
+  localScrollProgress: number;
+  localLastReadAt: string | null;
+}
+
+export type ActiveReaderConflictAction = "apply" | "conflict";
+
+export interface ActiveReaderConflictHandler {
+  /** 現在リーダーで開いている作品 ID を返す（対象外・未表示時は null） */
+  getActiveNovelId(): string | null;
+  /** Stage 1 マージ時にリモートしおりを DB へ即適用してよいか、競合ダイアログ対象かを判定する */
+  evaluateRemoteBookmark(
+    candidate: ReaderConflictCandidate,
+  ): ActiveReaderConflictAction;
+}
+
 /**
  * オブジェクトおよび子孫のプロパティ名にプロトタイプ汚染の危険性がないか再帰的に検査する
  */
@@ -383,6 +406,20 @@ export class SyncEngine {
     return () => {
       this.pullCompletedListeners.delete(listener);
     };
+  }
+
+  registerActiveReaderHandler(
+    _handler: ActiveReaderConflictHandler,
+  ): () => void {
+    return () => {};
+  }
+
+  clearPendingConflictBookmark(_novelId: string): void {
+    // stub for Red step
+  }
+
+  getLastPullCompletedAt(): number | null {
+    return null;
   }
 
   private notifyPullCompleted(result: PullMergeResult): void {
