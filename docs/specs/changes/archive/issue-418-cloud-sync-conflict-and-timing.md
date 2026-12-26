@@ -3,7 +3,7 @@ type: spec-delta
 title: "Google Drive同期前の読書開始時におけるしおり上書き防止（進捗競合ダイアログ選択）と同期タイミング・順序の改善"
 description: "Issue #418 に対する差分仕様。リーダー表示中のしおり進捗競合ダイアログ選択（話数差または同一話20%以上かつpaged時2ページ以上）、SyncEngine 2段階Pull/双方向Push・ActiveReaderConflictHandler・CacheScheduler.runRateLimitedTask 連携、アプリルート統一自動Pull（起動時・visible 60sクールダウン）と hidden/exitApp Push フラッシュ保護、テスト計画、Sub-issue 3本分割計画、および実機検証計画（HO-44）。"
 issue: "#418"
-status: "Review (#418)"
+status: "Completed (Archived)"
 updated: "2026-12-26"
 tags:
   - delta

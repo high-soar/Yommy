@@ -69,7 +69,7 @@ tags:
   - ho-43
   - ho-44
 related_specs:
-  - docs/specs/changes/issue-418-cloud-sync-conflict-and-timing.md
+  - docs/specs/changes/archive/issue-418-cloud-sync-conflict-and-timing.md
   - docs/specs/changes/archive/issue-395-background-update-check-queue.md
   - docs/specs/changes/archive/issue-394-reader-seekbar-ux.md
   - docs/specs/changes/archive/issue-375-bookmark-advance-on-update.md

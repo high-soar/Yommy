@@ -86,7 +86,7 @@ tags:
   - conflict-dialog
   - ho-44
 related_specs:
-  - docs/specs/changes/issue-418-cloud-sync-conflict-and-timing.md
+  - docs/specs/changes/archive/issue-418-cloud-sync-conflict-and-timing.md
   - docs/quality/reports/v1.4-reader-seekbar-and-background-update-queue.md
   - docs/quality/archive/v1.4-reader-seekbar-and-background-update-queue-log.md
   - docs/specs/changes/archive/issue-395-background-update-check-queue.md
