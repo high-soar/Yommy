@@ -966,6 +966,101 @@ export class SyncEngine {
     return { appliedLocalChangesCount, deferredTocTargets };
   }
 
+  private async isTargetBlockedByLocalTombstone(
+    target: DeferredTocTarget,
+  ): Promise<boolean> {
+    const tombstones =
+      (await this.deps.novelRepository.getDeletedNovels?.()) ?? [];
+    const tombstoneMap = new Map(tombstones.map((t) => [t.id, t.deletedAt]));
+    if (
+      await this.isBlockedByLocalTombstone(
+        target.novelId,
+        target.remoteNovel,
+        tombstoneMap,
+      )
+    ) {
+      this.pendingConflictBookmarks.delete(target.novelId);
+      return true;
+    }
+    return false;
+  }
+
+  private async applyStage2ReconciledFields(
+    target: DeferredTocTarget,
+    reloaded: NovelRecord,
+    source: "pull" | "push",
+  ): Promise<number> {
+    const chapters = await this.deps.chapterRepository.listChaptersByNovelId(
+      target.novelId,
+    );
+    const pending = this.pendingConflictBookmarks.get(target.novelId);
+    const isOlderThanPending =
+      pending !== undefined &&
+      this.parseTimestamp(pending.lastReadAt) >
+        this.parseTimestamp(target.remoteNovel.lastReadAt);
+    const isOlderThanLocal =
+      this.parseTimestamp(reloaded.lastReadAt) >
+      this.parseTimestamp(target.remoteNovel.lastReadAt);
+
+    if (
+      this.isOutOfRangeProvisionalSuperseded(
+        pending,
+        this.parseTimestamp(reloaded.lastReadAt),
+      )
+    ) {
+      // HTTP 待機中にローカル読書が進んだ場合は範囲外暫定保護を解除し、後続 Push の巻き戻しを防止 (R1-02)
+      this.pendingConflictBookmarks.delete(target.novelId);
+    }
+
+    const isActiveInReader =
+      this.activeReaderHandler?.getActiveNovelId() === target.novelId;
+    const skipBookmark =
+      isOlderThanPending || (isOlderThanLocal && isActiveInReader);
+
+    return this.applyExistingNovelFields(
+      target.novelId,
+      target.remoteNovel,
+      reloaded,
+      chapters,
+      skipBookmark,
+      source,
+    );
+  }
+
+  private async reconcileJoinedStage2Target(
+    target: DeferredTocTarget,
+    source: "pull" | "push",
+  ): Promise<boolean> {
+    try {
+      return await this.runExclusive(async () => {
+        if (await this.isTargetBlockedByLocalTombstone(target)) {
+          return false;
+        }
+
+        const currentLocal = await this.deps.novelRepository.getNovelById(
+          target.novelId,
+        );
+        if (!currentLocal) {
+          this.pendingConflictBookmarks.delete(target.novelId);
+          return false;
+        }
+
+        const applied = await this.applyStage2ReconciledFields(
+          target,
+          currentLocal,
+          source,
+        );
+        return applied > 0;
+      });
+    } catch (err) {
+      console.warn(
+        `[SyncEngine] Stage 2 joined reconciliation failed for novel ${target.novelId}, skipping:`,
+        err,
+      );
+      return false;
+    }
+  }
+
   private async runSingleStage2Target(
     target: DeferredTocTarget,
     source: "pull" | "push",
@@ -975,19 +1070,7 @@ export class SyncEngine {
         signal?: AbortSignal,
       ): Promise<ParsedNovelIndex | null> => {
         const stillValid = await this.runExclusiveAbortable(async () => {
-          const tombstones =
-            (await this.deps.novelRepository.getDeletedNovels?.()) ?? [];
-          const tombstoneMap = new Map(
-            tombstones.map((t) => [t.id, t.deletedAt]),
-          );
-          if (
-            await this.isBlockedByLocalTombstone(
-              target.novelId,
-              target.remoteNovel,
-              tombstoneMap,
-            )
-          ) {
-            this.pendingConflictBookmarks.delete(target.novelId);
+          if (await this.isTargetBlockedByLocalTombstone(target)) {
             return false;
           }
           if (target.kind === "existing") {
@@ -1023,19 +1106,7 @@ export class SyncEngine {
       }
 
       return await this.runExclusive(async () => {
-        const tombstones =
-          (await this.deps.novelRepository.getDeletedNovels?.()) ?? [];
-        const tombstoneMap = new Map(
-          tombstones.map((t) => [t.id, t.deletedAt]),
-        );
-        if (
-          await this.isBlockedByLocalTombstone(
-            target.novelId,
-            target.remoteNovel,
-            tombstoneMap,
-          )
-        ) {
-          this.pendingConflictBookmarks.delete(target.novelId);
+        if (await this.isTargetBlockedByLocalTombstone(target)) {
           return false;
         }
 
@@ -1068,37 +1139,8 @@ export class SyncEngine {
           this.pendingConflictBookmarks.delete(target.novelId);
           return false;
         }
-        const chapters =
-          await this.deps.chapterRepository.listChaptersByNovelId(
-            target.novelId,
-          );
-        const pending = this.pendingConflictBookmarks.get(target.novelId);
-        const isOlderThanPending =
-          pending !== undefined &&
-          this.parseTimestamp(pending.lastReadAt) >
-            this.parseTimestamp(target.remoteNovel.lastReadAt);
-        const isOlderThanLocal =
-          this.parseTimestamp(reloaded.lastReadAt) >
-          this.parseTimestamp(target.remoteNovel.lastReadAt);
 
-        if (
-          this.isOutOfRangeProvisionalSuperseded(
-            pending,
-            this.parseTimestamp(reloaded.lastReadAt),
-          )
-        ) {
-          // HTTP 待機中にローカル読書が進んだ場合は範囲外暫定保護を解除し、後続 Push の巻き戻しを防止 (R1-02)
-          this.pendingConflictBookmarks.delete(target.novelId);
-        }
-
-        await this.applyExistingNovelFields(
-          target.novelId,
-          target.remoteNovel,
-          reloaded,
-          chapters,
-          isOlderThanPending || isOlderThanLocal,
-          source,
-        );
+        await this.applyStage2ReconciledFields(target, reloaded, source);
         return true;
       });
     } catch (err) {
@@ -1122,7 +1164,13 @@ export class SyncEngine {
         if (source === "pull") {
           const merged = await existingTask;
           if (merged) {
-            stage2MergedCount++;
+            const appliedAny = await this.reconcileJoinedStage2Target(
+              target,
+              source,
+            );
+            if (appliedAny) {
+              stage2MergedCount++;
+            }
           }
         }
         continue;

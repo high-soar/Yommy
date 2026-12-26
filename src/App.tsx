@@ -89,11 +89,12 @@ export const AppContent: React.FC<AppContentProps> = ({
   const [showExitToast, setShowExitToast] = useState(initialShowExitToast);
   const lastBackPressTimeRef = useRef<number>(0);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const isExitingRef = useRef<boolean>(false);
-  const exitFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     let isEffectActive = true;
+    let isExiting = false;
+    let exitFlushTimer: ReturnType<typeof setTimeout> | null = null;
+    let resolveExitFlushTimeout: (() => void) | null = null;
 
     const clearToastTimer = () => {
       if (toastTimerRef.current) {
@@ -103,14 +104,15 @@ export const AppContent: React.FC<AppContentProps> = ({
     };
 
     const clearExitFlushTimer = () => {
-      if (exitFlushTimerRef.current) {
-        clearTimeout(exitFlushTimerRef.current);
-        exitFlushTimerRef.current = null;
+      if (exitFlushTimer) {
+        clearTimeout(exitFlushTimer);
+        exitFlushTimer = null;
       }
+      resolveExitFlushTimeout = null;
     };
 
     const removeListener = appBridge.addBackButtonListener(async () => {
-      if (router.isBackNavigationBlocked?.() || isExitingRef.current) {
+      if (router.isBackNavigationBlocked?.() || isExiting) {
         return;
       }
 
@@ -118,7 +120,7 @@ export const AppContent: React.FC<AppContentProps> = ({
       if (router.route.name === "bookshelf") {
         const now = Date.now();
         if (now - lastBackPressTimeRef.current <= 2000) {
-          isExitingRef.current = true;
+          isExiting = true;
           lastBackPressTimeRef.current = 0;
           clearToastTimer();
           setShowExitToast(false);
@@ -127,8 +129,10 @@ export const AppContent: React.FC<AppContentProps> = ({
               syncEngineRef.current?.flushDebouncedPush?.().catch(() => {}) ??
                 Promise.resolve(),
               new Promise<void>((resolve) => {
-                exitFlushTimerRef.current = setTimeout(() => {
-                  exitFlushTimerRef.current = null;
+                resolveExitFlushTimeout = resolve;
+                exitFlushTimer = setTimeout(() => {
+                  exitFlushTimer = null;
+                  resolveExitFlushTimeout = null;
                   resolve();
                 }, EXIT_PUSH_FLUSH_TIMEOUT_MS);
               }),
@@ -137,13 +141,12 @@ export const AppContent: React.FC<AppContentProps> = ({
             clearExitFlushTimer();
           }
           if (!isEffectActive) {
-            isExitingRef.current = false;
             return;
           }
           try {
             await appBridge.exitApp();
           } finally {
-            isExitingRef.current = false;
+            isExiting = false;
           }
         } else {
           lastBackPressTimeRef.current = now;
@@ -166,7 +169,9 @@ export const AppContent: React.FC<AppContentProps> = ({
       isEffectActive = false;
       removeListener();
       clearToastTimer();
+      const resolvePendingTimeout = resolveExitFlushTimeout;
       clearExitFlushTimer();
+      resolvePendingTimeout?.();
       setShowExitToast(false);
     };
   }, [appBridge, router]);
