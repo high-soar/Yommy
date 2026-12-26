@@ -7,12 +7,43 @@ export interface BookmarkConflictDialogProps {
   currentChapterIndex: number;
   /** 他端末で更新されたクラウド同期しおりのエピソード連番 */
   remoteChapterIndex: number;
+  /** 現在位置の進捗率（0.0〜1.0、省略時はレガシー文言互換） */
+  currentScrollProgress?: number;
+  /** 他端末位置の進捗率（0.0〜1.0、省略時はレガシー文言互換） */
+  remoteScrollProgress?: number;
+  /** 実効表示モード（同一話かつ "paged" 時はページ番号も併記） */
+  effectivePagingMode?: "paged" | "scroll";
+  /** 同一話かつ "paged" 時の現在ページ番号 */
+  currentPage?: number;
+  /** 同一話かつ "paged" 時の他端末ページ番号 */
+  remotePage?: number;
   /** 解決アクション（移動／維持）の実行中フラグ */
   isResolving?: boolean;
-  /** 「第{remoteChapterIndex}話へ移動する」押下時のコールバック */
+  /** 移動ボタン押下時のコールバック */
   onMoveToRemote?: () => void;
-  /** 「第{currentChapterIndex}話のまま読む」押下時のコールバック */
+  /** 維持ボタン押下時のコールバック */
   onKeepCurrent?: () => void;
+}
+
+function clampProgressPercent(progress: number): number {
+  const clamped = Math.max(
+    0,
+    Math.min(1, Number.isFinite(progress) ? progress : 0),
+  );
+  return Math.round(clamped * 100);
+}
+
+function formatConflictPositionLabel(
+  chapterIndex: number,
+  progress: number,
+  includePage: boolean,
+  page?: number,
+): string {
+  const percent = clampProgressPercent(progress);
+  if (includePage && page !== undefined) {
+    return `第${chapterIndex}話 ${page}ページ目（${percent}%）`;
+  }
+  return `第${chapterIndex}話（${percent}%）`;
 }
 
 /**
@@ -25,6 +56,11 @@ export const BookmarkConflictDialog: React.FC<BookmarkConflictDialogProps> = ({
   isOpen,
   currentChapterIndex,
   remoteChapterIndex,
+  currentScrollProgress,
+  remoteScrollProgress,
+  effectivePagingMode,
+  currentPage,
+  remotePage,
   isResolving = false,
   onMoveToRemote,
   onKeepCurrent,
@@ -85,6 +121,34 @@ export const BookmarkConflictDialog: React.FC<BookmarkConflictDialogProps> = ({
     return null;
   }
 
+  const hasProgressInfo =
+    currentScrollProgress !== undefined || remoteScrollProgress !== undefined;
+  const includePage =
+    currentChapterIndex === remoteChapterIndex &&
+    effectivePagingMode === "paged" &&
+    currentPage !== undefined &&
+    remotePage !== undefined;
+
+  const currentLabel = hasProgressInfo
+    ? formatConflictPositionLabel(
+        currentChapterIndex,
+        currentScrollProgress ?? 0,
+        includePage,
+        currentPage,
+      )
+    : `第${currentChapterIndex}話`;
+  const remoteLabel = hasProgressInfo
+    ? formatConflictPositionLabel(
+        remoteChapterIndex,
+        remoteScrollProgress ?? 0,
+        includePage,
+        remotePage,
+      )
+    : `第${remoteChapterIndex}話`;
+  const message = hasProgressInfo
+    ? `別の端末で${remoteLabel}まで読み進められています（現在は${currentLabel}を表示中）。どちらの位置から読みますか？`
+    : `別の端末で${remoteLabel}まで読み進められています（現在は${currentLabel}を表示中）。どちらの話から読みますか？`;
+
   return (
     <div
       data-testid="bookmark-conflict-backdrop"
@@ -112,8 +176,7 @@ export const BookmarkConflictDialog: React.FC<BookmarkConflictDialogProps> = ({
           data-testid="bookmark-conflict-message"
           className="text-sm text-slate-600 dark:text-slate-300 mb-6 leading-relaxed"
         >
-          別の端末で第{remoteChapterIndex}話まで読み進められています（現在は第
-          {currentChapterIndex}話を表示中）。どちらの話から読みますか？
+          {message}
         </p>
 
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-end gap-3">
@@ -124,7 +187,7 @@ export const BookmarkConflictDialog: React.FC<BookmarkConflictDialogProps> = ({
             disabled={isResolving}
             className="px-4 py-2.5 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg transition-colors disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
           >
-            第{currentChapterIndex}話のまま読む
+            {currentLabel}のまま読む
           </button>
           <button
             type="button"
@@ -133,7 +196,7 @@ export const BookmarkConflictDialog: React.FC<BookmarkConflictDialogProps> = ({
             disabled={isResolving}
             className="px-4 py-2.5 text-xs font-medium bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg transition-colors shadow-xs focus:outline-hidden focus:ring-2 focus:ring-emerald-500 disabled:opacity-50 disabled:bg-emerald-400 cursor-pointer disabled:cursor-not-allowed"
           >
-            第{remoteChapterIndex}話へ移動する
+            {remoteLabel}へ移動する
           </button>
         </div>
       </div>

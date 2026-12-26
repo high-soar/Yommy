@@ -43,6 +43,36 @@ export const Resolving: Story = {
 };
 
 /**
+ * 同一話・ページめくりモード時の進捗競合確認モーダル
+ */
+export const SameChapterPaged: Story = {
+  name: "同一話・ページめくりモード（ページ番号・進捗率併記）",
+  args: {
+    currentChapterIndex: 3,
+    remoteChapterIndex: 3,
+    currentScrollProgress: 0.1,
+    remoteScrollProgress: 0.6,
+    effectivePagingMode: "paged",
+    currentPage: 2,
+    remotePage: 12,
+  },
+};
+
+/**
+ * 異なる話数またはスクロールモード時の進捗競合確認モーダル
+ */
+export const ScrollOrDifferentChapter: Story = {
+  name: "別話／スクロールモード（進捗率表示）",
+  args: {
+    currentChapterIndex: 10,
+    remoteChapterIndex: 15,
+    currentScrollProgress: 0,
+    remoteScrollProgress: 0.4,
+    effectivePagingMode: "scroll",
+  },
+};
+
+/**
  * ダイアログ非表示状態（非描画）
  */
 export const Closed: Story = {
