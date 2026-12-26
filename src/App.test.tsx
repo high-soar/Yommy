@@ -24,6 +24,7 @@ import * as RankingContainerModule from "./features/ranking/components/RankingCo
 import * as SettingsContainerModule from "./features/settings/components/SettingsContainer";
 import * as WebViewImportContainerModule from "./features/webview-import/components/WebViewImportContainer";
 import * as BottomTabBarModule from "./shared/ui/BottomTabBar";
+import * as cacheSchedulerModule from "./features/cache/services/cacheScheduler";
 import type { CacheScheduler } from "./features/cache/types";
 import type { NovelRepository, NovelSummary } from "./storage/types";
 
@@ -76,6 +77,7 @@ describe("App コンポーネント", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -970,6 +972,283 @@ describe("App コンポーネント", () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+
+    it("本棚画面 (SCR-01) の2回バックキー終了フラッシュ待機中に3回目以降を連打しても flushDebouncedPush と exitApp が1回のみ呼ばれること (TR-13, R1-16)", async () => {
+      const { bookshelfSpy } = spyAllAppChildren();
+      const mockAppBridge = new MockAppBridge();
+      let releaseFlush!: () => void;
+      const mockSyncEngine = {
+        pullAndMerge: vi
+          .fn()
+          .mockResolvedValue({ pulled: false, mergedNovels: 0 }),
+        getLastPullCompletedAt: vi.fn(() => Date.now()),
+        subscribePullCompleted: vi.fn(() => () => {}),
+        flushDebouncedPush: vi.fn(
+          () =>
+            new Promise<void>((resolve) => {
+              releaseFlush = resolve;
+            }),
+        ),
+      };
+      const exitAppSpy = vi.spyOn(mockAppBridge, "exitApp");
+
+      render(
+        <ServiceProvider
+          services={{
+            appBridge: mockAppBridge,
+            syncEngine: mockSyncEngine as unknown as NonNullable<
+              React.ComponentProps<typeof ServiceProvider>["services"]
+            >["syncEngine"],
+          }}
+        >
+          <RouterProvider initialPath="/">
+            <AppContent />
+          </RouterProvider>
+        </ServiceProvider>,
+      );
+
+      await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
+        expect(bookshelfSpy).toHaveBeenCalled();
+      });
+
+      vi.useFakeTimers();
+      try {
+        // 1回目押下: トースト表示
+        await act(async () => {
+          await mockAppBridge.triggerBackButton();
+        });
+        expect(screen.getByTestId("exit-app-toast")).toBeInTheDocument();
+
+        // 2回目押下: 終了フラッシュ待機開始
+        let secondPress!: Promise<void>;
+        await act(async () => {
+          secondPress = mockAppBridge.triggerBackButton();
+          await Promise.resolve();
+        });
+        expect(mockSyncEngine.flushDebouncedPush).toHaveBeenCalledTimes(1);
+        expect(exitAppSpy).toHaveBeenCalledTimes(0);
+
+        // 3回目・4回目連打: 待機中のため no-op（多重 flush / 多重 exitApp しない）
+        let thirdPress!: Promise<void>;
+        let fourthPress!: Promise<void>;
+        await act(async () => {
+          thirdPress = mockAppBridge.triggerBackButton();
+          fourthPress = mockAppBridge.triggerBackButton();
+          await Promise.resolve();
+        });
+        expect(mockSyncEngine.flushDebouncedPush).toHaveBeenCalledTimes(1);
+        expect(exitAppSpy).toHaveBeenCalledTimes(0);
+        expect(screen.queryByTestId("exit-app-toast")).not.toBeInTheDocument();
+
+        // フラッシュ完了で exitApp が 1 回だけ呼ばれる
+        await act(async () => {
+          releaseFlush();
+          await Promise.all([secondPress, thirdPress, fourthPress]);
+        });
+        expect(mockSyncEngine.flushDebouncedPush).toHaveBeenCalledTimes(1);
+        expect(exitAppSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("本棚画面 (SCR-01) の終了フラッシュ待機中にアンマウントされた場合、タイマーが解放され遅延 exitApp が発火しないこと (TR-13, R1-16)", async () => {
+      const { bookshelfSpy } = spyAllAppChildren();
+      const mockAppBridge = new MockAppBridge();
+      let releaseFlush!: () => void;
+      const mockSyncEngine = {
+        pullAndMerge: vi
+          .fn()
+          .mockResolvedValue({ pulled: false, mergedNovels: 0 }),
+        getLastPullCompletedAt: vi.fn(() => Date.now()),
+        subscribePullCompleted: vi.fn(() => () => {}),
+        flushDebouncedPush: vi.fn(
+          () =>
+            new Promise<void>((resolve) => {
+              releaseFlush = resolve;
+            }),
+        ),
+      };
+      const exitAppSpy = vi.spyOn(mockAppBridge, "exitApp");
+
+      const { unmount } = render(
+        <ServiceProvider
+          services={{
+            appBridge: mockAppBridge,
+            syncEngine: mockSyncEngine as unknown as NonNullable<
+              React.ComponentProps<typeof ServiceProvider>["services"]
+            >["syncEngine"],
+          }}
+        >
+          <RouterProvider initialPath="/">
+            <AppContent />
+          </RouterProvider>
+        </ServiceProvider>,
+      );
+
+      await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
+        expect(bookshelfSpy).toHaveBeenCalled();
+      });
+
+      vi.useFakeTimers();
+      try {
+        await act(async () => {
+          await mockAppBridge.triggerBackButton();
+        });
+        let exitPromise!: Promise<void>;
+        await act(async () => {
+          exitPromise = mockAppBridge.triggerBackButton();
+          await Promise.resolve();
+        });
+        expect(mockSyncEngine.flushDebouncedPush).toHaveBeenCalledTimes(1);
+        expect(vi.getTimerCount()).toBe(1);
+
+        // フラッシュ待機中にアンマウント → タイムアウトタイマーが即座に解放される
+        unmount();
+        expect(vi.getTimerCount()).toBe(0);
+
+        // タイムアウト時間経過後も exitApp は発火しない
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(EXIT_PUSH_FLUSH_TIMEOUT_MS + 100);
+        });
+        expect(exitAppSpy).not.toHaveBeenCalled();
+
+        // その後 flushDebouncedPush が遅延解決しても exitApp は呼ばれない
+        await act(async () => {
+          releaseFlush();
+          await exitPromise;
+        });
+        expect(exitAppSpy).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("本棚画面 (SCR-01) の終了フラッシュがハング待機中に別画面へ遷移した後も、遷移先画面でハードウェア戻るボタンが正常動作し遅延 exitApp が発火しないこと (PR #434 Round 1: 5063379081)", async () => {
+      const { bookshelfSpy, searchSpy, bottomSpy } = spyAllAppChildren();
+      const mockAppBridge = new MockAppBridge();
+      const mockSyncEngine = {
+        pullAndMerge: vi
+          .fn()
+          .mockResolvedValue({ pulled: false, mergedNovels: 0 }),
+        getLastPullCompletedAt: vi.fn(() => Date.now()),
+        subscribePullCompleted: vi.fn(() => () => {}),
+        // 永遠に解決しないハング中の flushDebouncedPush
+        flushDebouncedPush: vi.fn(() => new Promise<void>(() => {})),
+      };
+      const exitAppSpy = vi.spyOn(mockAppBridge, "exitApp");
+
+      render(
+        <ServiceProvider
+          services={{
+            appBridge: mockAppBridge,
+            syncEngine: mockSyncEngine as unknown as NonNullable<
+              React.ComponentProps<typeof ServiceProvider>["services"]
+            >["syncEngine"],
+          }}
+        >
+          <RouterProvider initialPath="/">
+            <AppContent />
+          </RouterProvider>
+        </ServiceProvider>,
+      );
+
+      await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
+        expect(bookshelfSpy).toHaveBeenCalled();
+        expect(bottomSpy).toHaveBeenCalled();
+      });
+
+      vi.useFakeTimers();
+      try {
+        // 1回目押下 → 2回目押下でハングする flushDebouncedPush の待機へ入る
+        await act(async () => {
+          await mockAppBridge.triggerBackButton();
+        });
+        let exitListenerResolved = false;
+        let exitPromise!: Promise<void>;
+        await act(async () => {
+          exitPromise = mockAppBridge.triggerBackButton().then(() => {
+            exitListenerResolved = true;
+          });
+          await Promise.resolve();
+        });
+        expect(mockSyncEngine.flushDebouncedPush).toHaveBeenCalledTimes(1);
+        expect(vi.getTimerCount()).toBe(1);
+
+        // フラッシュ待機中に下部タブで検索画面 (/search) へ遷移する
+        const lastBottomProps = bottomSpy.mock.calls.at(-1)?.[0];
+        await act(async () => {
+          lastBottomProps?.onSelectSearch?.();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(searchSpy).toHaveBeenCalled();
+        expect(vi.getTimerCount()).toBe(0);
+        // 旧エフェクトの Promise.race もクリーンアップで即座に解放されること
+        expect(exitListenerResolved).toBe(true);
+        await exitPromise;
+
+        // 遷移先の検索画面で戻るボタンを押下 → 握りつぶされず本棚画面へ正常復帰すること
+        bookshelfSpy.mockClear();
+        await act(async () => {
+          await mockAppBridge.triggerBackButton();
+        });
+        expect(bookshelfSpy).toHaveBeenCalled();
+
+        // タイムアウト経過後も遅延 exitApp は一切発火しないこと
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(EXIT_PUSH_FLUSH_TIMEOUT_MS + 100);
+        });
+        expect(exitAppSpy).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("App に同一 appBridge を渡して再レンダリングしても ServiceProvider の services 参照が安定し再初期化されないこと (R1-28)", async () => {
+      const { bookshelfSpy } = spyAllAppChildren();
+      const mockAppBridge = new MockAppBridge();
+      const createSchedulerSpy = vi.spyOn(
+        cacheSchedulerModule,
+        "createCacheScheduler",
+      );
+
+      const { rerender } = render(
+        <App initialPath="/" appBridge={mockAppBridge} />,
+      );
+
+      await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
+        expect(bookshelfSpy).toHaveBeenCalled();
+      });
+
+      const initialServices = window.__yommyServices;
+      expect(createSchedulerSpy).toHaveBeenCalledTimes(1);
+
+      // 同一 appBridge で別 prop 変更を伴う再レンダリング
+      rerender(
+        <App
+          initialPath="/"
+          appBridge={mockAppBridge}
+          initialWorkUrl="https://kakuyomu.jp/works/16817330658027210412"
+        />,
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(createSchedulerSpy).toHaveBeenCalledTimes(1);
+      expect(window.__yommyServices?.databaseAdapter).toBe(
+        initialServices?.databaseAdapter,
+      );
+      expect(window.__yommyServices?.cacheScheduler).toBe(
+        initialServices?.cacheScheduler,
+      );
     });
 
     it("本棚画面 (SCR-01) で2秒以上経過後に再度戻るボタンを押下した場合は exitApp は呼ばれず再度トーストが表示されること (TR-13)", async () => {

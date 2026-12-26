@@ -18,7 +18,7 @@ import { createDefaultParserRegistry } from "../parsers/parserRegistry";
 import type { DatabaseAdapter } from "../storage/adapter/types";
 import {
   createInMemoryDb,
-  InMemoryDatabaseAdapter,
+  type InMemoryDatabaseAdapter,
 } from "../storage/adapter/inMemoryDb";
 import { CapacitorSqliteAdapter } from "../storage/adapter/capacitorSqlite";
 import { initializeDatabaseSchema } from "../storage/schema";
@@ -319,6 +319,16 @@ export async function createDefaultNativeSqliteAdapter(): Promise<CapacitorSqlit
   return adapter;
 }
 
+async function safeCloseDatabaseAdapter(
+  adapter: DatabaseAdapter,
+): Promise<void> {
+  try {
+    await adapter.close();
+  } catch {
+    // アンマウント破棄時のクローズ失敗は無視する
+  }
+}
+
 export const ServiceProvider: React.FC<ServiceProviderProps> = ({
   children,
   services,
@@ -330,13 +340,6 @@ export const ServiceProvider: React.FC<ServiceProviderProps> = ({
   // 非ネイティブのデフォルト生成物を初回レンダリング時のみ遅延生成し、isReady 遷移前後で参照を安定させる (R1-24)
   const fallbackDefaultsRef = useRef<FallbackDefaults | null>(null);
   const ownedCacheSchedulerRef = useRef<CacheScheduler | null>(null);
-
-  useEffect(() => {
-    return () => {
-      ownedCacheSchedulerRef.current?.dispose();
-      ownedCacheSchedulerRef.current = null;
-    };
-  }, []);
 
   useEffect(() => {
     let isMounted = true;
@@ -356,16 +359,38 @@ export const ServiceProvider: React.FC<ServiceProviderProps> = ({
         let databaseAdapter = services?.databaseAdapter;
         if (!databaseAdapter) {
           if (isNative) {
-            databaseAdapter = await createDefaultNativeSqliteAdapter();
+            const nativeAdapter = await createDefaultNativeSqliteAdapter();
+            if (!isMounted) {
+              await safeCloseDatabaseAdapter(nativeAdapter);
+              return;
+            }
+            databaseAdapter = nativeAdapter;
           } else {
             const storedBinary = getStoredDatabaseBinary();
-            const onUpdate = () => {
-              if (databaseAdapter instanceof InMemoryDatabaseAdapter) {
-                persistDatabaseBinary(databaseAdapter.exportBinary());
-              }
+            const adapterHolder: { current: InMemoryDatabaseAdapter | null } = {
+              current: null,
             };
-            databaseAdapter = await createInMemoryDb(storedBinary, onUpdate);
-            await initializeDatabaseSchema(databaseAdapter);
+            const onUpdate = () => {
+              if (!isMounted) {
+                return;
+              }
+              persistDatabaseBinary(adapterHolder.current!.exportBinary());
+            };
+            const inMemoryAdapter = await createInMemoryDb(
+              storedBinary,
+              onUpdate,
+            );
+            adapterHolder.current = inMemoryAdapter;
+            if (!isMounted) {
+              await safeCloseDatabaseAdapter(inMemoryAdapter);
+              return;
+            }
+            await initializeDatabaseSchema(inMemoryAdapter);
+            if (!isMounted) {
+              await safeCloseDatabaseAdapter(inMemoryAdapter);
+              return;
+            }
+            databaseAdapter = inMemoryAdapter;
           }
         }
 
@@ -412,17 +437,16 @@ export const ServiceProvider: React.FC<ServiceProviderProps> = ({
 
         let cacheScheduler = services?.cacheScheduler;
         if (!cacheScheduler) {
-          if (!ownedCacheSchedulerRef.current) {
-            ownedCacheSchedulerRef.current = createCacheScheduler({
-              novelRepository,
-              chapterRepository,
-              queueRepository,
-              httpClient,
-              parserRegistry,
-              fetchFullNovelIndex: resolvedFetchFullNovelIndex,
-            });
-          }
-          cacheScheduler = ownedCacheSchedulerRef.current;
+          const createdScheduler = createCacheScheduler({
+            novelRepository,
+            chapterRepository,
+            queueRepository,
+            httpClient,
+            parserRegistry,
+            fetchFullNovelIndex: resolvedFetchFullNovelIndex,
+          });
+          ownedCacheSchedulerRef.current = createdScheduler;
+          cacheScheduler = createdScheduler;
         }
 
         const syncEngine =
@@ -461,9 +485,7 @@ export const ServiceProvider: React.FC<ServiceProviderProps> = ({
           window.__yommyServices = newContext;
         }
 
-        if (isMounted) {
-          setContextValue(newContext);
-        }
+        setContextValue(newContext);
       } catch (err) {
         if (isMounted) {
           const error = err instanceof Error ? err : new Error(String(err));
@@ -497,6 +519,10 @@ export const ServiceProvider: React.FC<ServiceProviderProps> = ({
 
     return () => {
       isMounted = false;
+      if (ownedCacheSchedulerRef.current) {
+        ownedCacheSchedulerRef.current.dispose();
+        ownedCacheSchedulerRef.current = null;
+      }
     };
   }, [services]);
 
