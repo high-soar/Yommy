@@ -9,6 +9,15 @@ export const BOOKMARK_END_PROGRESS_THRESHOLD = 0.99;
 /** 連続スクロールモードで最下部到達を 1.0 に丸めるサブピクセル誤差許容幅（px） */
 export const SCROLL_END_SNAP_TOLERANCE_PX = 5;
 
+/** 同一話内しおり競合を判定する進捗率差の閾値（20%、Issue #418） */
+export const SAME_CHAPTER_CONFLICT_PROGRESS_THRESHOLD = 0;
+
+/** 同一話内しおり競合の浮動小数誤差許容値（Issue #418） */
+export const SAME_CHAPTER_CONFLICT_PROGRESS_EPSILON = 0;
+
+/** 同一話内・実効 paged モードで競合とみなす最小ページ差（Issue #418） */
+export const SAME_CHAPTER_CONFLICT_MIN_PAGE_DIFF = 0;
+
 /** しおり進捗率がエピソード末尾到達状態かを判定する */
 export function isBookmarkAtEnd(progress: number): boolean {
   return (
