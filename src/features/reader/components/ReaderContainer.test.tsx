@@ -19,7 +19,10 @@ import type {
 } from "../../../storage/types";
 import type { HttpClientBridge } from "../../../bridges/http/types";
 import type { ParserRegistry } from "../../../parsers/parserRegistry";
-import type { SyncEngine } from "../../cloud-sync/services/syncEngine";
+import type {
+  ActiveReaderConflictHandler,
+  SyncEngine,
+} from "../../cloud-sync/services/syncEngine";
 
 const {
   Default,
@@ -1877,6 +1880,39 @@ describe("ReaderContainer", () => {
   });
 
   describe("しおり競合確認ダイアログ統合と戻る操作抑止 (Issue #342)", () => {
+    const createConflictMockSyncEngine = () => {
+      let activeHandler: ActiveReaderConflictHandler | null = null;
+      let pullListener:
+        ((res: { pulled: boolean; mergedNovels: number }) => void) | null =
+        null;
+      const clearPendingConflictBookmark = vi.fn();
+      const mockSyncEngine = {
+        notifyChanged: vi.fn().mockResolvedValue(undefined),
+        subscribePullCompleted: vi.fn((listener) => {
+          pullListener = listener;
+          return () => {};
+        }),
+        registerActiveReaderHandler: vi.fn(
+          (handler: ActiveReaderConflictHandler) => {
+            activeHandler = handler;
+            return () => {
+              if (activeHandler === handler) {
+                activeHandler = null;
+              }
+            };
+          },
+        ),
+        clearPendingConflictBookmark,
+        flushDebouncedPush: vi.fn().mockResolvedValue(undefined),
+      } as unknown as SyncEngine;
+      return {
+        mockSyncEngine,
+        clearPendingConflictBookmark,
+        getActiveHandler: () => activeHandler,
+        getPullListener: () => pullListener,
+      };
+    };
+
     it("競合発生時は router.blockBackNavigation が有効化され popstate 離脱・flushBookmark が抑止され、「移動する」成功時にのみ URL が同期されること", async () => {
       const pageSpy = vi
         .spyOn(ReaderPageModule, "ReaderPage")
@@ -1887,17 +1923,8 @@ describe("ReaderContainer", () => {
         bookmarkScrollProgress: 0,
       });
       const { repo: chapterRepository } = createMockChapterRepo();
-
-      let pullListener:
-        ((res: { pulled: boolean; mergedNovels: number }) => void) | null =
-        null;
-      const mockSyncEngine = {
-        notifyChanged: vi.fn().mockResolvedValue(undefined),
-        subscribePullCompleted: vi.fn((listener) => {
-          pullListener = listener;
-          return () => {};
-        }),
-      } as unknown as SyncEngine;
+      const { mockSyncEngine, getActiveHandler } =
+        createConflictMockSyncEngine();
 
       render(
         <TestWrapper
@@ -1919,21 +1946,31 @@ describe("ReaderContainer", () => {
         );
       });
 
-      // 他端末が第3話へ進めた状態を模擬して Pull 完了通知
-      await novelRepository.updateBookmark(sampleNovel.id, 3, 0.5);
       updateBookmarkSpy.mockClear();
-
+      const remoteTs = new Date(Date.now() + 10_000).toISOString();
       await act(async () => {
-        pullListener?.({ pulled: true, mergedNovels: 1 });
+        getActiveHandler()?.evaluateRemoteBookmark({
+          novelId: sampleNovel.id,
+          remoteChapterIndex: 3,
+          remoteScrollProgress: 0.5,
+          remoteLastReadAt: remoteTs,
+          remoteTotalChapters: 3,
+          localChapterIndex: 1,
+          localScrollProgress: 0,
+          localLastReadAt: null,
+        });
       });
 
       await waitFor(() => {
         expect(pageSpy).toHaveBeenLastCalledWith(
           expect.objectContaining({
-            bookmarkConflict: {
+            bookmarkConflict: expect.objectContaining({
               currentChapterIndex: 1,
               remoteChapterIndex: 3,
-            },
+              currentScrollProgress: 0,
+              remoteScrollProgress: 0.5,
+              remoteLastReadAt: remoteTs,
+            }),
           }),
           undefined,
         );
@@ -1968,6 +2005,94 @@ describe("ReaderContainer", () => {
       pageSpy.mockRestore();
     });
 
+    it("同一話数での競合「移動する」選択時は URL 再遷移を行わず in-place で進捗復元すること (Issue #418)", async () => {
+      const pageSpy = vi
+        .spyOn(ReaderPageModule, "ReaderPage")
+        .mockImplementation(() => null);
+      const onNavigateChapter = vi.fn();
+      const { repo: novelRepository } = createMockNovelRepo({
+        ...sampleNovel,
+        bookmarkChapterIndex: 1,
+        bookmarkScrollProgress: 0,
+      });
+      const { repo: chapterRepository } = createMockChapterRepo();
+      const settingsRepository = createMockSettingsRepo({
+        writingMode: "horizontal-tb",
+        pagingMode: "scroll",
+      });
+      const { mockSyncEngine, getActiveHandler } =
+        createConflictMockSyncEngine();
+
+      render(
+        <TestWrapper
+          novelId={sampleNovel.id}
+          chapterIndex={1}
+          onNavigateChapter={onNavigateChapter}
+          novelRepository={novelRepository}
+          chapterRepository={chapterRepository}
+          settingsRepository={settingsRepository}
+          syncEngine={mockSyncEngine}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(pageSpy).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            isLoading: false,
+            chapter: expect.objectContaining({ chapterIndex: 1 }),
+          }),
+          undefined,
+        );
+      });
+
+      const remoteTs = new Date(Date.now() + 10_000).toISOString();
+      await act(async () => {
+        getActiveHandler()?.evaluateRemoteBookmark({
+          novelId: sampleNovel.id,
+          remoteChapterIndex: 1,
+          remoteScrollProgress: 0.65,
+          remoteLastReadAt: remoteTs,
+          remoteTotalChapters: 3,
+          localChapterIndex: 1,
+          localScrollProgress: 0,
+          localLastReadAt: null,
+        });
+      });
+
+      await waitFor(() => {
+        expect(pageSpy).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            bookmarkConflict: expect.objectContaining({
+              currentChapterIndex: 1,
+              remoteChapterIndex: 1,
+              remoteScrollProgress: 0.65,
+            }),
+          }),
+          undefined,
+        );
+      });
+
+      const lastProps = pageSpy.mock.lastCall?.[0];
+      await act(async () => {
+        await lastProps?.onResolveBookmarkConflictMove?.();
+      });
+
+      await waitFor(() => {
+        expect(pageSpy).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            bookmarkConflict: null,
+            initialScrollProgress: 0.65,
+          }),
+          undefined,
+        );
+      });
+      expect(onNavigateChapter).not.toHaveBeenCalled();
+      expect(screen.getByTestId("observed-current-path")).toHaveTextContent(
+        `/novels/${sampleNovel.id}/chapters/1`,
+      );
+      pageSpy.mockRestore();
+    });
+
     it("「第N話のまま読む」選択時は現在話と進捗が明示保存され URL が現在話のまま維持されること", async () => {
       const pageSpy = vi
         .spyOn(ReaderPageModule, "ReaderPage")
@@ -1978,17 +2103,8 @@ describe("ReaderContainer", () => {
         bookmarkScrollProgress: 0,
       });
       const { repo: chapterRepository } = createMockChapterRepo();
-
-      let pullListener:
-        ((res: { pulled: boolean; mergedNovels: number }) => void) | null =
-        null;
-      const mockSyncEngine = {
-        notifyChanged: vi.fn().mockResolvedValue(undefined),
-        subscribePullCompleted: vi.fn((listener) => {
-          pullListener = listener;
-          return () => {};
-        }),
-      } as unknown as SyncEngine;
+      const { mockSyncEngine, getActiveHandler } =
+        createConflictMockSyncEngine();
 
       render(
         <TestWrapper
@@ -2010,20 +2126,28 @@ describe("ReaderContainer", () => {
         );
       });
 
-      await novelRepository.updateBookmark(sampleNovel.id, 3, 0.5);
       updateBookmarkSpy.mockClear();
-
+      const remoteTs = new Date(Date.now() + 10_000).toISOString();
       await act(async () => {
-        pullListener?.({ pulled: true, mergedNovels: 1 });
+        getActiveHandler()?.evaluateRemoteBookmark({
+          novelId: sampleNovel.id,
+          remoteChapterIndex: 3,
+          remoteScrollProgress: 0.5,
+          remoteLastReadAt: remoteTs,
+          remoteTotalChapters: 3,
+          localChapterIndex: 1,
+          localScrollProgress: 0,
+          localLastReadAt: null,
+        });
       });
 
       await waitFor(() => {
         expect(pageSpy).toHaveBeenLastCalledWith(
           expect.objectContaining({
-            bookmarkConflict: {
+            bookmarkConflict: expect.objectContaining({
               currentChapterIndex: 1,
               remoteChapterIndex: 3,
-            },
+            }),
           }),
           undefined,
         );
@@ -2067,17 +2191,8 @@ describe("ReaderContainer", () => {
       const failingHttpClient: HttpClientBridge = {
         getHtml: vi.fn().mockRejectedValue(new Error("Network error")),
       };
-
-      let pullListener:
-        ((res: { pulled: boolean; mergedNovels: number }) => void) | null =
-        null;
-      const mockSyncEngine = {
-        notifyChanged: vi.fn().mockResolvedValue(undefined),
-        subscribePullCompleted: vi.fn((listener) => {
-          pullListener = listener;
-          return () => {};
-        }),
-      } as unknown as SyncEngine;
+      const { mockSyncEngine, getActiveHandler } =
+        createConflictMockSyncEngine();
 
       render(
         <TestWrapper
@@ -2101,18 +2216,27 @@ describe("ReaderContainer", () => {
         );
       });
 
-      await novelRepository.updateBookmark(sampleNovel.id, 3, 0.5);
+      const remoteTs = new Date(Date.now() + 10_000).toISOString();
       await act(async () => {
-        pullListener?.({ pulled: true, mergedNovels: 1 });
+        getActiveHandler()?.evaluateRemoteBookmark({
+          novelId: sampleNovel.id,
+          remoteChapterIndex: 3,
+          remoteScrollProgress: 0.5,
+          remoteLastReadAt: remoteTs,
+          remoteTotalChapters: 3,
+          localChapterIndex: 1,
+          localScrollProgress: 0,
+          localLastReadAt: null,
+        });
       });
 
       await waitFor(() => {
         expect(pageSpy).toHaveBeenLastCalledWith(
           expect.objectContaining({
-            bookmarkConflict: {
+            bookmarkConflict: expect.objectContaining({
               currentChapterIndex: 1,
               remoteChapterIndex: 3,
-            },
+            }),
           }),
           undefined,
         );
@@ -2126,10 +2250,10 @@ describe("ReaderContainer", () => {
       await waitFor(() => {
         expect(pageSpy).toHaveBeenLastCalledWith(
           expect.objectContaining({
-            bookmarkConflict: {
+            bookmarkConflict: expect.objectContaining({
               currentChapterIndex: 1,
               remoteChapterIndex: 3,
-            },
+            }),
             isResolvingBookmarkConflict: false,
             chapter: expect.objectContaining({ chapterIndex: 1 }),
           }),
@@ -2174,17 +2298,8 @@ describe("ReaderContainer", () => {
       const deferredHttpClient: HttpClientBridge = {
         getHtml: getHtmlMock,
       };
-
-      let pullListener:
-        ((res: { pulled: boolean; mergedNovels: number }) => void) | null =
-        null;
-      const mockSyncEngine = {
-        notifyChanged: vi.fn().mockResolvedValue(undefined),
-        subscribePullCompleted: vi.fn((listener) => {
-          pullListener = listener;
-          return () => {};
-        }),
-      } as unknown as SyncEngine;
+      const { mockSyncEngine, getActiveHandler } =
+        createConflictMockSyncEngine();
 
       render(
         <TestWrapper
@@ -2207,18 +2322,27 @@ describe("ReaderContainer", () => {
         );
       });
 
-      await novelRepository.updateBookmark(sampleNovel.id, 3, 0.5);
+      const remoteTs = new Date(Date.now() + 10_000).toISOString();
       await act(async () => {
-        pullListener?.({ pulled: true, mergedNovels: 1 });
+        getActiveHandler()?.evaluateRemoteBookmark({
+          novelId: sampleNovel.id,
+          remoteChapterIndex: 3,
+          remoteScrollProgress: 0.5,
+          remoteLastReadAt: remoteTs,
+          remoteTotalChapters: 3,
+          localChapterIndex: 1,
+          localScrollProgress: 0,
+          localLastReadAt: null,
+        });
       });
 
       await waitFor(() => {
         expect(pageSpy).toHaveBeenLastCalledWith(
           expect.objectContaining({
-            bookmarkConflict: {
+            bookmarkConflict: expect.objectContaining({
               currentChapterIndex: 1,
               remoteChapterIndex: 3,
-            },
+            }),
           }),
           undefined,
         );
@@ -2235,10 +2359,10 @@ describe("ReaderContainer", () => {
       await waitFor(() => {
         expect(pageSpy).toHaveBeenLastCalledWith(
           expect.objectContaining({
-            bookmarkConflict: {
+            bookmarkConflict: expect.objectContaining({
               currentChapterIndex: 1,
               remoteChapterIndex: 3,
-            },
+            }),
             isResolvingBookmarkConflict: true,
           }),
           undefined,
@@ -2281,17 +2405,8 @@ describe("ReaderContainer", () => {
         bookmarkScrollProgress: 0,
       });
       const { repo: chapterRepository } = createMockChapterRepo();
-
-      let pullListener:
-        ((res: { pulled: boolean; mergedNovels: number }) => void) | null =
-        null;
-      const mockSyncEngine = {
-        notifyChanged: vi.fn().mockResolvedValue(undefined),
-        subscribePullCompleted: vi.fn((listener) => {
-          pullListener = listener;
-          return () => {};
-        }),
-      } as unknown as SyncEngine;
+      const { mockSyncEngine, getActiveHandler } =
+        createConflictMockSyncEngine();
 
       const { unmount } = render(
         <TestWrapper
@@ -2317,20 +2432,28 @@ describe("ReaderContainer", () => {
       act(() => {
         pageSpy.mock.lastCall?.[0]?.onScrollProgressChange?.(0.5);
       });
-      await novelRepository.updateBookmark(sampleNovel.id, 3, 0.8);
       updateBookmarkSpy.mockClear();
-
+      const remoteTs = new Date(Date.now() + 10_000).toISOString();
       await act(async () => {
-        pullListener?.({ pulled: true, mergedNovels: 1 });
+        getActiveHandler()?.evaluateRemoteBookmark({
+          novelId: sampleNovel.id,
+          remoteChapterIndex: 3,
+          remoteScrollProgress: 0.8,
+          remoteLastReadAt: remoteTs,
+          remoteTotalChapters: 3,
+          localChapterIndex: 1,
+          localScrollProgress: 0.5,
+          localLastReadAt: null,
+        });
       });
 
       await waitFor(() => {
         expect(pageSpy).toHaveBeenLastCalledWith(
           expect.objectContaining({
-            bookmarkConflict: {
+            bookmarkConflict: expect.objectContaining({
               currentChapterIndex: 1,
               remoteChapterIndex: 3,
-            },
+            }),
           }),
           undefined,
         );

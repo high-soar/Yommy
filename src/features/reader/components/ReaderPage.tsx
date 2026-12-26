@@ -487,7 +487,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
         />
       </div>
 
-      {/* クラウド同期しおり競合確認モーダルダイアログ (Issue #342) */}
+      {/* クラウド同期しおり競合確認モーダルダイアログ (Issue #342, #418) */}
       <BookmarkConflictDialog
         isOpen={Boolean(bookmarkConflict)}
         currentChapterIndex={
@@ -496,6 +496,11 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
         remoteChapterIndex={
           bookmarkConflict?.remoteChapterIndex ?? chapterIndex
         }
+        currentScrollProgress={bookmarkConflict?.currentScrollProgress}
+        remoteScrollProgress={bookmarkConflict?.remoteScrollProgress}
+        effectivePagingMode={bookmarkConflict?.effectivePagingMode}
+        currentPage={bookmarkConflict?.currentPage}
+        remotePage={bookmarkConflict?.remotePage}
         isResolving={isResolvingBookmarkConflict}
         onMoveToRemote={onResolveBookmarkConflictMove}
         onKeepCurrent={onResolveBookmarkConflictKeep}

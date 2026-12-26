@@ -222,7 +222,7 @@ export const ReaderContainer: React.FC<ReaderContainerProps> = ({
     router,
   ]);
 
-  // しおり競合解決（"move": 他端末話へ移動＋URL同期、"keep": 現在話を明示保存）
+  // しおり競合解決（"move": 異話時のみ URL 同期・同一話時は in-place 復元、"keep": 現在話を明示保存）
   const resolveConflictAction = useCallback(
     async (action: "move" | "keep", targetChapter?: number) => {
       if (isResolvingConflictRef.current) {
@@ -232,7 +232,11 @@ export const ReaderContainer: React.FC<ReaderContainerProps> = ({
       setIsResolvingBookmarkConflict(true);
       try {
         const ok = await resolveBookmarkConflict(action);
-        if (ok && targetChapter !== undefined) {
+        if (
+          ok &&
+          targetChapter !== undefined &&
+          targetChapter !== currentChapterIndex
+        ) {
           syncReaderUrl(targetChapter);
         }
       } finally {
@@ -240,7 +244,7 @@ export const ReaderContainer: React.FC<ReaderContainerProps> = ({
         setIsResolvingBookmarkConflict(false);
       }
     },
-    [resolveBookmarkConflict, syncReaderUrl],
+    [currentChapterIndex, resolveBookmarkConflict, syncReaderUrl],
   );
 
   return (

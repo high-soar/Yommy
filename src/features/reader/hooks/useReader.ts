@@ -24,7 +24,16 @@ import {
   delay,
   toErrorMessage,
 } from "../../../shared/utils/cache";
-import { isBookmarkAtEnd } from "../../../shared/constants/bookmark";
+import {
+  isBookmarkAtEnd,
+  SAME_CHAPTER_CONFLICT_PROGRESS_THRESHOLD,
+  SAME_CHAPTER_CONFLICT_PROGRESS_EPSILON,
+  SAME_CHAPTER_CONFLICT_MIN_PAGE_DIFF,
+} from "../../../shared/constants/bookmark";
+import type {
+  ActiveReaderConflictAction,
+  ReaderConflictCandidate,
+} from "../../cloud-sync/services/syncEngine";
 
 export { isChapterFresh, delay, toErrorMessage };
 
@@ -86,11 +95,19 @@ export interface UseReaderOptions {
   initialWorkUrl?: string;
 }
 
+function clampProgress(progress: number): number {
+  return Math.max(0, Math.min(1, Number.isFinite(progress) ? progress : 0));
+}
+
 export interface GoToChapterOptions {
   /** 遷移先エピソードの表示開始位置（"start": 先頭 0.0、"end": 末尾 1.0・最終ページ） */
   startAt?: "start" | "end";
+  /** 指定時は startAt より優先して初期進捗率（0.0〜1.0）を復元する（競合移動復元用） */
+  initialProgress?: number;
   /** 遷移失敗時に現在表示中エピソードの本文・ページ番号・進捗を保持するか（しおり競合解決 "move" 用） */
   preserveChapterOnError?: boolean;
+  /** 指定時は updateBookmark による now 上書きを行わず、指定の lastReadAt を復元維持する */
+  preserveLastReadAt?: string | null;
 }
 
 /**
@@ -99,6 +116,17 @@ export interface GoToChapterOptions {
 export interface BookmarkConflictState {
   currentChapterIndex: number;
   remoteChapterIndex: number;
+  currentScrollProgress?: number;
+  remoteScrollProgress?: number;
+  effectivePagingMode?: "paged" | "scroll";
+  currentPage?: number;
+  remotePage?: number;
+  remoteLastReadAt?: string | null;
+  remoteTotalChapters?: number;
+}
+
+interface InternalBookmarkConflictState extends BookmarkConflictState {
+  remoteLastReadAt: string | null;
 }
 
 export interface UseReaderResult {
@@ -224,8 +252,8 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
   const effectivePagingModeRef = useRef<"paged" | "scroll">(
     resolveEffectivePagingMode(pagingMode, writingMode),
   );
-  const bookmarkConflictRef = useRef<BookmarkConflictState | null>(
-    bookmarkConflict,
+  const bookmarkConflictRef = useRef<InternalBookmarkConflictState | null>(
+    null,
   );
   const prefetchAbortControllerRef = useRef<AbortController | null>(null);
   const chapterFetchAbortControllerRef = useRef<AbortController | null>(null);
@@ -237,7 +265,16 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
   const isNavigatingChapterRef = useRef<boolean>(false);
   const isResolvingConflictRef = useRef<boolean>(false);
   const isMountedRef = useRef<boolean>(true);
+  const novelIdRef = useRef<string | undefined>(novelId);
+  const prevNovelIdRef = useRef<string | undefined>(novelId);
+  const sessionBaselineLastReadAtRef = useRef<string | null>(null);
+  const selfGeneratedReadAtSetRef = useRef<Set<string>>(new Set());
+  const pendingSameChapterConflictRef = useRef<ReaderConflictCandidate | null>(
+    null,
+  );
+  const hasMeasuredTotalPagesRef = useRef<boolean>(false);
 
+  novelIdRef.current = novelId;
   writingModeRef.current = writingMode;
   pagingModeRef.current = pagingMode;
   effectivePagingModeRef.current = resolveEffectivePagingMode(
@@ -310,9 +347,161 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
       hasUserChangedPageRef.current = false;
       hasPendingBookmarkRef.current = false;
       isAutoSingleScreenSavePendingRef.current = false;
+      hasMeasuredTotalPagesRef.current = false;
     },
     [clearBookmarkDebounceTimer],
   );
+
+  const recordSelfGeneratedReadAt = useCallback(
+    (reloaded: NovelRecord | null): void => {
+      if (reloaded?.lastReadAt) {
+        selfGeneratedReadAtSetRef.current.add(reloaded.lastReadAt);
+      }
+    },
+    [],
+  );
+
+  const isNewerRemoteReadAt = useCallback(
+    (remoteLastReadAt: string | null): boolean => {
+      if (!remoteLastReadAt) {
+        return false;
+      }
+      if (selfGeneratedReadAtSetRef.current.has(remoteLastReadAt)) {
+        return false;
+      }
+      const remoteMs = Date.parse(remoteLastReadAt);
+      if (!Number.isFinite(remoteMs)) {
+        return false;
+      }
+      const baseline = sessionBaselineLastReadAtRef.current;
+      if (baseline === null) {
+        return true;
+      }
+      const baselineMs = Date.parse(baseline);
+      if (!Number.isFinite(baselineMs)) {
+        return true;
+      }
+      return remoteMs > baselineMs;
+    },
+    [],
+  );
+
+  const openBookmarkConflict = useCallback(
+    (
+      candidate: ReaderConflictCandidate,
+      currentProgress: number,
+      remoteProgress: number,
+      mode: "paged" | "scroll",
+      curPage?: number,
+      remPage?: number,
+    ): void => {
+      clearBookmarkDebounceTimer();
+      hasPendingBookmarkRef.current = false;
+      isAutoSingleScreenSavePendingRef.current = false;
+      pendingSameChapterConflictRef.current = null;
+      const nextConflict: InternalBookmarkConflictState = {
+        currentChapterIndex: currentChapterIndexRef.current,
+        remoteChapterIndex: candidate.remoteChapterIndex,
+        currentScrollProgress: currentProgress,
+        remoteScrollProgress: remoteProgress,
+        effectivePagingMode: mode,
+        ...(curPage !== undefined && remPage !== undefined
+          ? { currentPage: curPage, remotePage: remPage }
+          : {}),
+        remoteLastReadAt: candidate.remoteLastReadAt,
+        remoteTotalChapters: candidate.remoteTotalChapters,
+      };
+      bookmarkConflictRef.current = nextConflict;
+      setBookmarkConflict(nextConflict);
+    },
+    [clearBookmarkDebounceTimer],
+  );
+
+  const evaluateRemoteBookmark = useCallback(
+    (candidate: ReaderConflictCandidate): ActiveReaderConflictAction => {
+      if (!isNewerRemoteReadAt(candidate.remoteLastReadAt)) {
+        return "apply";
+      }
+
+      const currentProgress = clampProgress(scrollProgressRef.current);
+      const remoteProgress = clampProgress(candidate.remoteScrollProgress);
+      const mode = effectivePagingModeRef.current;
+
+      if (candidate.remoteChapterIndex !== currentChapterIndexRef.current) {
+        openBookmarkConflict(candidate, currentProgress, remoteProgress, mode);
+        return "conflict";
+      }
+
+      const progressDiff = Math.abs(remoteProgress - currentProgress);
+      if (
+        progressDiff + SAME_CHAPTER_CONFLICT_PROGRESS_EPSILON <
+        SAME_CHAPTER_CONFLICT_PROGRESS_THRESHOLD
+      ) {
+        return "apply";
+      }
+
+      if (mode === "scroll") {
+        openBookmarkConflict(
+          candidate,
+          currentProgress,
+          remoteProgress,
+          "scroll",
+        );
+        return "conflict";
+      }
+
+      if (!hasMeasuredTotalPagesRef.current) {
+        clearBookmarkDebounceTimer();
+        hasPendingBookmarkRef.current = false;
+        isAutoSingleScreenSavePendingRef.current = false;
+        pendingSameChapterConflictRef.current = candidate;
+        return "conflict";
+      }
+
+      const total = totalPagesRef.current;
+      const curPage = Math.max(1, Math.min(total, currentPageRef.current));
+      const remPage = calculatePageFromProgress(remoteProgress, total);
+      if (Math.abs(remPage - curPage) >= SAME_CHAPTER_CONFLICT_MIN_PAGE_DIFF) {
+        openBookmarkConflict(
+          candidate,
+          currentProgress,
+          remoteProgress,
+          "paged",
+          curPage,
+          remPage,
+        );
+        return "conflict";
+      }
+
+      return "apply";
+    },
+    [clearBookmarkDebounceTimer, isNewerRemoteReadAt, openBookmarkConflict],
+  );
+
+  // novelId 切替時に競合・基準時刻・計測フラグを完全リセット (Issue #418)
+  useEffect(() => {
+    if (prevNovelIdRef.current !== novelId) {
+      prevNovelIdRef.current = novelId;
+      sessionBaselineLastReadAtRef.current = null;
+      selfGeneratedReadAtSetRef.current.clear();
+      pendingSameChapterConflictRef.current = null;
+      hasMeasuredTotalPagesRef.current = false;
+      bookmarkConflictRef.current = null;
+      setBookmarkConflict(null);
+    }
+  }, [novelId]);
+
+  // SyncEngine へアクティブリーダー競合評価ハンドラを登録 (Issue #418)
+  useEffect(() => {
+    if (!syncEngine?.registerActiveReaderHandler) {
+      return;
+    }
+    return syncEngine.registerActiveReaderHandler({
+      getActiveNovelId: () =>
+        novelIdRef.current ?? novelRef.current?.id ?? null,
+      evaluateRemoteBookmark,
+    });
+  }, [evaluateRemoteBookmark, syncEngine]);
 
   /**
    * 進行中の自動先読み処理を即座に中断する内部関数
@@ -690,6 +879,17 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
           };
         }
 
+        // resolveChapterBody 実行前に基準時刻・話数・進捗・作品参照を初期化 (Issue #418)
+        const initialProgressForConflict =
+          targetNovel.bookmarkChapterIndex === targetIndex
+            ? clampProgress(targetNovel.bookmarkScrollProgress)
+            : 0;
+        novelRef.current = targetNovel;
+        currentChapterIndexRef.current = targetIndex;
+        scrollProgressRef.current = initialProgressForConflict;
+        sessionBaselineLastReadAtRef.current = targetNovel.lastReadAt ?? null;
+        hasMeasuredTotalPagesRef.current = false;
+
         targetChapter = await chapterRepository.getChapter(
           targetNovel.id,
           targetIndex,
@@ -737,9 +937,16 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
         // しおり・スクロール進捗率の復元・自動更新
         let nextInitialProgress = 0;
         let nextScrollProgress = 0;
+        const hasDetectedConflict =
+          bookmarkConflictRef.current !== null ||
+          pendingSameChapterConflictRef.current !== null;
         if (targetNovel.bookmarkChapterIndex === targetIndex) {
           nextInitialProgress = targetNovel.bookmarkScrollProgress;
           nextScrollProgress = targetNovel.bookmarkScrollProgress;
+        } else if (hasDetectedConflict) {
+          clearBookmarkDebounceTimer();
+          hasPendingBookmarkRef.current = false;
+          isAutoSingleScreenSavePendingRef.current = false;
         } else {
           await novelRepository.updateBookmark(targetNovel.id, targetIndex, 0);
           if (!isMounted) return;
@@ -750,6 +957,7 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
             targetNovel.id,
           );
           if (!isMounted) return;
+          recordSelfGeneratedReadAt(reloadedNovel);
           targetNovel = reloadedNovel ?? {
             ...targetNovel,
             bookmarkChapterIndex: targetIndex,
@@ -805,7 +1013,9 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
     chapterIndex,
     novelRepository,
     chapterRepository,
+    clearBookmarkDebounceTimer,
     settingsRepository,
+    recordSelfGeneratedReadAt,
     resolveChapterBody,
     resetPaginationState,
     startPrefetch,
@@ -816,14 +1026,19 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
 
   // 縦書き・横書き組み方向切替
   const toggleWritingMode = useCallback(async (): Promise<void> => {
+    const prevEffectiveMode = effectivePagingModeRef.current;
     const nextMode: WritingMode =
       writingMode === "vertical-rl" ? "horizontal-tb" : "vertical-rl";
     setWritingMode(nextMode);
     writingModeRef.current = nextMode;
-    effectivePagingModeRef.current = resolveEffectivePagingMode(
+    const nextEffectiveMode = resolveEffectivePagingMode(
       pagingModeRef.current,
       nextMode,
     );
+    effectivePagingModeRef.current = nextEffectiveMode;
+    if (prevEffectiveMode !== nextEffectiveMode) {
+      hasMeasuredTotalPagesRef.current = false;
+    }
     try {
       await settingsRepository.updateReaderSettings({ writingMode: nextMode });
     } catch (err: unknown) {
@@ -876,12 +1091,17 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
   // ページ送りモード変更
   const changePagingMode = useCallback(
     async (nextPagingMode: ReaderPagingMode): Promise<void> => {
+      const prevEffectiveMode = effectivePagingModeRef.current;
       setPagingMode(nextPagingMode);
       pagingModeRef.current = nextPagingMode;
-      effectivePagingModeRef.current = resolveEffectivePagingMode(
+      const nextEffectiveMode = resolveEffectivePagingMode(
         nextPagingMode,
         writingModeRef.current,
       );
+      effectivePagingModeRef.current = nextEffectiveMode;
+      if (prevEffectiveMode !== nextEffectiveMode) {
+        hasMeasuredTotalPagesRef.current = false;
+      }
       try {
         await settingsRepository.updateReaderSettings({
           pagingMode: nextPagingMode,
@@ -923,6 +1143,7 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
         if (!isMountedRef.current) {
           return false;
         }
+        recordSelfGeneratedReadAt(reloadedNovel);
         const updatedNovel: NovelRecord = reloadedNovel ?? {
           ...targetNovel,
           bookmarkChapterIndex: chapterIdx,
@@ -939,13 +1160,16 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
         return false;
       }
     },
-    [novelRepository, syncEngine],
+    [novelRepository, recordSelfGeneratedReadAt, syncEngine],
   );
 
   // スクロール進捗率更新（0.0〜1.0 クランプ）および DB 自動保存（300ms デバウンス: R1-12）
   const scheduleBookmarkProgressSave = useCallback(
     (progress: number, isAutoSingleScreen: boolean): void => {
-      if (bookmarkConflictRef.current !== null) {
+      if (
+        bookmarkConflictRef.current !== null ||
+        pendingSameChapterConflictRef.current !== null
+      ) {
         clearBookmarkDebounceTimer();
         isAutoSingleScreenSavePendingRef.current = false;
         return;
@@ -987,6 +1211,7 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
       !chapterRef.current ||
       chapterRef.current.bodyHtml === null ||
       bookmarkConflictRef.current !== null ||
+      pendingSameChapterConflictRef.current !== null ||
       isBookmarkAtEnd(scrollProgressRef.current)
     ) {
       return;
@@ -1009,13 +1234,15 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
     scrollProgressRef.current = restoredProgress;
   }, [clearBookmarkDebounceTimer]);
 
-  // 総ページ数設定および初期復元／クランプ／1ページ完了保存 (Issue #375)
+  // 総ページ数設定および初期復元／クランプ／1ページ完了保存／保留中同一話競合再評価 (Issue #375, #418)
   const setTotalPages = useCallback(
     (total: number): void => {
       const validTotal = Math.max(
         1,
         Math.floor(Number.isFinite(total) ? total : 1),
       );
+      const wasMeasured = hasMeasuredTotalPagesRef.current;
+      hasMeasuredTotalPagesRef.current = true;
       setTotalPagesState(validTotal);
       totalPagesRef.current = validTotal;
 
@@ -1043,11 +1270,93 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
         });
       }
 
+      if (
+        !wasMeasured &&
+        pendingSameChapterConflictRef.current !== null &&
+        effectivePagingModeRef.current === "paged"
+      ) {
+        const pending = pendingSameChapterConflictRef.current;
+        pendingSameChapterConflictRef.current = null;
+        const currentProgress = clampProgress(scrollProgressRef.current);
+        const remoteProgress = clampProgress(pending.remoteScrollProgress);
+        const curPage = Math.max(
+          1,
+          Math.min(validTotal, currentPageRef.current),
+        );
+        const remPage = calculatePageFromProgress(remoteProgress, validTotal);
+        const progressDiff = Math.abs(remoteProgress - currentProgress);
+
+        if (
+          pending.remoteChapterIndex === currentChapterIndexRef.current &&
+          progressDiff + SAME_CHAPTER_CONFLICT_PROGRESS_EPSILON >=
+            SAME_CHAPTER_CONFLICT_PROGRESS_THRESHOLD &&
+          Math.abs(remPage - curPage) >= SAME_CHAPTER_CONFLICT_MIN_PAGE_DIFF
+        ) {
+          openBookmarkConflict(
+            pending,
+            currentProgress,
+            remoteProgress,
+            "paged",
+            curPage,
+            remPage,
+          );
+          return;
+        }
+
+        syncEngine?.clearPendingConflictBookmark?.(pending.novelId);
+        if (!hasUserChangedPageRef.current && !hasPendingBookmarkRef.current) {
+          const targetNovelId = pending.novelId;
+          const targetChapterIdx = currentChapterIndexRef.current;
+          const nextPage = calculatePageFromProgress(
+            remoteProgress,
+            validTotal,
+          );
+          setInitialScrollProgress(remoteProgress);
+          initialScrollProgressRef.current = remoteProgress;
+          setScrollProgress(remoteProgress);
+          scrollProgressRef.current = remoteProgress;
+          setCurrentPage(nextPage);
+          currentPageRef.current = nextPage;
+          void (async () => {
+            try {
+              await novelRepository.updateBookmark(
+                targetNovelId,
+                targetChapterIdx,
+                remoteProgress,
+              );
+              await novelRepository.updateSyncMetadata?.(targetNovelId, {
+                lastReadAt: pending.remoteLastReadAt,
+              });
+              const reloaded =
+                await novelRepository.getNovelById(targetNovelId);
+              if (!isMountedRef.current) return;
+              if (reloaded) {
+                setNovel(reloaded);
+                novelRef.current = reloaded;
+                sessionBaselineLastReadAtRef.current =
+                  reloaded.lastReadAt ?? null;
+              } else {
+                sessionBaselineLastReadAtRef.current = pending.remoteLastReadAt;
+              }
+            } catch {
+              // サイレント反映失敗時は既存表示を維持
+            }
+          })();
+          return;
+        }
+      }
+
       if (validTotal === 1 && effectivePagingModeRef.current === "paged") {
         triggerAutoSingleScreenSave();
       }
     },
-    [rollbackAutoSingleScreenSave, triggerAutoSingleScreenSave],
+    [
+      novelRepository,
+      openBookmarkConflict,
+      rollbackAutoSingleScreenSave,
+      syncEngine,
+      triggerAutoSingleScreenSave,
+    ],
   );
 
   // スクロールモードの1画面収まり計測通知による短文完了自動保存／ロールバック (AC-RD-36)
@@ -1097,7 +1406,10 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
   // しおり最新値即時保存（未変更時は書き込まず保護: Issue #342、ref 安定化: R1-12）
   const flushBookmark = useCallback(async (): Promise<void> => {
     clearBookmarkDebounceTimer();
-    if (bookmarkConflictRef.current !== null) {
+    if (
+      bookmarkConflictRef.current !== null ||
+      pendingSameChapterConflictRef.current !== null
+    ) {
       return;
     }
     if (!hasPendingBookmarkRef.current) {
@@ -1110,16 +1422,22 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
     );
   }, [clearBookmarkDebounceTimer, persistBookmark]);
 
-  // 画面ロック・バックグラウンド移行時に未保存進捗を即時フラッシュ (Issue #342)
+  // 画面ロック・バックグラウンド移行時に未保存進捗を即時フラッシュ＆ Push (Issue #342, #418)
   useEffect(() => {
     const handleVisibilityChange = () => {
       if (document.visibilityState === "hidden") {
-        if (bookmarkConflictRef.current !== null) {
+        if (
+          bookmarkConflictRef.current !== null ||
+          pendingSameChapterConflictRef.current !== null
+        ) {
           clearBookmarkDebounceTimer();
           return;
         }
         if (hasPendingBookmarkRef.current) {
-          void flushBookmark();
+          void (async () => {
+            await flushBookmark();
+            void syncEngine?.flushDebouncedPush?.().catch(() => {});
+          })();
         }
       }
     };
@@ -1128,9 +1446,9 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
     return () => {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [clearBookmarkDebounceTimer, flushBookmark]);
+  }, [clearBookmarkDebounceTimer, flushBookmark, syncEngine]);
 
-  // クラウド同期 Pull 完了時のしおり競合検知 (Issue #342, Issue #375)
+  // クラウド同期 Pull 完了時の非破壊メタデータ反映・非競合しおり同期 (Issue #342, #375, #418)
   useEffect(() => {
     if (!syncEngine?.subscribePullCompleted) {
       return;
@@ -1143,67 +1461,62 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
       void (async () => {
         try {
           const latestNovel = await novelRepository.getNovelById(targetNovelId);
-          if (!isMountedRef.current || !latestNovel) {
+          const currentInMemoryNovel = novelRef.current;
+          if (!isMountedRef.current || !latestNovel || !currentInMemoryNovel) {
             return;
           }
-          const currentInMemoryNovel = novelRef.current;
-          const prevLastReadAt = currentInMemoryNovel?.lastReadAt ?? null;
-          const latestMs =
-            latestNovel.lastReadAt !== null
-              ? Date.parse(latestNovel.lastReadAt)
-              : Number.NaN;
-          const prevMs =
-            prevLastReadAt !== null ? Date.parse(prevLastReadAt) : Number.NaN;
-          const hasRemoteReadUpdate =
-            Number.isFinite(latestMs) &&
-            (prevLastReadAt === null ||
-              Number.isNaN(prevMs) ||
-              latestMs > prevMs);
-          const remoteBookmarkIdx = latestNovel.bookmarkChapterIndex;
 
           if (
-            remoteBookmarkIdx !== null &&
-            remoteBookmarkIdx >= 1 &&
-            remoteBookmarkIdx <= latestNovel.totalChapters
+            bookmarkConflictRef.current !== null ||
+            pendingSameChapterConflictRef.current !== null ||
+            hasPendingBookmarkRef.current
           ) {
-            if (remoteBookmarkIdx !== currentChapterIndexRef.current) {
-              if (hasRemoteReadUpdate) {
-                clearBookmarkDebounceTimer();
-                hasPendingBookmarkRef.current = false;
-                isAutoSingleScreenSavePendingRef.current = false;
-                if (currentInMemoryNovel) {
-                  const syncedMetaNovel: NovelRecord = {
-                    ...currentInMemoryNovel,
-                    totalChapters: latestNovel.totalChapters,
-                    latestEpisodePublishedAt:
-                      latestNovel.latestEpisodePublishedAt,
-                    hasNewUpdate: latestNovel.hasNewUpdate,
-                  };
-                  novelRef.current = syncedMetaNovel;
-                  setNovel(syncedMetaNovel);
-                }
-                const nextConflict: BookmarkConflictState = {
-                  currentChapterIndex: currentChapterIndexRef.current,
-                  remoteChapterIndex: remoteBookmarkIdx,
-                };
-                bookmarkConflictRef.current = nextConflict;
-                setBookmarkConflict(nextConflict);
-                return;
-              }
-            } else {
-              bookmarkConflictRef.current = null;
-              setBookmarkConflict(null);
-            }
+            const syncedMetaNovel: NovelRecord = {
+              ...currentInMemoryNovel,
+              totalChapters: latestNovel.totalChapters,
+              latestEpisodePublishedAt: latestNovel.latestEpisodePublishedAt,
+              hasNewUpdate: latestNovel.hasNewUpdate,
+              isFavorite: latestNovel.isFavorite,
+              updatedAt: latestNovel.updatedAt,
+            };
+            novelRef.current = syncedMetaNovel;
+            setNovel(syncedMetaNovel);
+            return;
           }
 
+          const prevLastReadAt = currentInMemoryNovel.lastReadAt;
           novelRef.current = latestNovel;
           setNovel(latestNovel);
+          sessionBaselineLastReadAtRef.current = latestNovel.lastReadAt ?? null;
+
+          if (
+            latestNovel.bookmarkChapterIndex ===
+              currentChapterIndexRef.current &&
+            latestNovel.lastReadAt !== prevLastReadAt &&
+            !hasUserChangedPageRef.current
+          ) {
+            const nextProgress = clampProgress(
+              latestNovel.bookmarkScrollProgress,
+            );
+            setInitialScrollProgress(nextProgress);
+            initialScrollProgressRef.current = nextProgress;
+            setScrollProgress(nextProgress);
+            scrollProgressRef.current = nextProgress;
+            if (effectivePagingModeRef.current === "paged") {
+              const nextPage = calculatePageFromProgress(
+                nextProgress,
+                totalPagesRef.current,
+              );
+              setCurrentPage(nextPage);
+              currentPageRef.current = nextPage;
+            }
+          }
         } catch {
-          // 競合検知用 DB 読み取り失敗時は既存表示を維持
+          // 同期反映用 DB 読み取り失敗時は既存表示を維持
         }
       })();
     });
-  }, [clearBookmarkDebounceTimer, novelRepository, syncEngine]);
+  }, [novelRepository, syncEngine]);
 
   // バックグラウンド更新／目次再取得完了時に作品メタデータのみサイレント同期 (Issue #395, AC-RD-38)
   useEffect(() => {
@@ -1293,10 +1606,12 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
         hasPendingBookmarkRef.current = false;
         isAutoSingleScreenSavePendingRef.current = false;
 
-        // 1. 遷移前の現在話に対して既読更新
+        // 1. 遷移前の表示済み現在話に対して既読更新（初期ロード中断中の未表示話を誤って既読化しない）
+        const previousDisplayedChapterIndex =
+          chapterRef.current?.chapterIndex ?? currentChapterIndexRef.current;
         await chapterRepository.markChapterRead(
           currentNovel.id,
-          currentChapterIndexRef.current,
+          previousDisplayedChapterIndex,
           true,
         );
         if (!isMountedRef.current) return false;
@@ -1363,8 +1678,13 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
           targetChapter = { ...targetChapter, isRead: true };
         }
 
-        // 5. 新エピソードへのしおり更新（R1-07: startAt === "end" の場合は末尾進捗 1.0）
-        const nextProgress = options?.startAt === "end" ? 1.0 : 0.0;
+        // 5. 新エピソードへのしおり更新（initialProgress > startAt === "end" > 0.0）
+        const nextProgress =
+          options?.initialProgress !== undefined
+            ? clampProgress(options.initialProgress)
+            : options?.startAt === "end"
+              ? 1.0
+              : 0.0;
         await novelRepository.updateBookmark(
           currentNovel.id,
           targetChapterIndex,
@@ -1372,8 +1692,19 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
         );
         if (!isMountedRef.current) return false;
 
+        if (options?.preserveLastReadAt !== undefined) {
+          await novelRepository.updateSyncMetadata?.(currentNovel.id, {
+            lastReadAt: options.preserveLastReadAt,
+          });
+          if (!isMountedRef.current) return false;
+        }
+
         let reloadedNovel = await novelRepository.getNovelById(currentNovel.id);
         if (!isMountedRef.current) return false;
+
+        if (options?.preserveLastReadAt === undefined) {
+          recordSelfGeneratedReadAt(reloadedNovel);
+        }
 
         // 5.5. 新着更新フラグの自動解除 (AC-RD-11, R1-15)
         if (
@@ -1393,7 +1724,7 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
           }
         }
 
-        if (syncEngine) {
+        if (syncEngine && options?.preserveLastReadAt === undefined) {
           syncEngine.notifyChanged().catch(() => {});
         }
 
@@ -1444,6 +1775,7 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
       clearBookmarkDebounceTimer,
       flushBookmark,
       novelRepository,
+      recordSelfGeneratedReadAt,
       resetPaginationState,
       resolveChapterBody,
       startPrefetch,
@@ -1525,6 +1857,7 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
 
         const reloadedNovel = await novelRepository.getNovelById(savedNovel.id);
         if (!isMountedRef.current) return;
+        recordSelfGeneratedReadAt(reloadedNovel);
 
         const nextChapter = savedChapter
           ? { ...savedChapter, isRead: true }
@@ -1568,6 +1901,7 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
     novelRepository,
     chapterRepository,
     fetchAndSaveChapterBody,
+    recordSelfGeneratedReadAt,
     resetPaginationState,
     startPrefetch,
     stopPrefetch,
@@ -1582,14 +1916,15 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
     writingMode,
   );
 
-  // しおり競合解決（"move": リモート話へ移動、"keep": 現在話を明示保存して同期通知、R1-01）
+  // しおり競合解決（"move": 同一話 in-place 復元 / 異話は必要時目次補完＋進捗復元、"keep": 現在位置を明示保存、R1-01, #418）
   const resolveBookmarkConflict = useCallback(
     async (action: "move" | "keep"): Promise<boolean> => {
       if (isResolvingConflictRef.current) {
         return false;
       }
       const conflict = bookmarkConflictRef.current;
-      if (!conflict) {
+      const currentNovel = novelRef.current;
+      if (!conflict || !currentNovel) {
         return false;
       }
 
@@ -1597,19 +1932,134 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
       try {
         clearBookmarkDebounceTimer();
         hasPendingBookmarkRef.current = false;
+        isAutoSingleScreenSavePendingRef.current = false;
 
-        const ok =
-          action === "move"
-            ? await goToChapter(conflict.remoteChapterIndex, {
-                preserveChapterOnError: true,
-              })
-            : await persistBookmark(
-                novelRef.current,
-                currentChapterIndexRef.current,
-                scrollProgressRef.current,
+        if (action === "keep") {
+          const ok = await persistBookmark(
+            currentNovel,
+            currentChapterIndexRef.current,
+            scrollProgressRef.current,
+          );
+          if (ok) {
+            sessionBaselineLastReadAtRef.current =
+              novelRef.current?.lastReadAt ?? null;
+            syncEngine?.clearPendingConflictBookmark?.(currentNovel.id);
+            setError(null);
+            bookmarkConflictRef.current = null;
+            setBookmarkConflict(null);
+          }
+          return ok;
+        }
+
+        const clampedRemoteProgress = clampProgress(
+          Number(conflict.remoteScrollProgress),
+        );
+
+        // 同一話数: HTTP 再取得や章再ロードなしの in-place 復元
+        if (conflict.remoteChapterIndex === currentChapterIndexRef.current) {
+          try {
+            await novelRepository.updateBookmark(
+              currentNovel.id,
+              currentChapterIndexRef.current,
+              clampedRemoteProgress,
+            );
+            if (conflict.remoteLastReadAt !== undefined) {
+              await novelRepository.updateSyncMetadata?.(currentNovel.id, {
+                lastReadAt: conflict.remoteLastReadAt,
+              });
+            }
+            const reloaded = await novelRepository.getNovelById(
+              currentNovel.id,
+            );
+            if (!isMountedRef.current) {
+              return false;
+            }
+            setInitialScrollProgress(clampedRemoteProgress);
+            initialScrollProgressRef.current = clampedRemoteProgress;
+            setScrollProgress(clampedRemoteProgress);
+            scrollProgressRef.current = clampedRemoteProgress;
+            if (effectivePagingModeRef.current === "paged") {
+              const nextPage = calculatePageFromProgress(
+                clampedRemoteProgress,
+                totalPagesRef.current,
               );
+              setCurrentPage(nextPage);
+              currentPageRef.current = nextPage;
+            }
+            hasUserChangedPageRef.current = false;
+            if (reloaded) {
+              setNovel(reloaded);
+              novelRef.current = reloaded;
+            }
+            sessionBaselineLastReadAtRef.current = reloaded
+              ? (reloaded.lastReadAt ?? null)
+              : conflict.remoteLastReadAt;
+            setError(null);
+            bookmarkConflictRef.current = null;
+            setBookmarkConflict(null);
+            syncEngine?.clearPendingConflictBookmark?.(currentNovel.id);
+            return true;
+          } catch (err: unknown) {
+            if (isMountedRef.current) {
+              setError(toErrorMessage(err));
+            }
+            return false;
+          }
+        }
+
+        // 異なる話数: 目次不足時は先に最新目次を補完
+        if (conflict.remoteChapterIndex > currentNovel.totalChapters) {
+          try {
+            const parser = parserRegistry.requireParser(
+              currentNovel.canonicalUrl,
+            );
+            const normalizedUrl = parser.normalizeWorkUrl(
+              currentNovel.canonicalUrl,
+            );
+            const novelIndex = await fetchFullNovelIndex(
+              httpClient,
+              parser,
+              normalizedUrl,
+            );
+            if (!isMountedRef.current) {
+              return false;
+            }
+            const updatedNovel = await novelRepository.upsertNovelWithToc(
+              novelIndex,
+              new Date().toISOString(),
+              { updateOnly: true },
+            );
+            if (!isMountedRef.current) {
+              return false;
+            }
+            if (updatedNovel) {
+              setNovel(updatedNovel);
+              novelRef.current = updatedNovel;
+            }
+          } catch (err: unknown) {
+            if (isMountedRef.current) {
+              setError(toErrorMessage(err));
+            }
+            return false;
+          }
+        }
+
+        const ok = await goToChapter(conflict.remoteChapterIndex, {
+          initialProgress: clampedRemoteProgress,
+          preserveChapterOnError: true,
+          preserveLastReadAt: conflict.remoteLastReadAt,
+        });
 
         if (ok) {
+          const refreshed = await novelRepository.getNovelById(currentNovel.id);
+          if (refreshed) {
+            setNovel(refreshed);
+            novelRef.current = refreshed;
+          }
+          sessionBaselineLastReadAtRef.current = refreshed
+            ? (refreshed.lastReadAt ?? null)
+            : conflict.remoteLastReadAt;
+          syncEngine?.clearPendingConflictBookmark?.(currentNovel.id);
           setError(null);
           bookmarkConflictRef.current = null;
           setBookmarkConflict(null);
@@ -1619,7 +2069,15 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
         isResolvingConflictRef.current = false;
       }
     },
-    [clearBookmarkDebounceTimer, goToChapter, persistBookmark],
+    [
+      clearBookmarkDebounceTimer,
+      goToChapter,
+      httpClient,
+      novelRepository,
+      parserRegistry,
+      persistBookmark,
+      syncEngine,
+    ],
   );
 
   return {
