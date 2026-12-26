@@ -6178,6 +6178,7 @@ describe("useReader", () => {
       getNovelProgress: vi.fn().mockReturnValue(null),
       isNovelBatchCaching: vi.fn().mockReturnValue(false),
       subscribeProgress: vi.fn().mockReturnValue(() => {}),
+      runRateLimitedTask: vi.fn().mockResolvedValue(null),
       dispose: vi.fn(),
     });
 
@@ -6861,6 +6862,7 @@ describe("useReader", () => {
       getNovelProgress: vi.fn().mockReturnValue(null),
       isNovelBatchCaching: vi.fn().mockReturnValue(false),
       subscribeProgress: vi.fn().mockReturnValue(() => {}),
+      runRateLimitedTask: vi.fn().mockResolvedValue(null),
       dispose: vi.fn(),
     });
 
@@ -8695,6 +8697,7 @@ describe("useReader", () => {
         getNovelProgress: vi.fn().mockReturnValue(null),
         isNovelBatchCaching: vi.fn().mockReturnValue(false),
         subscribeProgress: vi.fn().mockReturnValue(() => {}),
+        runRateLimitedTask: vi.fn().mockResolvedValue(null),
         dispose: vi.fn(),
       };
       const emitNovelUpdated = (event: NovelUpdatedEvent) => {

@@ -932,6 +932,10 @@ test.describe("SCN-05 (Issue #342): 画面ロック・復帰時のクラウド�
       .textContent();
 
     await installMockVisibilityClock(page);
+    // 仮想時計導入前の起動時 Pull (real Date.now()) を仮想時計タイムラインへ揃える
+    await page.evaluate(() =>
+      window.__yommyServices!.syncEngine!.pullAndMerge(),
+    );
 
     // 2. 別端末が第3話（より新しい lastReadAt）まで進めた状態をリモートへ設定（過去タイムライン内 T1 < T2 < T3 <= realNow）
     const newerIso = await page.evaluate(() =>
@@ -943,9 +947,9 @@ test.describe("SCN-05 (Issue #342): 画面ロック・復帰時のクラウド�
       readChapterIndexes: [1, 2, 3],
     });
 
-    // 3. 5分未満（60秒）ロック復帰では自動 Pull / ダイアログ表示が起きないこと
+    // 3. 60秒未満（30秒）ロック復帰では自動 Pull / ダイアログ表示が起きないこと
     await triggerVisibilityChange(page, "hidden");
-    await triggerVisibilityChange(page, "visible", 60_000);
+    await triggerVisibilityChange(page, "visible", 30_000);
     await expect(
       page.getByTestId("bookmark-conflict-dialog"),
     ).not.toBeVisible();

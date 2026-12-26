@@ -6622,4 +6622,568 @@ describe("createCacheScheduler", () => {
       sched.dispose();
     });
   });
+
+  describe("runRateLimitedTask (Issue #418)", () => {
+    const buildIndexHtml = (workId: string, chapterCount: number): string => {
+      const episodes = Array.from({ length: chapterCount }, (_, idx) => {
+        const epId = `${workId}0${idx + 1}`;
+        return `<div class="widget-toc-episode"><a href="/works/${workId}/episodes/${epId}"><span>第${idx + 1}話</span></a><time datetime="2026-01-01T00:00:00Z">2026年1月1日</time></div>`;
+      }).join("\n");
+      return `<!doctype html><html><body>
+        <h1 id="workTitle"><a href="/works/${workId}">テスト作品-${workId}</a></h1>
+        <h2 id="workAuthor-activityName"><a href="/users/test">テスト著者</a></h2>
+        <div id="introduction">あらすじ</div>
+        <div class="widget-toc-main">${episodes}</div>
+      </body></html>`;
+    };
+
+    it("UpdateCheckProgress を変更せず独立キューで実行し、updateQueue と到着順 FIFO で直列化されること", async () => {
+      const workId1 = "16817330658027219001";
+      const workId2 = "16817330658027219002";
+      const n1 = await seedNovel(novelRepo, chapterRepo, {
+        workId: workId1,
+        chapterCount: 2,
+      });
+      const n2 = await seedNovel(novelRepo, chapterRepo, {
+        workId: workId2,
+        chapterCount: 2,
+      });
+      const order: string[] = [];
+      const http = new MockHttpClient();
+      http.setResponse(`https://kakuyomu.jp/works/${workId1}`, async () => {
+        order.push("update:n1");
+        return {
+          status: 200,
+          url: `https://kakuyomu.jp/works/${workId1}`,
+          headers: {},
+          html: buildIndexHtml(workId1, 2),
+        };
+      });
+      http.setResponse(`https://kakuyomu.jp/works/${workId2}`, async () => {
+        order.push("update:n2");
+        return {
+          status: 200,
+          url: `https://kakuyomu.jp/works/${workId2}`,
+          headers: {},
+          html: buildIndexHtml(workId2, 2),
+        };
+      });
+      const sched = createCacheScheduler({
+        novelRepository: novelRepo,
+        chapterRepository: chapterRepo,
+        queueRepository: queueRepo,
+        httpClient: http,
+        parserRegistry: createDefaultParserRegistry(),
+        prefetchIntervalMs: 0,
+      });
+
+      const progressEvents: unknown[] = [];
+      sched.subscribeUpdateCheckProgress((p) => progressEvents.push(p));
+
+      // 1) 単発実行で UpdateCheckProgress を一切変更しない
+      const single = await sched.runRateLimitedTask(async (signal) => {
+        expect(signal.aborted).toBe(false);
+        return "ok";
+      });
+      expect(single).toBe("ok");
+      expect(sched.getUpdateCheckProgress()).toEqual({
+        isCheckingUpdates: false,
+        status: "idle",
+        current: 0,
+        total: 0,
+        pausedReason: "none",
+      });
+      expect(progressEvents).toHaveLength(0);
+
+      // 2) updateQueue と到着順 FIFO で調停（先行 rateLimited → update:n1 → 後続 rateLimited → update:n2）
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((r) => {
+        releaseFirst = r;
+      });
+      const p1 = sched.runRateLimitedTask(async () => {
+        order.push("rl:1");
+        await firstGate;
+        return 1;
+      });
+      await sched.enqueueUpdateCheck([n1.id], { force: true });
+      const p2 = sched.runRateLimitedTask(async () => {
+        order.push("rl:2");
+        return 2;
+      });
+      await sched.enqueueUpdateCheck([n2.id], { force: true });
+
+      releaseFirst();
+      expect(await p1).toBe(1);
+      expect(await p2).toBe(2);
+      await vi.waitFor(() => {
+        expect(order).toEqual(["rl:1", "update:n1", "rl:2", "update:n2"]);
+      });
+
+      sched.dispose();
+    });
+
+    it("共有 lastNetworkRequestCompletedAt により直近完了から prefetchIntervalMs 待機し、非 Abort 失敗のみタイムスタンプ更新＆reject 伝播すること", async () => {
+      vi.useFakeTimers();
+      try {
+        const baseNow = Date.now();
+        vi.setSystemTime(baseNow);
+        const sched = createCacheScheduler({
+          novelRepository: novelRepo,
+          chapterRepository: chapterRepo,
+          queueRepository: queueRepo,
+          httpClient: new MockHttpClient(),
+          parserRegistry: createDefaultParserRegistry(),
+          prefetchIntervalMs: 1500,
+        });
+
+        const timestamps: number[] = [];
+        const r1 = await sched.runRateLimitedTask(async () => {
+          timestamps.push(Date.now());
+          return "first";
+        });
+        expect(r1).toBe("first");
+
+        // 2 回目はエラーを投げるが 1500ms スリープ後に実行され、呼び出し元へ reject 伝播する
+        const p2 = sched
+          .runRateLimitedTask(async () => {
+            timestamps.push(Date.now());
+            throw new Error("boom");
+          })
+          .catch((e: Error) => e);
+
+        await vi.advanceTimersByTimeAsync(1499);
+        expect(timestamps).toEqual([baseNow]);
+        await vi.advanceTimersByTimeAsync(1);
+        const caught = await p2;
+        expect(caught).toBeInstanceOf(Error);
+        expect((caught as Error).message).toBe("boom");
+        expect(timestamps).toEqual([baseNow, baseNow + 1500]);
+
+        // 3 回目は失敗完了時刻からさらに 1500ms 待機すること
+        const p3 = sched.runRateLimitedTask(async () => {
+          timestamps.push(Date.now());
+          return "third";
+        });
+        await vi.advanceTimersByTimeAsync(1499);
+        expect(timestamps).toEqual([baseNow, baseNow + 1500]);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(await p3).toBe("third");
+        expect(timestamps).toEqual([baseNow, baseNow + 1500, baseNow + 3000]);
+
+        sched.dispose();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("high 割り込み時は AbortSignal(reason: 'preempted') で中断し先頭再投入して自動再試行すること（呼び出し元 Promise は pending 維持・null 非返却・タイムスタンプ非更新）", async () => {
+      const novel = await seedNovel(novelRepo, chapterRepo, {
+        workId: "rl-high-preempt",
+        chapterCount: 2,
+      });
+      const http = new MockHttpClient();
+      http.setResponse(
+        `https://kakuyomu.jp/works/rl-high-preempt/episodes/ep-1`,
+        async () => ({
+          status: 200,
+          url: "https://kakuyomu.jp/works/rl-high-preempt/episodes/ep-1",
+          headers: {},
+          html: episodeHtml(1),
+        }),
+      );
+      const sched = createCacheScheduler({
+        novelRepository: novelRepo,
+        chapterRepository: chapterRepo,
+        queueRepository: queueRepo,
+        httpClient: http,
+        parserRegistry: createDefaultParserRegistry(),
+        prefetchIntervalMs: 0,
+      });
+
+      const events: string[] = [];
+      const reasons: unknown[] = [];
+      let attempt = 0;
+      let notifyFirstStarted!: () => void;
+      const onFirstStarted = new Promise<void>((r) => {
+        notifyFirstStarted = r;
+      });
+      let resolved = false;
+
+      const taskPromise = sched
+        .runRateLimitedTask(
+          async (signal) => {
+            attempt += 1;
+            const currentAttempt = attempt;
+            events.push(`rl:start:${currentAttempt}`);
+            if (currentAttempt === 1) {
+              return await new Promise<string>((_resolve, reject) => {
+                signal.addEventListener(
+                  "abort",
+                  () => {
+                    reasons.push(signal.reason);
+                    events.push("rl:abort:1");
+                    reject(signal.reason);
+                  },
+                  { once: true },
+                );
+                notifyFirstStarted();
+              });
+            }
+            events.push("rl:done:2");
+            return "retried-ok";
+          },
+          { novelId: novel.id },
+        )
+        .then((v) => {
+          resolved = true;
+          return v;
+        });
+
+      await onFirstStarted;
+
+      const highPromise = sched.enqueuePrefetch({
+        novelId: novel.id,
+        chapterIndexes: [1],
+        priority: "high",
+      });
+
+      // 中断直後はまだ resolve していない
+      await highPromise;
+      const finalValue = await taskPromise;
+      expect(resolved).toBe(true);
+      expect(finalValue).toBe("retried-ok");
+      expect(attempt).toBe(2);
+      expect(reasons).toEqual(["preempted"]);
+      expect(events).toEqual([
+        "rl:start:1",
+        "rl:abort:1",
+        "rl:start:2",
+        "rl:done:2",
+      ]);
+
+      // 中断中に別のタスクが enqueue されても再試行は先頭で先に走る
+      let sleepStarted!: () => void;
+      const onSleepStarted = new Promise<void>((r) => {
+        sleepStarted = r;
+      });
+      const sched2 = createCacheScheduler({
+        novelRepository: novelRepo,
+        chapterRepository: chapterRepo,
+        queueRepository: queueRepo,
+        httpClient: http,
+        parserRegistry: createDefaultParserRegistry(),
+        prefetchIntervalMs: 5000,
+      });
+      const order2: string[] = [];
+      let rl2Calls = 0;
+      await sched2.runRateLimitedTask(async () => "prime");
+      const rlSleepP = sched2.runRateLimitedTask(async () => {
+        rl2Calls += 1;
+        order2.push(`rl:${rl2Calls}`);
+        return "slept-ok";
+      });
+      // prime 直後で sleep 中に入っているタイミングで medium 割り込み
+      setTimeout(() => sleepStarted(), 10);
+      await onSleepStarted;
+      const mediumP = sched2.enqueuePrefetch({
+        novelId: novel.id,
+        chapterIndexes: [2],
+        priority: "medium",
+      });
+      expect(rl2Calls).toBe(0);
+      expect(order2).toEqual([]);
+      sched2.dispose();
+      await Promise.allSettled([rlSleepP, mediumP]);
+
+      sched.dispose();
+    });
+
+    it("medium 割り込み時はスリープ中のみ退避・先頭再配置し、fn(signal) 実行開始後は現試行完了を待つこと", async () => {
+      vi.useFakeTimers();
+      try {
+        const novel = await seedNovel(novelRepo, chapterRepo, {
+          workId: "rl-medium-preempt",
+          chapterCount: 2,
+        });
+        const events: string[] = [];
+        const http = new MockHttpClient();
+        http.setResponse(
+          `https://kakuyomu.jp/works/rl-medium-preempt/episodes/ep-1`,
+          async () => {
+            events.push("medium:ep1");
+            return {
+              status: 200,
+              url: "https://kakuyomu.jp/works/rl-medium-preempt/episodes/ep-1",
+              headers: {},
+              html: episodeHtml(1),
+            };
+          },
+        );
+        http.setResponse(
+          `https://kakuyomu.jp/works/rl-medium-preempt/episodes/ep-2`,
+          async () => {
+            events.push("medium:ep2");
+            return {
+              status: 200,
+              url: "https://kakuyomu.jp/works/rl-medium-preempt/episodes/ep-2",
+              headers: {},
+              html: episodeHtml(2),
+            };
+          },
+        );
+
+        const sched = createCacheScheduler({
+          novelRepository: novelRepo,
+          chapterRepository: chapterRepo,
+          queueRepository: queueRepo,
+          httpClient: http,
+          parserRegistry: createDefaultParserRegistry(),
+          prefetchIntervalMs: 1500,
+        });
+
+        // Case A: スリープ中に medium 割り込み → 退避して medium 完了後に自動再実行
+        await sched.runRateLimitedTask(async () => "prime");
+        const pSleep = sched.runRateLimitedTask(async () => {
+          events.push("rl:after-sleep");
+          return "ok-a";
+        });
+        await vi.advanceTimersByTimeAsync(100);
+        const medA = sched.enqueuePrefetch({
+          novelId: novel.id,
+          chapterIndexes: [1],
+          priority: "medium",
+        });
+        await vi.advanceTimersByTimeAsync(1500);
+        await medA;
+        await vi.advanceTimersByTimeAsync(1500);
+        expect(await pSleep).toBe("ok-a");
+        expect(events).toEqual(["medium:ep1", "rl:after-sleep"]);
+
+        // Case B: fn(signal) 実行開始後に medium 割り込み → 現試行完了を待つ
+        events.length = 0;
+        let releaseActive!: () => void;
+        const activeGate = new Promise<void>((r) => {
+          releaseActive = r;
+        });
+        let signalAborted = false;
+        const pActive = sched.runRateLimitedTask(async (signal) => {
+          events.push("rl:active:start");
+          signal.addEventListener("abort", () => {
+            signalAborted = true;
+          });
+          await activeGate;
+          events.push("rl:active:end");
+          return "ok-b";
+        });
+        await vi.advanceTimersByTimeAsync(1500);
+        expect(events).toEqual(["rl:active:start"]);
+        const medB = sched.enqueuePrefetch({
+          novelId: novel.id,
+          chapterIndexes: [2],
+          priority: "medium",
+        });
+        await vi.advanceTimersByTimeAsync(100);
+        expect(signalAborted).toBe(false);
+        releaseActive();
+        expect(await pActive).toBe("ok-b");
+        await vi.advanceTimersByTimeAsync(1500);
+        await medB;
+        expect(events).toEqual([
+          "rl:active:start",
+          "rl:active:end",
+          "medium:ep2",
+        ]);
+
+        sched.dispose();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("cancelNovelTasks / cancelAllTasks / dispose のみ null を返し、未一致・novelId 未指定タスクは保持され、実行完了を待機すること", async () => {
+      const sched = createCacheScheduler({
+        novelRepository: novelRepo,
+        chapterRepository: chapterRepo,
+        queueRepository: queueRepo,
+        httpClient: new MockHttpClient(),
+        parserRegistry: createDefaultParserRegistry(),
+        prefetchIntervalMs: 0,
+      });
+
+      const order: string[] = [];
+      let releaseA!: () => void;
+      const gateA = new Promise<void>((r) => {
+        releaseA = r;
+      });
+      let notifyAStarted!: () => void;
+      const onAStarted = new Promise<void>((r) => {
+        notifyAStarted = r;
+      });
+
+      const pA = sched.runRateLimitedTask(
+        async (signal) => {
+          notifyAStarted();
+          await gateA;
+          order.push(`A:done:aborted=${signal.aborted}`);
+          return "a-val";
+        },
+        { novelId: "novel-a" },
+      );
+      const pAQueued = sched.runRateLimitedTask(async () => "a-queued", {
+        novelId: "novel-a",
+      });
+      const pB = sched.runRateLimitedTask(async () => "b-val", {
+        novelId: "novel-b",
+      });
+      const pAnon = sched.runRateLimitedTask(async () => "anon-val");
+
+      await onAStarted;
+
+      // cancelNovelTasks("novel-a") は実行中 A の完了を待機し、A 系のみ null を返す
+      const cancelPromise = sched
+        .cancelNovelTasks("novel-a", { clearQueue: false })
+        .then(() => order.push("cancel:done"));
+      expect(order).toEqual([]);
+      releaseA();
+      await cancelPromise;
+
+      expect(order).toEqual(["A:done:aborted=true", "cancel:done"]);
+      expect(await pA).toBeNull();
+      expect(await pAQueued).toBeNull();
+      expect(await pB).toBe("b-val");
+      expect(await pAnon).toBe("anon-val");
+
+      // cancelAllTasks は novelId 未指定も含め全キャンセルで null を返す
+      let notifyAllStarted!: () => void;
+      const onAllStarted = new Promise<void>((r) => {
+        notifyAllStarted = r;
+      });
+      let releaseAll!: () => void;
+      const gateAll = new Promise<void>((r) => {
+        releaseAll = r;
+      });
+      const pAll1 = sched.runRateLimitedTask(async () => {
+        notifyAllStarted();
+        await gateAll;
+        throw new Error("ignored after cancel");
+      });
+      const pAll2 = sched.runRateLimitedTask(async () => "queued-all");
+      await onAllStarted;
+      const cancelAllP = sched.cancelAllTasks({ clearQueue: false });
+      releaseAll();
+      await cancelAllP;
+      expect(await pAll1).toBeNull();
+      expect(await pAll2).toBeNull();
+
+      // dispose 後の runRateLimitedTask は即座に null を返す
+      let notifyDispStarted!: () => void;
+      const onDispStarted = new Promise<void>((r) => {
+        notifyDispStarted = r;
+      });
+      let releaseDisp!: () => void;
+      const gateDisp = new Promise<void>((r) => {
+        releaseDisp = r;
+      });
+      const pDispActive = sched.runRateLimitedTask(async () => {
+        notifyDispStarted();
+        await gateDisp;
+        return "should-be-null";
+      });
+      const pDispQueued = sched.runRateLimitedTask(async () => "queued-disp");
+      await onDispStarted;
+      sched.dispose();
+      releaseDisp();
+      expect(await pDispActive).toBeNull();
+      expect(await pDispQueued).toBeNull();
+      expect(await sched.runRateLimitedTask(async () => "after")).toBeNull();
+    });
+
+    it("low 一括キャッシュは rateLimitedTask 実行中に待機（preempted）し完了後に再開すること", async () => {
+      const novel = await seedNovel(novelRepo, chapterRepo, {
+        workId: "rl-blocks-low",
+        chapterCount: 1,
+      });
+      const events: string[] = [];
+      const http = new MockHttpClient();
+      http.setResponse(
+        `https://kakuyomu.jp/works/rl-blocks-low/episodes/ep-1`,
+        async () => {
+          events.push("low:ep1");
+          return {
+            status: 200,
+            url: "https://kakuyomu.jp/works/rl-blocks-low/episodes/ep-1",
+            headers: {},
+            html: episodeHtml(1),
+          };
+        },
+      );
+      const sched = createCacheScheduler({
+        novelRepository: novelRepo,
+        chapterRepository: chapterRepo,
+        queueRepository: queueRepo,
+        httpClient: http,
+        parserRegistry: createDefaultParserRegistry(),
+        prefetchIntervalMs: 0,
+      });
+
+      let releaseRl!: () => void;
+      const rlGate = new Promise<void>((r) => {
+        releaseRl = r;
+      });
+      let notifyRlStarted!: () => void;
+      const onRlStarted = new Promise<void>((r) => {
+        notifyRlStarted = r;
+      });
+      const rlP = sched.runRateLimitedTask(async () => {
+        events.push("rl:start");
+        notifyRlStarted();
+        await rlGate;
+        events.push("rl:end");
+        return "done";
+      });
+      await onRlStarted;
+
+      await sched.enqueueBatchCache(novel.id, [1]);
+      expect(sched.getNovelProgress(novel.id)?.status).toBe("preempted");
+      expect(events).toEqual(["rl:start"]);
+
+      releaseRl();
+      await rlP;
+      await vi.waitFor(() => {
+        expect(sched.getNovelProgress(novel.id)?.status).toBe("completed");
+      });
+      expect(events).toEqual(["rl:start", "rl:end", "low:ep1"]);
+
+      sched.dispose();
+    });
+
+    it("subscribeProgress リスナーが syncActiveBatchesStatus 中に同期 dispose した場合、fn を実行せず null を返すこと", async () => {
+      const novel = await seedNovel(novelRepo, chapterRepo, {
+        workId: "rl-sync-dispose",
+        chapterCount: 1,
+      });
+      const sched = createCacheScheduler({
+        novelRepository: novelRepo,
+        chapterRepository: chapterRepo,
+        queueRepository: queueRepo,
+        httpClient: new MockHttpClient(),
+        parserRegistry: createDefaultParserRegistry(),
+        prefetchIntervalMs: 5000,
+      });
+
+      await sched.enqueueBatchCache(novel.id, [1]);
+      let listenerFired = false;
+      sched.subscribeProgress(novel.id, (p) => {
+        if (!listenerFired && p.status === "preempted") {
+          listenerFired = true;
+          sched.dispose();
+        }
+      });
+
+      const fn = vi.fn(async () => "never");
+      const res = await sched.runRateLimitedTask(fn, { novelId: novel.id });
+      expect(res).toBeNull();
+      expect(fn).not.toHaveBeenCalled();
+    });
+  });
 });

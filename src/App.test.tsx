@@ -2,7 +2,12 @@ import { render, screen, waitFor, act } from "@testing-library/react";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { composeStories } from "@storybook/react";
 import * as stories from "./App.stories";
-import { App, AppContent, getActiveTab } from "./App";
+import {
+  App,
+  AppContent,
+  EXIT_PUSH_FLUSH_TIMEOUT_MS,
+  getActiveTab,
+} from "./App";
 import { MockAppBridge } from "./bridges/app/mockAppBridge";
 import { resetTestDb } from "./storage/adapter/inMemoryDb";
 import { ServiceProvider } from "./app/ServiceProvider";
@@ -837,6 +842,136 @@ describe("App コンポーネント", () => {
       expect(screen.queryByTestId("exit-app-toast")).not.toBeInTheDocument();
     });
 
+    it("本棚画面 (SCR-01) の2回バックキー終了時、flushDebouncedPush を待機し 2000ms タイムアウト保護で必ず exitApp すること (AC-BS-12, TR-13, Issue #418)", async () => {
+      expect(EXIT_PUSH_FLUSH_TIMEOUT_MS).toBe(2000);
+      const { bookshelfSpy } = spyAllAppChildren();
+      const mockAppBridge = new MockAppBridge();
+      const order: string[] = [];
+      let releaseFlush!: () => void;
+      const mockSyncEngine = {
+        pullAndMerge: vi
+          .fn()
+          .mockResolvedValue({ pulled: false, mergedNovels: 0 }),
+        getLastPullCompletedAt: vi.fn(() => Date.now()),
+        subscribePullCompleted: vi.fn(() => () => {}),
+        flushDebouncedPush: vi.fn(
+          () =>
+            new Promise<void>((resolve) => {
+              order.push("flush:start");
+              releaseFlush = () => {
+                order.push("flush:done");
+                resolve();
+              };
+            }),
+        ),
+      };
+      const origExitApp = mockAppBridge.exitApp.bind(mockAppBridge);
+      vi.spyOn(mockAppBridge, "exitApp").mockImplementation(async () => {
+        order.push("exitApp");
+        return origExitApp();
+      });
+
+      render(
+        <ServiceProvider
+          services={{
+            appBridge: mockAppBridge,
+            syncEngine: mockSyncEngine as unknown as NonNullable<
+              React.ComponentProps<typeof ServiceProvider>["services"]
+            >["syncEngine"],
+          }}
+        >
+          <RouterProvider initialPath="/">
+            <AppContent />
+          </RouterProvider>
+        </ServiceProvider>,
+      );
+
+      await waitFor(() => {
+        expect(window.__yommyServices?.isReady).toBe(true);
+        expect(bookshelfSpy).toHaveBeenCalled();
+      });
+
+      vi.useFakeTimers();
+      try {
+        // Case A: flushDebouncedPush がタイムアウト内に完了 → 完了後に exitApp
+        await act(async () => {
+          await mockAppBridge.triggerBackButton();
+        });
+        let exitPromise!: Promise<void>;
+        await act(async () => {
+          exitPromise = mockAppBridge.triggerBackButton();
+          await Promise.resolve();
+        });
+        expect(mockSyncEngine.flushDebouncedPush).toHaveBeenCalledTimes(1);
+        expect(mockAppBridge.exitAppCalled).toBe(false);
+
+        await act(async () => {
+          releaseFlush();
+          await exitPromise;
+        });
+        expect(order).toEqual(["flush:start", "flush:done", "exitApp"]);
+
+        // Case B: flushDebouncedPush がハングしても 2000ms で exitApp が呼ばれること
+        // (1回目でトースト再表示するため 2001ms 進めてから押下)
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(2001);
+        });
+        mockAppBridge.exitAppCalled = false;
+        mockSyncEngine.flushDebouncedPush.mockImplementationOnce(
+          () => new Promise<void>(() => {}),
+        );
+        await act(async () => {
+          await mockAppBridge.triggerBackButton();
+        });
+        let hangExitPromise!: Promise<void>;
+        await act(async () => {
+          hangExitPromise = mockAppBridge.triggerBackButton();
+          await Promise.resolve();
+        });
+        expect(mockAppBridge.exitAppCalled).toBe(false);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(EXIT_PUSH_FLUSH_TIMEOUT_MS);
+          await hangExitPromise;
+        });
+        expect(mockAppBridge.exitAppCalled).toBe(true);
+
+        // Case C: flushDebouncedPush が reject してもクラッシュせず exitApp が呼ばれること
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(2001);
+        });
+        mockAppBridge.exitAppCalled = false;
+        mockSyncEngine.flushDebouncedPush.mockRejectedValueOnce(
+          new Error("offline"),
+        );
+        await act(async () => {
+          await mockAppBridge.triggerBackButton();
+        });
+        await act(async () => {
+          await mockAppBridge.triggerBackButton();
+        });
+        expect(mockAppBridge.exitAppCalled).toBe(true);
+
+        // Case D: flushDebouncedPush 未実装時は即座に exitApp が呼ばれること
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(2001);
+        });
+        mockAppBridge.exitAppCalled = false;
+        const origFlush = mockSyncEngine.flushDebouncedPush;
+        (mockSyncEngine as Record<string, unknown>).flushDebouncedPush =
+          undefined;
+        await act(async () => {
+          await mockAppBridge.triggerBackButton();
+        });
+        await act(async () => {
+          await mockAppBridge.triggerBackButton();
+        });
+        expect(mockAppBridge.exitAppCalled).toBe(true);
+        mockSyncEngine.flushDebouncedPush = origFlush;
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("本棚画面 (SCR-01) で2秒以上経過後に再度戻るボタンを押下した場合は exitApp は呼ばれず再度トーストが表示されること (TR-13)", async () => {
       const mockAppBridge = new MockAppBridge();
       const { bookshelfSpy, bottomSpy } = spyAllAppChildren();
@@ -1172,13 +1307,17 @@ describe("App コンポーネント", () => {
           initialPath: "/novels/kakuyomu:16817330658027210412",
         },
       ])(
-        "$screenName 表示中に5分経過で画面復帰したとき自動 Pull が発火すること",
+        "$screenName 表示中に60秒経過で画面復帰したとき自動 Pull が発火すること",
         async ({ initialPath }) => {
           spyAllAppChildren();
+          let lastPullAt: number | null = null;
           const mockSyncEngine = {
-            pullAndMerge: vi
-              .fn()
-              .mockResolvedValue({ pulled: true, mergedNovels: 1 }),
+            pullAndMerge: vi.fn(async () => {
+              lastPullAt = Date.now();
+              return { pulled: true, mergedNovels: 1 };
+            }),
+            getLastPullCompletedAt: vi.fn(() => lastPullAt),
+            flushDebouncedPush: vi.fn().mockResolvedValue(undefined),
             subscribePullCompleted: vi.fn(() => () => {}),
             notifyChanged: vi.fn().mockResolvedValue(undefined),
           };
@@ -1200,6 +1339,9 @@ describe("App コンポーネント", () => {
           const nowSpy = vi.spyOn(Date, "now");
 
           try {
+            const baseNow = 1_700_000_000_000;
+            nowSpy.mockReturnValue(baseNow);
+
             render(
               <ServiceProvider
                 services={{
@@ -1217,10 +1359,9 @@ describe("App コンポーネント", () => {
 
             await waitFor(() => {
               expect(window.__yommyServices?.isReady).toBe(true);
+              expect(mockSyncEngine.pullAndMerge).toHaveBeenCalledTimes(1);
             });
 
-            const baseNow = 1_700_000_000_000;
-            nowSpy.mockReturnValue(baseNow);
             act(() => {
               Object.defineProperty(document, "visibilityState", {
                 value: "hidden",
@@ -1229,8 +1370,9 @@ describe("App コンポーネント", () => {
               });
               document.dispatchEvent(new Event("visibilitychange"));
             });
+            expect(mockSyncEngine.flushDebouncedPush).toHaveBeenCalledTimes(1);
 
-            nowSpy.mockReturnValue(baseNow + 301_000);
+            nowSpy.mockReturnValue(baseNow + 61_000);
             act(() => {
               Object.defineProperty(document, "visibilityState", {
                 value: "visible",
@@ -1241,7 +1383,7 @@ describe("App コンポーネント", () => {
             });
 
             await waitFor(() => {
-              expect(mockSyncEngine.pullAndMerge).toHaveBeenCalledTimes(1);
+              expect(mockSyncEngine.pullAndMerge).toHaveBeenCalledTimes(2);
             });
           } finally {
             nowSpy.mockRestore();

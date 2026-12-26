@@ -817,6 +817,7 @@ describe("useStorageCache", () => {
       getNovelProgress: vi.fn().mockReturnValue(null),
       isNovelBatchCaching: vi.fn().mockReturnValue(false),
       subscribeProgress: vi.fn().mockReturnValue(() => {}),
+      runRateLimitedTask: vi.fn().mockResolvedValue(null),
       dispose: vi.fn(),
     });
 

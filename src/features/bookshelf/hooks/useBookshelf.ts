@@ -69,7 +69,6 @@ export function useBookshelf(
     novelRepository,
     appSettingsRepository,
     syncEngine,
-    cloudSyncBridge,
     cacheScheduler,
     isReady,
   } = useServices();
@@ -97,7 +96,6 @@ export function useBookshelf(
   const sortOrderRef = useRef<BookshelfSortOrder>(DEFAULT_SORT_ORDER);
   const allNovelsRef = useRef<NovelSummary[]>([]);
   const favoriteOnlyRef = useRef<boolean>(false);
-  const pullHandledBySubscriptionRef = useRef<boolean>(false);
 
   useEffect(() => {
     sortOrderRef.current = sortOrder;
@@ -272,36 +270,6 @@ export function useBookshelf(
             void runSequentialUpdateCheck(autoTargets);
           }
         }
-
-        // クラウド同期連携: 初回自動 Pull (AC-BS-13, R1-14)
-        if (syncEngine) {
-          (async () => {
-            if (cloudSyncBridge?.getAuthState) {
-              const authState = await cloudSyncBridge.getAuthState();
-              if (authState.status !== "connected") {
-                return;
-              }
-            }
-            pullHandledBySubscriptionRef.current = false;
-            const pullResult = await syncEngine.pullAndMerge();
-            if (
-              !cancelled &&
-              isMountedRef.current &&
-              !pullHandledBySubscriptionRef.current &&
-              pullResult?.pulled !== false
-            ) {
-              const refreshed = await novelRepository.listNovels(
-                sortOrderRef.current,
-              );
-              if (!cancelled && isMountedRef.current) {
-                setAllNovels(refreshed);
-                allNovelsRef.current = refreshed;
-              }
-            }
-          })().catch(() => {
-            // オフライン時等の Pull 失敗は既存表示を維持
-          });
-        }
       } catch (err: unknown) {
         if (!cancelled) {
           setError(err instanceof Error ? err.message : String(err));
@@ -318,11 +286,9 @@ export function useBookshelf(
   }, [
     appSettingsRepository,
     cacheScheduler,
-    cloudSyncBridge,
     isReady,
     novelRepository,
     runSequentialUpdateCheck,
-    syncEngine,
   ]);
 
   const setSortOrder = useCallback(
@@ -473,7 +439,6 @@ export function useBookshelf(
     }
     return syncEngine.subscribePullCompleted((result) => {
       if (result.pulled && isMountedRef.current) {
-        pullHandledBySubscriptionRef.current = true;
         void reloadNovels({ silent: true });
       }
     });

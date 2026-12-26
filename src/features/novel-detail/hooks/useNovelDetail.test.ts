@@ -132,6 +132,7 @@ describe("useNovelDetail", () => {
         };
       }),
       syncNovelProgress: vi.fn().mockResolvedValue(undefined),
+      runRateLimitedTask: vi.fn().mockResolvedValue(null),
       dispose: vi.fn(),
     };
     const emitProgress = (progress: CacheNovelProgress) => {

@@ -1273,6 +1273,7 @@ describe("ServiceProvider", () => {
         getNovelProgress: vi.fn(() => null),
         subscribeProgress: vi.fn(() => () => {}),
         syncNovelProgress: vi.fn(),
+        runRateLimitedTask: vi.fn().mockResolvedValue(null),
         dispose: disposeSpy,
       };
       const createSpy = vi
@@ -1357,6 +1358,7 @@ describe("ServiceProvider", () => {
         getNovelProgress: vi.fn(() => null),
         subscribeProgress: vi.fn(() => () => {}),
         syncNovelProgress: vi.fn(),
+        runRateLimitedTask: vi.fn().mockResolvedValue(null),
         dispose: externalDispose,
       };
 
@@ -1413,6 +1415,52 @@ describe("ServiceProvider", () => {
       expect(createSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           fetchFullNovelIndex: customFetchFullNovelIndex,
+        }),
+      );
+    });
+
+    it("cacheScheduler が先に生成・解決され SyncEngine へ注入されること (Issue #418)", async () => {
+      const externalScheduler: CacheScheduler = {
+        enqueuePrefetch: vi.fn(),
+        enqueueBatchCache: vi.fn(),
+        enqueueUpdateCheck: vi.fn().mockResolvedValue(undefined),
+        refreshNovelIndex: vi.fn().mockResolvedValue(null),
+        getUpdateCheckProgress: vi.fn(() => ({
+          isCheckingUpdates: false,
+          status: "idle" as const,
+          current: 0,
+          total: 0,
+          pausedReason: "none" as const,
+        })),
+        subscribeUpdateCheckProgress: vi.fn(() => () => {}),
+        subscribeNovelUpdated: vi.fn(() => () => {}),
+        pauseNovelTasks: vi.fn(),
+        cancelNovelTasks: vi.fn(),
+        cancelAllTasks: vi.fn(),
+        isNovelBatchCaching: vi.fn(() => false),
+        getNovelProgress: vi.fn(() => null),
+        subscribeProgress: vi.fn(() => () => {}),
+        syncNovelProgress: vi.fn(),
+        runRateLimitedTask: vi.fn().mockResolvedValue(null),
+        dispose: vi.fn(),
+      };
+
+      const syncEngineModule =
+        await import("../features/cloud-sync/services/syncEngine");
+      const syncEngineCtorSpy = vi.spyOn(syncEngineModule, "SyncEngine");
+
+      render(
+        <ServiceProvider services={{ cacheScheduler: externalScheduler }}>
+          <div>DI順序テスト</div>
+        </ServiceProvider>,
+      );
+
+      await waitFor(() => {
+        expect(syncEngineCtorSpy).toHaveBeenCalledTimes(1);
+      });
+      expect(syncEngineCtorSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          cacheScheduler: externalScheduler,
         }),
       );
     });
