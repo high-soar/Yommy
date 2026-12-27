@@ -2,7 +2,7 @@
 type: spec-architecture
 title: 3層アーキテクチャと共通インターフェース契約（App 全体正本）
 description: Http/Bridge、Parser、Storage、Viewer/UIの3層分離構造、ディレクトリ規約、およびTypeScript基底インターフェース契約の正本。
-status: "Review (#427)"
+status: "Review (#428)"
 updated: "2026-12-26"
 tags:
   - architecture
@@ -1001,7 +1001,7 @@ export interface CacheScheduler {
     novelIds: string[],
     options?: { force?: boolean },
   ): Promise<void>;
-  /** SCR-02 単体目次更新を high 優先度（0ms割り込み・他highとFIFO・updateキュー重複除外）で実行し、取得目次または削除/キャンセル時 null を返す */
+  /** SCR-02 単体目次更新および SCR-03 競合移動時の目次補完を high 優先度（0ms割り込み・他highとFIFO・updateキュー重複除外）で実行し、取得目次または削除/キャンセル時 null を返す */
   refreshNovelIndex(
     novelId: string,
     options?: { signal?: AbortSignal },
@@ -1046,8 +1046,8 @@ export interface CacheScheduler {
 }
 ```
 
-- **優先度・割り込み・更新確認・キャンセル詳細規則（`v1.4` Issue #395 / `v1.5` Issue #418）**:
-  - **4 段階優先度順序**: `high`（リーダー現在話即時取得 / `SCR-02` `refreshNovelIndex`）＞ `medium`（リーダー 5 話先読み）＞ `update`（バックグラウンド作品更新確認 / `runRateLimitedTask`）＞ `low`（一括キャッシュ）。
+- **優先度・割り込み・更新確認・キャンセル詳細規則（`v1.4` Issue #395 / `v1.5` Issue #418 / #428）**:
+  - **4 段階優先度順序**: `high`（リーダー現在話即時取得 / `SCR-02` 単体目次更新および `SCR-03` 競合移動時の目次補完 `refreshNovelIndex`）＞ `medium`（リーダー 5 話先読み）＞ `update`（バックグラウンド作品更新確認 / `runRateLimitedTask`）＞ `low`（一括キャッシュ）。
   - **`runRateLimitedTask` 契約（`v1.5` Issue #418）**: `updateQueue` とは独立した内部 FIFO キュー `rateLimitedQueue` で管理し、`UpdateCheckProgress`（`isCheckingUpdates`, `current`, `total`）を汚染しない。`updateQueue` とは `'update'` 同等優先度の到着順 FIFO で調停し、`'high'` 割り込み時は `AbortSignal` で 0ms 中断して `rateLimitedQueue` 先頭へ再投入・自動再試行する（呼び出し元 Promise は pending 維持、`null` を返さない）。`'medium'` 割り込み時は 1.5 秒スリープ中のみ退避・先頭再配置し、`fn(signal)` 実行開始後は現試行完了を待つ。`null` を返すのは `cancelNovelTasks(novelId)`（`options?.novelId` 一致時）・`cancelAllTasks()`・`dispose()` によるキャンセル時のみ。`fn(signal)` の非 Abort 例外はそのまま reject 伝播し、完了時（成功・非 Abort 失敗）の `lastNetworkRequestCompletedAt = Date.now()` 更新は `!attemptSignal.aborted` ガード下でのみ実行する。
   - **割り込み退避と重複除外**: `high` 割り込み時は進行中の `update` を `AbortSignal` で 0ms 中断し（ただし同一 `novelId` の `refreshNovelIndex` 割り込み時は先頭戻しせず除去し `total` を整合補正）、`'update'` の場合は `updateQueue` 先頭へ再配置（`current` 非加算）して `isCheckingUpdates: true, status: "preempted", pausedReason: "preempted"` を通知する（`isCheckingUpdates` は `"running"` / `"preempted"` で `true`、`"idle"` / `"completed"` / `"cancelled"` で `false`）。`medium` 割り込み時は `update` がレート制限ウェイト中（`activeUpdateSleeping === true`）なら即退避・先頭再配置、HTTP 通信中（`activeUpdateSleeping === false`）なら現作品完了後に `medium` を優先実行する。`update` がアクティブな間は `low` 一括キャッシュを `preempted` に維持し、上位キュー（`high`/`medium`/`update`）がすべて空になってから `low` を再開する。
   - **更新確認の失敗耐性と Tombstone 保護**: 1 作品の更新確認失敗時はエラーログを出力してスキップ・`current` を加算し、次作品の更新確認を継続する。通信前後に `novelRepository.getNovelById(novelId) !== null` を検証し、`upsertNovelWithToc(..., { updateOnly: true })` と二重で削除済み作品の復活・Tombstone 消去を防止する（`refreshNovelIndex` の通信前後でも同様に Tombstone 検証し、消失時は `null` を返す）。
@@ -1119,13 +1119,13 @@ export interface CloudSyncBridge {
   - 既読状態のマージ: 両端末の既読エピソード ID の和集合（Union）を採用する。
 - **自動同期トリガーと排他・デバウンス制御**:
   - 未連携時のガード: `cloudSyncBridge.getAuthState()` が `connected` 状態でない場合、`pullAndMerge()` および `pushCurrentState()` は通信を行わず即座に安全にリターンする（R1-14）。
-  - **2 段階 `pullAndMerge()`・双方向 Push・公開 API（`v1.5` Issue #418 / #427）**:
-    - 公開メソッド: `registerActiveReaderHandler(handler: ActiveReaderConflictHandler): () => void`（戻り値で登録解除）、`clearPendingConflictBookmark(novelId: string): void`、`getLastPullCompletedAt(): number | null`。
+  - **2 段階 `pullAndMerge()`・双方向 Push・公開 API（`v1.5` Issue #418 / #427 / #428）**:
+    - 公開メソッド: `registerActiveReaderHandler(handler: ActiveReaderConflictHandler): () => void`（戻り値で登録解除。`ActiveReaderConflictHandler` は `getActiveNovelId`・`evaluateRemoteBookmark` に加え任意メソッド `flushPendingBookmark?: () => Promise<void>` を備える：`R1-15`）、`clearPendingConflictBookmark(novelId: string): void`、`getLastPullCompletedAt(): number | null`。
     - Stage 1（排他ロック `runExclusive` 内・外部 HTTP 通信 0 回）で Tombstone 伝播（ローカル削除件数も `appliedLocalChangesCount` に計上）・`isFavorite`/`updatedAt` LWW・既知 `readChapterIds` 和集合・範囲内しおり反映および `activeReaderHandler` 競合判定（範囲外しおりを含む）を即時実行し、競合時は `kind: "reader_conflict"`、非アクティブ時の範囲外最新リモートしおり時は `kind: "out_of_range_provisional"`（既存 `"reader_conflict"` は格下げしない）として `pendingConflictBookmarks` へ登録する。`lastPullCompletedAt` / `cloud_sync_last_synced_at` を更新し、`notifyPullCompleted({ pulled: true, mergedNovels })` を先行発火する。
     - Stage 2（長期 Drive ロック外・`cacheScheduler.runRateLimitedTask` 経由、`inFlightStage2Tasks: Map<string, Promise<boolean>>` で同一作品の重複排除および `source === "pull"` 時の先行実行中 Promise 完了待機を実施）で新規作品および差分目次補完対象作品の `parseNovelUrl` → `fetchFullNovelIndex` を実行する。取得前の短い排他検証（`runExclusiveAbortable`）ではロック待ち中も `AbortSignal` 発火時に 0ms で中断（`null` 返却）して `'high'` 割り込みを妨げず、取得後の短い `runExclusive` で Tombstone・最新 DB `lastReadAt`・最新 `pendingConflictBookmarks` を再検証（`reloaded.lastReadAt > pending.lastReadAt` の `"out_of_range_provisional"` は精算解除）して、反映完了時に再度 `notifyPullCompleted` を発火する。
     - `doPushCurrentState()` も Stage 1 ローカル反映完了直後に `lastPullCompletedAt` を更新し、実差分（Tombstone 削除伝播を含む）または新規競合が発生した場合（`appliedLocalChangesCount > 0`）のみ `notifyPullCompleted` を発火する（Trailing Push および `sync()` での二重通知を抑止）。`pushCurrentState()` は `pushFile()` 完了後に即 resolve し、新規 `deferredTocTargets` がある場合のみ Stage 2 を fire-and-forget（作品単位 `try/catch`＋外側 `.catch(() => {})`）で実行する。なお Stage 1 完了後に `pushFile()` が例外失敗した場合でも、例外をそのまま呼び出し元へ再スローしつつ、Stage 1 で DB 反映済みの変更通知（`appliedLocalChangesCount > 0`）および `deferredTocTargets` の Stage 2 起動は `finally` で確実に完遂する。
     - `pendingConflictBookmarks` の保護種別（`"reader_conflict"` / `"out_of_range_provisional"`）と解除条件: `activeReaderHandler` 登録解除（`SCR-03` アンマウント等）時には未解決の `pendingConflictBookmarks` を無条件削除しない。`"reader_conflict"` の解除は ①明示解決（`clearPendingConflictBookmark(novelId)`）、②Tombstone/ローカル削除、③対象作品が非アクティブかつ範囲内の状態で後続 `pullAndMerge()`（`source: "pull"`）の Stage 1 が実行され通常 LWW で精算完了した後（`"push"` 時はアンマウント直後保護のため保持）のいずれかでのみ行う。一方、非アクティブ時の範囲外最新リモートしおり暫定保護（`"out_of_range_provisional"`）は、上記 ①〜③ に加えて、Stage 2 反映直前チェック（`isOlderThanLocal` かつ `reloaded.lastReadAt > pending.lastReadAt`）・Stage 1 非アクティブ LWW 評価・Push マージ（`buildMergedSyncNovels`）のいずれの経路でも **`local.lastReadAt > pending.lastReadAt`** となった時点で即座に精算・解除してローカルの最新読書進捗を同期する（Stage 2 失敗・キャンセル後もローカル未更新 `local.lastReadAt <= pending.lastReadAt` の間は引き続きリモート範囲外しおりを保護する）。
-  - 自動 Pull と保留変更の自動 Push（`hasUnsyncedChanges`、`R1-23` / `v1.5` Issue #418）: `useBackgroundAutoPull` をアプリルート（`AppContent`）へ一本化し、アプリ起動時（`isReady === true` で 1 回）および `visibilitychange -> "visible"` 復帰時（`lastPullCompletedAt === null` または `Date.now() - lastPullCompletedAt >= AUTO_PULL_COOLDOWN_MS`［60 秒］、後方互換エイリアス `BACKGROUND_SYNC_THRESHOLD_MS`）に `pullAndMerge()` を自動実行する（`useBookshelf` マウントごとの重複 Pull は廃止）。`SyncEngine` は `scheduleDebouncedPush()` で `hasUnsyncedChanges = true` を記録しており、`pullAndMerge()` 完了後に残存していれば即時 Push を実行する。また `visibilitychange -> "hidden"` 時および `App.tsx` の `TR-13` 終了時（最大 `2000ms` タイムアウト保護）に `flushDebouncedPush()`（`debounceTimer !== null || hasUnsyncedChanges` 時にフラッシュ）を呼び出す。
+  - 自動 Pull と保留変更の自動 Push（`hasUnsyncedChanges`、`R1-23` / `v1.5` Issue #418 / #428 `R1-15`）: `useBackgroundAutoPull` をアプリルート（`AppContent`）へ一本化し、アプリ起動時（`isReady === true` で 1 回）および `visibilitychange -> "visible"` 復帰時（`lastPullCompletedAt === null` または `Date.now() - lastPullCompletedAt >= AUTO_PULL_COOLDOWN_MS`［60 秒］、後方互換エイリアス `BACKGROUND_SYNC_THRESHOLD_MS`）に `pullAndMerge()` を自動実行する（`useBookshelf` マウントごとの重複 Pull は廃止）。`SyncEngine` は `scheduleDebouncedPush()` で `hasUnsyncedChanges = true` を記録しており、`pullAndMerge()` 完了後に残存していれば即時 Push を実行する。また `visibilitychange -> "hidden"` 時および `App.tsx` の `TR-13` 終了時（最大 `2000ms` タイムアウト保護）に `flushDebouncedPush()` を呼び出す。`flushDebouncedPush()` は並行呼び出しを単一フライト（`activeFlushPromise`）へ合流させ、**先頭で `activeReaderHandler?.flushPendingBookmark?.()` を `await` 実行（例外時は `console.error` で保護して後続継続）** してリーダー側の 300ms デバウンス中しおりを SQLite へ確定させてから `debounceTimer !== null || hasUnsyncedChanges` を判定し最新 SQLite 値で 1 回のみ `pushCurrentState()` を実行する（`useReader` 側の `hidden` リスナーはローカル SQLite の `flushBookmark()` のみを行い `flushDebouncedPush()` を重複呼び出ししないことで、リスナー登録順に依存する旧値先行 Push および二重 Push を防止する）。
   - Pull 完了購読通知（`SyncEngine.subscribePullCompleted`、`v1.1` Issue #342 / `R1-23` / `v1.5` Issue #418）: Stage 1 / Stage 2 および双方向 Push によるローカル反映完了時に `{ pulled, mergedNovels }` を購読リスナーへ通知し、現在表示中の画面フック（`useBookshelf`、`useNovelDetail`、`useReader`、`useCloudSync`、`useStorageCache`）へ安全に伝播する。
   - 自動 Push: 本棚作品追加・削除、お気に入り（★）登録・解除（`SCR-01` / `SCR-02` での `toggleFavorite`）、およびリーダー話数遷移・既読更新・しおり進捗保存時に 2〜3秒（2500ms）デバウンス付き非同期実行（`syncEngine.notifyChanged()`）。なおリーダー未操作離脱時の `flushBookmark()` スキップ時は `notifyChanged()` を発火しない（`v1.1` Issue #342）。
   - 多重並行実行防止（排他制御・Single-flight）: `SyncEngine` 内部に排他制御機構（`isSyncing` フラグおよび FIFO キュー排他制御）を導入し、`pullAndMerge`、`pushCurrentState`、`sync` が同時に重なって実行されないよう安全にガードする。`sync()` が実行中に重複して呼び出された場合、実行中の Promise を再利用して単一実行に合流（Single-flight）させる。`scheduleDebouncedPush()` では生成した Promise に内部で `.catch(() => {})` を登録し、未処理例外（`UnhandledPromiseRejection`）を防止するとともに、`cancelDebouncedPush()` 実行時には保留中の Promise ハンドラーを漏れなく `resolve()` して呼び出し元のハングを防止する（R2-09）。
