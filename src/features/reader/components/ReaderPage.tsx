@@ -49,6 +49,8 @@ export interface ReaderPageProps {
   pageMarginPx?: number;
   /** 初期復元する進捗率（0.0 〜 1.0） */
   initialScrollProgress: number;
+  /** 同値進捗率での DOM スクロール再復元トリガーキー（単調増加、R1-12） */
+  scrollRestoreKey?: number;
   /** ページ送りモード（auto / paged / scroll、省略時: 'auto'） */
   pagingMode?: ReaderPagingMode;
   /** ハードウェア音量キー送り有効フラグ（省略時: false、v0.6 Issue #203） */
@@ -124,6 +126,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
   fontFamily,
   pageMarginPx,
   initialScrollProgress,
+  scrollRestoreKey,
   pagingMode = "auto",
   enableVolumeKeyPaging = false,
   volumeKeyBridge: propsVolumeKeyBridge,
@@ -410,6 +413,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
               fontFamily={fontFamily}
               pageMarginPx={pageMarginPx}
               initialScrollProgress={initialScrollProgress}
+              scrollRestoreKey={scrollRestoreKey}
               onScrollProgressChange={handleScrollProgressChange}
               pagingMode={pagingMode}
               currentPage={currentPage}

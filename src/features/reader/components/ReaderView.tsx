@@ -26,6 +26,8 @@ export interface ReaderViewProps {
   fontFamily?: ReaderFontFamily;
   pageMarginPx?: number;
   initialScrollProgress?: number;
+  /** 同一話 in-place 復元や非競合同期で initialScrollProgress 同値時にも DOM スクロール復元を再発火するための単調増加キー (R1-12) */
+  scrollRestoreKey?: number;
   onScrollProgressChange?: (progress: number) => void;
   pagingMode?: ReaderPagingMode;
   currentPage?: number;
@@ -197,6 +199,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   fontFamily = DEFAULT_FONT_FAMILY,
   pageMarginPx = DEFAULT_PAGE_MARGIN_PX,
   initialScrollProgress = 0,
+  scrollRestoreKey = 0,
   onScrollProgressChange,
   pagingMode = "auto",
   currentPage = 1,
@@ -357,7 +360,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     onScrollProgressChange(progress);
   }, [isPaged, writingMode, onScrollProgressChange]);
 
-  // マウント時および chapterIndex / bodyHtml / writingMode / initialScrollProgress / pagingMode 変化時のスクロール位置復元
+  // マウント時および chapterIndex / bodyHtml / writingMode / initialScrollProgress / scrollRestoreKey / pagingMode 変化時のスクロール位置復元
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -388,6 +391,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
   }, [
     initialScrollProgress,
+    scrollRestoreKey,
     chapterIndex,
     bodyHtml,
     writingMode,

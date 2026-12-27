@@ -149,6 +149,8 @@ export interface UseReaderResult {
   /** 現在の画面余白 px（既定値: 20、v0.5 Issue #169） */
   pageMarginPx: number;
   initialScrollProgress: number;
+  /** 同一話 in-place 復元や非競合同期で initialScrollProgress 同値時にも DOM スクロール位置を再復元させる単調増加キー (R1-12) */
+  scrollRestoreKey: number;
   scrollProgress: number;
   pagingMode: ReaderPagingMode;
   effectivePagingMode: "paged" | "scroll";
@@ -236,6 +238,7 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [totalPages, setTotalPagesState] = useState<number>(1);
   const [initialScrollProgress, setInitialScrollProgress] = useState<number>(0);
+  const [scrollRestoreKey, setScrollRestoreKey] = useState<number>(0);
   const [scrollProgress, setScrollProgress] = useState<number>(0);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -557,6 +560,7 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
       }
       setInitialScrollProgress(remoteProgress);
       initialScrollProgressRef.current = remoteProgress;
+      setScrollRestoreKey((prev) => prev + 1);
       setScrollProgress(remoteProgress);
       scrollProgressRef.current = remoteProgress;
       if (validTotalPages !== undefined) {
@@ -1709,6 +1713,7 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
             );
             setInitialScrollProgress(nextProgress);
             initialScrollProgressRef.current = nextProgress;
+            setScrollRestoreKey((prev) => prev + 1);
             setScrollProgress(nextProgress);
             scrollProgressRef.current = nextProgress;
             if (effectivePagingModeRef.current === "paged") {
@@ -2206,6 +2211,7 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
             }
             setInitialScrollProgress(clampedRemoteProgress);
             initialScrollProgressRef.current = clampedRemoteProgress;
+            setScrollRestoreKey((prev) => prev + 1);
             setScrollProgress(clampedRemoteProgress);
             scrollProgressRef.current = clampedRemoteProgress;
             if (effectivePagingModeRef.current === "paged") {
@@ -2361,6 +2367,7 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
     fontFamily,
     pageMarginPx,
     initialScrollProgress,
+    scrollRestoreKey,
     scrollProgress,
     pagingMode,
     effectivePagingMode,

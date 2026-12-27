@@ -65,6 +65,7 @@ export const ReaderContainer: React.FC<ReaderContainerProps> = ({
     fontFamily,
     pageMarginPx,
     initialScrollProgress,
+    scrollRestoreKey,
     pagingMode,
     enableVolumeKeyPaging,
     currentPage,
@@ -260,6 +261,7 @@ export const ReaderContainer: React.FC<ReaderContainerProps> = ({
       fontFamily={fontFamily}
       pageMarginPx={pageMarginPx}
       initialScrollProgress={initialScrollProgress}
+      scrollRestoreKey={scrollRestoreKey}
       pagingMode={pagingMode}
       enableVolumeKeyPaging={enableVolumeKeyPaging}
       currentPage={currentPage}
