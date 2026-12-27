@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { MockHttpClient } from "./mockHttpClient";
 import type { HttpRequestOptions } from "./types";
 
@@ -7,6 +7,11 @@ describe("MockHttpClient", () => {
 
   beforeEach(() => {
     client = new MockHttpClient();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
   });
 
   describe("setResponse と getHtml の正常系", () => {
@@ -203,8 +208,18 @@ describe("MockHttpClient", () => {
 
     it("実行中に signal が abort された場合にリクエストが中断されること", async () => {
       const controller = new AbortController();
+      let notifyStarted!: () => void;
+      const onStarted = new Promise<void>((r) => {
+        notifyStarted = r;
+      });
+      let releaseResponse!: () => void;
+      const responseGate = new Promise<void>((r) => {
+        releaseResponse = r;
+      });
+
       client.setResponse("https://example.com/abort-inflight", async () => {
-        await new Promise((resolve) => setTimeout(resolve, 50));
+        notifyStarted();
+        await responseGate;
         return { status: 200, html: "late" };
       });
 
@@ -212,36 +227,75 @@ describe("MockHttpClient", () => {
         url: "https://example.com/abort-inflight",
         signal: controller.signal,
       });
+      await onStarted;
       controller.abort(new Error("ユーザーによる中断"));
 
-      await expect(promise).rejects.toThrow("ユーザーによる中断");
+      try {
+        await expect(promise).rejects.toThrow("ユーザーによる中断");
+      } finally {
+        releaseResponse();
+      }
     });
 
     it("timeoutMs を超過した場合にタイムアウトエラーが発生すること", async () => {
-      client.setResponse("https://example.com/slow", async () => {
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        return { status: 200, html: "done" };
+      vi.useFakeTimers();
+      let releaseResponse!: () => void;
+      const responseGate = new Promise<void>((r) => {
+        releaseResponse = r;
       });
+      try {
+        client.setResponse("https://example.com/slow", async () => {
+          await responseGate;
+          return { status: 200, html: "done" };
+        });
 
-      await expect(
-        client.getHtml({
+        const promise = client.getHtml({
           url: "https://example.com/slow",
           timeoutMs: 10,
-        }),
-      ).rejects.toThrow("[MockHttpClient] Request timed out after 10ms");
+        });
+        const expectation = expect(promise).rejects.toThrow(
+          "[MockHttpClient] Request timed out after 10ms",
+        );
+
+        await vi.advanceTimersByTimeAsync(10);
+        await expectation;
+      } finally {
+        releaseResponse();
+        vi.useRealTimers();
+      }
     });
 
     it("timeoutMs 以内にレスポンスが完了した場合は正常に解決すること", async () => {
-      client.setResponse("https://example.com/fast", async () => {
-        await new Promise((resolve) => setTimeout(resolve, 5));
-        return { status: 200, html: "fast-ok" };
+      vi.useFakeTimers();
+      let notifyStarted!: () => void;
+      const onStarted = new Promise<void>((r) => {
+        notifyStarted = r;
       });
+      let releaseResponse!: () => void;
+      const responseGate = new Promise<void>((r) => {
+        releaseResponse = r;
+      });
+      try {
+        client.setResponse("https://example.com/fast", async () => {
+          notifyStarted();
+          await responseGate;
+          return { status: 200, html: "fast-ok" };
+        });
 
-      const res = await client.getHtml({
-        url: "https://example.com/fast",
-        timeoutMs: 50,
-      });
-      expect(res.html).toBe("fast-ok");
+        const promise = client.getHtml({
+          url: "https://example.com/fast",
+          timeoutMs: 50,
+        });
+        await onStarted;
+        await vi.advanceTimersByTimeAsync(5);
+        releaseResponse();
+
+        const res = await promise;
+        expect(res.html).toBe("fast-ok");
+      } finally {
+        releaseResponse();
+        vi.useRealTimers();
+      }
     });
   });
 });

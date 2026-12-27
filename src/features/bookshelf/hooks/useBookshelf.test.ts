@@ -980,27 +980,42 @@ describe("useBookshelf", () => {
         },
       );
 
-      // 500ms ウェイト
-      const { unmount } = renderHook(() => useBookshelf({ intervalMs: 500 }), {
-        wrapper: createWithoutSchedulerWrapper({
-          novelRepository: repo,
-          httpClient: mockHttp,
-        }),
-      });
+      vi.useFakeTimers();
+      try {
+        // 500ms ウェイト
+        const { result, unmount } = renderHook(
+          () => useBookshelf({ intervalMs: 500 }),
+          {
+            wrapper: createWithoutSchedulerWrapper({
+              novelRepository: repo,
+              httpClient: mockHttp,
+            }),
+          },
+        );
 
-      // 1作品目が取得されるのを待機
-      await waitFor(() => {
+        // 1作品目の取得完了と 2作品目待機 sleep 突入まで進める
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0);
+        });
         expect(callCount).toBe(1);
-      });
+        expect(result.current.updateCheckProgress).toEqual({
+          current: 1,
+          total: 2,
+        });
 
-      // 作品2取得前の sleep 中にアンマウント
-      unmount();
+        // 作品2取得前の sleep 中にアンマウント
+        unmount();
 
-      // 待機時間を経過させる
-      await new Promise((resolve) => setTimeout(resolve, 600));
+        // 待機時間を経過させる
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(600);
+        });
 
-      // アンマウントにより2作品目は取得されず中断されたこと
-      expect(callCount).toBe(1);
+        // アンマウントにより2作品目は取得されず中断されたこと
+        expect(callCount).toBe(1);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 

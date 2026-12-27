@@ -2345,21 +2345,51 @@ describe("syncEngine", () => {
 
       let pullFileCallCount = 0;
       let pushFileCallCount = 0;
+      let notifyPull1Started!: () => void;
+      const onPull1Started = new Promise<void>((r) => {
+        notifyPull1Started = r;
+      });
+      let releasePull1!: () => void;
+      const pull1Gate = new Promise<void>((r) => {
+        releasePull1 = r;
+      });
+      let notifyPushStarted!: () => void;
+      const onPushStarted = new Promise<void>((r) => {
+        notifyPushStarted = r;
+      });
+      let releasePush!: () => void;
+      const pushGate = new Promise<void>((r) => {
+        releasePush = r;
+      });
+
       vi.spyOn(bridge, "pullFile").mockImplementation(async () => {
         pullFileCallCount++;
-        await new Promise((r) => setTimeout(r, 20));
+        if (pullFileCallCount === 1) {
+          notifyPull1Started();
+          await pull1Gate;
+        }
         return null;
       });
       vi.spyOn(bridge, "pushFile").mockImplementation(async () => {
         pushFileCallCount++;
-        await new Promise((r) => setTimeout(r, 20));
+        notifyPushStarted();
+        await pushGate;
       });
 
-      const [res1, res2, res3] = await Promise.all([
-        engine.sync(),
-        engine.sync(),
-        engine.sync(),
-      ]);
+      const p1 = engine.sync();
+      const p2 = engine.sync();
+      const p3 = engine.sync();
+
+      await onPull1Started;
+      expect(engine.isSyncing).toBe(true);
+      expect(pullFileCallCount).toBe(1);
+
+      releasePull1();
+      await onPushStarted;
+      expect(pushFileCallCount).toBe(1);
+
+      releasePush();
+      const [res1, res2, res3] = await Promise.all([p1, p2, p3]);
 
       expect(pullSpy).toHaveBeenCalledTimes(1);
       expect(pushSpy).toHaveBeenCalledTimes(1);
@@ -2373,21 +2403,73 @@ describe("syncEngine", () => {
 
     it("SyncEngine: pullAndMerge と pushCurrentState が並行実行された場合に排他ロックにより直列化されること", async () => {
       const executionOrder: string[] = [];
+      let pullCalls = 0;
+      let notifyPull1Started!: () => void;
+      const onPull1Started = new Promise<void>((r) => {
+        notifyPull1Started = r;
+      });
+      let releasePull1!: () => void;
+      const pull1Gate = new Promise<void>((r) => {
+        releasePull1 = r;
+      });
+      let notifyPull2Started!: () => void;
+      const onPull2Started = new Promise<void>((r) => {
+        notifyPull2Started = r;
+      });
+      let releasePull2!: () => void;
+      const pull2Gate = new Promise<void>((r) => {
+        releasePull2 = r;
+      });
+      let notifyPushStarted!: () => void;
+      const onPushStarted = new Promise<void>((r) => {
+        notifyPushStarted = r;
+      });
+      let releasePush!: () => void;
+      const pushGate = new Promise<void>((r) => {
+        releasePush = r;
+      });
 
       vi.spyOn(bridge, "pullFile").mockImplementation(async () => {
+        pullCalls += 1;
         executionOrder.push("pullFile:start");
-        await new Promise((r) => setTimeout(r, 20));
+        if (pullCalls === 1) {
+          notifyPull1Started();
+          await pull1Gate;
+        } else {
+          notifyPull2Started();
+          await pull2Gate;
+        }
         executionOrder.push("pullFile:end");
         return null;
       });
 
       vi.spyOn(bridge, "pushFile").mockImplementation(async () => {
         executionOrder.push("pushFile:start");
-        await new Promise((r) => setTimeout(r, 10));
+        notifyPushStarted();
+        await pushGate;
         executionOrder.push("pushFile:end");
       });
 
-      await Promise.all([engine.pullAndMerge(), engine.pushCurrentState()]);
+      const pPull = engine.pullAndMerge();
+      const pPush = engine.pushCurrentState();
+
+      await onPull1Started;
+      await Promise.resolve();
+      expect(executionOrder).toEqual(["pullFile:start"]);
+
+      releasePull1();
+      await onPull2Started;
+      await Promise.resolve();
+      expect(executionOrder).toEqual([
+        "pullFile:start",
+        "pullFile:end",
+        "pullFile:start",
+      ]);
+
+      releasePull2();
+      await onPushStarted;
+      releasePush();
+      await Promise.all([pPull, pPush]);
 
       expect(executionOrder).toEqual([
         "pullFile:start",

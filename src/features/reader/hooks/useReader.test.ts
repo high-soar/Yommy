@@ -1861,20 +1861,27 @@ describe("useReader", () => {
 
       updateBookmarkSpy.mockClear();
 
-      // スクロール進捗を更新後、デバウンス待機完了前に即時 flushBookmark
-      await act(async () => {
-        void result.current.updateScrollProgress(0.7);
-        await result.current.flushBookmark();
-      });
+      vi.useFakeTimers();
+      try {
+        // スクロール進捗を更新後、デバウンス待機完了前に即時 flushBookmark
+        await act(async () => {
+          void result.current.updateScrollProgress(0.7);
+          await result.current.flushBookmark();
+        });
 
-      // flushBookmark により即座に DB 保存される
-      expect(updateBookmarkSpy).toHaveBeenCalledWith(seeded.id, 1, 0.7);
-      const dbNovel = await novelRepo.getNovelById(seeded.id);
-      expect(dbNovel?.bookmarkScrollProgress).toBe(0.7);
+        // flushBookmark により即座に DB 保存される
+        expect(updateBookmarkSpy).toHaveBeenCalledWith(seeded.id, 1, 0.7);
+        const dbNovel = await novelRepo.getNovelById(seeded.id);
+        expect(dbNovel?.bookmarkScrollProgress).toBe(0.7);
 
-      // さらに 350ms 経過後も二重呼び出しされていないこと
-      await new Promise((resolve) => setTimeout(resolve, 350));
-      expect(updateBookmarkSpy).toHaveBeenCalledTimes(1);
+        // さらに 350ms 経過後も二重呼び出しされていないこと
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(350);
+        });
+        expect(updateBookmarkSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("flushBookmark で最新の (chapterIndex, scrollProgress) が DB に即時保存されること (AC-RD-08)", async () => {
@@ -5012,14 +5019,23 @@ describe("useReader", () => {
           cachedCount: 2, // 1話・2話はキャッシュ済み、3話以降は未キャッシュ
         });
 
-        let unblockPrefetch: () => void = () => {};
+        let notifyFirstPrefetchStarted!: () => void;
+        const onFirstPrefetchStarted = new Promise<void>((r) => {
+          notifyFirstPrefetchStarted = r;
+        });
+        let unblockPrefetch!: () => void;
         const prefetchBlocker = new Promise<void>((r) => {
           unblockPrefetch = r;
         });
+        let getHtmlCalls = 0;
 
         const customHttpClient: HttpClientBridge = {
           getHtml: async (options) => {
-            await prefetchBlocker;
+            getHtmlCalls += 1;
+            if (getHtmlCalls === 1) {
+              notifyFirstPrefetchStarted();
+              await prefetchBlocker;
+            }
             return {
               status: 200,
               url: options.url,
@@ -5029,37 +5045,54 @@ describe("useReader", () => {
           },
         };
 
-        const { result } = renderHook(
-          () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
-          {
-            wrapper: createWrapper({
-              novelRepository: novelRepo,
-              chapterRepository: chapterRepo,
-              httpClient: customHttpClient,
-            }),
-          },
-        );
+        vi.useFakeTimers();
+        let unmountHook: (() => void) | undefined;
+        try {
+          const { result, unmount } = renderHook(
+            () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
+            {
+              wrapper: createWrapper({
+                novelRepository: novelRepo,
+                chapterRepository: chapterRepo,
+                httpClient: customHttpClient,
+              }),
+            },
+          );
+          unmountHook = unmount;
 
-        await waitFor(() => {
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(50);
+          });
           expect(result.current.isLoading).toBe(false);
-        });
 
-        // 1.5秒待って先読みが第3話の HTTP リクエストでブロックされた状態にする
-        await new Promise((r) => setTimeout(r, 1600));
+          // 1.5秒進めて先読みが第3話の HTTP リクエストでブロックされた状態にする
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(1500);
+          });
+          await onFirstPrefetchStarted;
+          expect(getHtmlCalls).toBe(1);
 
-        // 第2話へ遷移（goToChapter(2) 完了時に第2話の startPrefetch が走り、ブロック中の先行先読みを直列待機する）
-        await act(async () => {
-          const success = await result.current.goToChapter(2);
-          expect(success).toBe(true);
-        });
+          // 第2話へ遷移（goToChapter(2) 完了時に第2話の startPrefetch が走り、ブロック中の先行先読みを直列待機する）
+          await act(async () => {
+            const success = await result.current.goToChapter(2);
+            expect(success).toBe(true);
+          });
+          expect(getHtmlCalls).toBe(1);
 
-        // 先行先読みのブロックを解除し、直列化待機を通過させる
-        await act(async () => {
+          // 先行先読みのブロックを解除し、直列化待機を通過させる
+          await act(async () => {
+            unblockPrefetch();
+            await Promise.resolve();
+            await Promise.resolve();
+          });
+
+          expect(result.current.chapterIndex).toBe(2);
+          unmount();
+        } finally {
           unblockPrefetch();
-          await new Promise((r) => setTimeout(r, 50));
-        });
-
-        expect(result.current.chapterIndex).toBe(2);
+          unmountHook?.();
+          vi.useRealTimers();
+        }
       });
 
       it("loadInitialData の本文取得中にアンマウントされた場合、DB 更新処理がスキップされること (R1-29)", async () => {
@@ -5074,7 +5107,7 @@ describe("useReader", () => {
           bookmarkChapterIndex: null, // しおりなし（ロード完了時は updateBookmark が走る）
         });
 
-        let unblockFetch: () => void = () => {};
+        let unblockFetch!: () => void;
         const fetchBlocker = new Promise<void>((r) => {
           unblockFetch = r;
         });
@@ -5115,7 +5148,9 @@ describe("useReader", () => {
         await act(async () => {
           unmount();
           unblockFetch();
-          await new Promise((r) => setTimeout(r, 50));
+          await Promise.resolve();
+          await Promise.resolve();
+          await Promise.resolve();
         });
 
         // アンマウント後の不要な DB 書き込みがスキップされること
@@ -5132,13 +5167,20 @@ describe("useReader", () => {
           cachedCount: 2,
         });
 
-        let unblockPrefetch: () => void = () => {};
+        let notifyPrefetchStarted!: () => void;
+        const onPrefetchStarted = new Promise<void>((r) => {
+          notifyPrefetchStarted = r;
+        });
+        let unblockPrefetch!: () => void;
         const prefetchBlocker = new Promise<void>((r) => {
           unblockPrefetch = r;
         });
+        let prefetchCalls = 0;
 
         const customHttpClient: HttpClientBridge = {
           getHtml: async (options) => {
+            prefetchCalls += 1;
+            notifyPrefetchStarted();
             await prefetchBlocker;
             return {
               status: 200,
@@ -5149,35 +5191,52 @@ describe("useReader", () => {
           },
         };
 
-        const { result, unmount } = renderHook(
-          () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
-          {
-            wrapper: createWrapper({
-              novelRepository: novelRepo,
-              chapterRepository: chapterRepo,
-              httpClient: customHttpClient,
-            }),
-          },
-        );
+        vi.useFakeTimers();
+        let unmountHook: (() => void) | undefined;
+        try {
+          const { result, unmount } = renderHook(
+            () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
+            {
+              wrapper: createWrapper({
+                novelRepository: novelRepo,
+                chapterRepository: chapterRepo,
+                httpClient: customHttpClient,
+              }),
+            },
+          );
+          unmountHook = unmount;
 
-        await waitFor(() => {
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(50);
+          });
           expect(result.current.isLoading).toBe(false);
-        });
 
-        // 1.5秒待って第3話の先読みがブロックされた状態にする
-        await new Promise((r) => setTimeout(r, 1600));
+          // 1.5秒進めて第3話の先読みがブロックされた状態にする
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(1500);
+          });
+          await onPrefetchStarted;
+          expect(prefetchCalls).toBe(1);
 
-        // 第2話へ遷移して新先読みを開始（ブロック中の先行タスクを await previousPromise で待機中）
-        await act(async () => {
-          await result.current.goToChapter(2);
-        });
+          // 第2話へ遷移して新先読みを開始（ブロック中の先行タスクを await previousPromise で待機中）
+          await act(async () => {
+            await result.current.goToChapter(2);
+          });
 
-        // 先行タスク待機中の状態でアンマウント（signal.aborted = true になる）
-        unmount();
+          // 先行タスク待機中の状態でアンマウント（signal.aborted = true になる）
+          unmount();
 
-        // 先行ブロック解除
-        unblockPrefetch();
-        await new Promise((r) => setTimeout(r, 50));
+          // 先行ブロック解除後も新先読みが開始されないこと
+          await act(async () => {
+            unblockPrefetch();
+            await vi.advanceTimersByTimeAsync(1600);
+          });
+          expect(prefetchCalls).toBe(1);
+        } finally {
+          unblockPrefetch();
+          unmountHook?.();
+          vi.useRealTimers();
+        }
       });
 
       it("startPrefetch が httpClient.getHtml に AbortSignal を伝播し、getHtml 解決前に abort された場合は saveChapterBody を呼び出さないこと (R2-13)", async () => {
@@ -5192,6 +5251,10 @@ describe("useReader", () => {
         });
 
         let receivedSignal: AbortSignal | undefined;
+        let notifyGetHtmlStarted!: () => void;
+        const onGetHtmlStarted = new Promise<void>((r) => {
+          notifyGetHtmlStarted = r;
+        });
         let resolveGetHtml!: () => void;
         const getHtmlGate = new Promise<void>((r) => {
           resolveGetHtml = r;
@@ -5200,6 +5263,7 @@ describe("useReader", () => {
         const customHttpClient: HttpClientBridge = {
           getHtml: async (options) => {
             receivedSignal = options.signal;
+            notifyGetHtmlStarted();
             await getHtmlGate;
             return {
               status: 200,
@@ -5210,36 +5274,53 @@ describe("useReader", () => {
           },
         };
 
-        const { result, unmount } = renderHook(
-          () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
-          {
-            wrapper: createWrapper({
-              novelRepository: novelRepo,
-              chapterRepository: chapterRepo,
-              httpClient: customHttpClient,
-            }),
-          },
-        );
+        vi.useFakeTimers();
+        let unmountHook: (() => void) | undefined;
+        try {
+          const { result, unmount } = renderHook(
+            () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
+            {
+              wrapper: createWrapper({
+                novelRepository: novelRepo,
+                chapterRepository: chapterRepo,
+                httpClient: customHttpClient,
+              }),
+            },
+          );
+          unmountHook = unmount;
 
-        await waitFor(() => {
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(50);
+          });
           expect(result.current.isLoading).toBe(false);
-        });
-        saveBodySpy.mockClear();
+          saveBodySpy.mockClear();
 
-        // 1.5秒待って第2話の先読みリクエストを開始させる
-        await new Promise((r) => setTimeout(r, 1600));
-        expect(receivedSignal).toBeDefined();
-        expect(receivedSignal?.aborted).toBe(false);
+          // 1.5秒進めて第2話の先読みリクエストを開始させる
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(1500);
+          });
+          await onGetHtmlStarted;
+          expect(receivedSignal).toBeDefined();
+          expect(receivedSignal?.aborted).toBe(false);
 
-        // getHtml が解決する前にアンマウントして abort させる
-        unmount();
-        expect(receivedSignal?.aborted).toBe(true);
+          // getHtml が解決する前にアンマウントして abort させる
+          unmount();
+          expect(receivedSignal?.aborted).toBe(true);
 
-        // getHtml を正常解決させる（abort 済みのため saveChapterBody はスキップされること）
-        resolveGetHtml();
-        await new Promise((r) => setTimeout(r, 50));
+          // getHtml を正常解決させる（abort 済みのため saveChapterBody はスキップされること）
+          await act(async () => {
+            resolveGetHtml();
+            await Promise.resolve();
+            await Promise.resolve();
+            await Promise.resolve();
+          });
 
-        expect(saveBodySpy).not.toHaveBeenCalled();
+          expect(saveBodySpy).not.toHaveBeenCalled();
+        } finally {
+          resolveGetHtml();
+          unmountHook?.();
+          vi.useRealTimers();
+        }
       });
 
       it("goToChapter で前話末尾遷移（startAt: 'end'）した直後にルーター同期で chapterIndex プロパティが更新されても、計測済みの末尾ページ位置（currentPage / totalPages）がリセットされないこと (R2-04)", async () => {
@@ -5281,7 +5362,10 @@ describe("useReader", () => {
 
         // ReaderContainer の router.navigateToReader による URL パラメータ（chapterIndex）同期をシミュレート
         rerender({ chapterIdx: 1 });
-        await new Promise((r) => setTimeout(r, 50));
+        await act(async () => {
+          await Promise.resolve();
+          await Promise.resolve();
+        });
 
         expect(result.current.chapterIndex).toBe(1);
         expect(result.current.totalPages).toBe(3);
@@ -5624,7 +5708,7 @@ describe("useReader", () => {
         expect(mockSyncEngine.notifyChanged).not.toHaveBeenCalled();
 
         // 第3話表示中に第2話の競合を発生させ、「そのまま読む (keep)」で現在話と進捗を明示保存・通知すること
-        const remoteTs2 = new Date(Date.now() + 60_000).toISOString();
+        const remoteTs2 = new Date(Date.now() - 10_000).toISOString();
         await act(async () => {
           const action = activeHandler?.evaluateRemoteBookmark({
             novelId: seeded.id,
@@ -5672,6 +5756,10 @@ describe("useReader", () => {
             cachedCount: 3,
           });
           await novelRepo.updateBookmark(seeded.id, 1, 0);
+          const baseTs = new Date(Date.now() - 120_000).toISOString();
+          await novelRepo.updateSyncMetadata?.(seeded.id, {
+            lastReadAt: baseTs,
+          });
 
           let activeHandler: ActiveReaderConflictHandler | null = null;
           const mockSyncEngine = {
@@ -5707,7 +5795,7 @@ describe("useReader", () => {
             void result.current.updateScrollProgress(0.45);
           });
 
-          const remoteTs = new Date(Date.now() + 10_000).toISOString();
+          const remoteTs = new Date(Date.now() - 60_000).toISOString();
           await act(async () => {
             activeHandler?.evaluateRemoteBookmark({
               novelId: seeded.id,
@@ -5717,7 +5805,7 @@ describe("useReader", () => {
               remoteTotalChapters: 3,
               localChapterIndex: 1,
               localScrollProgress: 0.45,
-              localLastReadAt: null,
+              localLastReadAt: baseTs,
             });
             await vi.advanceTimersByTimeAsync(20);
           });
@@ -5767,6 +5855,8 @@ describe("useReader", () => {
           cachedCount: 1,
         });
         await novelRepo.updateBookmark(seeded.id, 1, 0);
+        const baseTs = new Date(Date.now() - 120_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: baseTs });
 
         const ch3 = await chapterRepo.getChapter(seeded.id, 3);
         expect(ch3).not.toBeNull();
@@ -5830,11 +5920,11 @@ describe("useReader", () => {
             novelId: seeded.id,
             remoteChapterIndex: 3,
             remoteScrollProgress: 0.5,
-            remoteLastReadAt: new Date(Date.now() + 10_000).toISOString(),
+            remoteLastReadAt: new Date(Date.now() - 60_000).toISOString(),
             remoteTotalChapters: 3,
             localChapterIndex: 1,
             localScrollProgress: 0,
-            localLastReadAt: null,
+            localLastReadAt: baseTs,
           });
         });
         await waitFor(() => {
@@ -5889,6 +5979,8 @@ describe("useReader", () => {
           cachedCount: 1,
         });
         await novelRepo.updateBookmark(seeded.id, 1, 0);
+        const baseTs = new Date(Date.now() - 120_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: baseTs });
 
         const ch3 = await chapterRepo.getChapter(seeded.id, 3);
         expect(ch3).not.toBeNull();
@@ -5938,11 +6030,11 @@ describe("useReader", () => {
             novelId: seeded.id,
             remoteChapterIndex: 3,
             remoteScrollProgress: 0.5,
-            remoteLastReadAt: new Date(Date.now() + 10_000).toISOString(),
+            remoteLastReadAt: new Date(Date.now() - 60_000).toISOString(),
             remoteTotalChapters: 3,
             localChapterIndex: 1,
             localScrollProgress: 0.6,
-            localLastReadAt: null,
+            localLastReadAt: baseTs,
           });
         });
         await waitFor(() => {
@@ -5995,6 +6087,8 @@ describe("useReader", () => {
           cachedCount: 3,
         });
         await novelRepo.updateBookmark(seeded.id, 1, 0);
+        const baseTs = new Date(Date.now() - 120_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: baseTs });
 
         let activeHandler: ActiveReaderConflictHandler | null = null;
         const mockSyncEngine = {
@@ -6029,11 +6123,11 @@ describe("useReader", () => {
             novelId: seeded.id,
             remoteChapterIndex: 3,
             remoteScrollProgress: 0.5,
-            remoteLastReadAt: new Date(Date.now() + 10_000).toISOString(),
+            remoteLastReadAt: new Date(Date.now() - 60_000).toISOString(),
             remoteTotalChapters: 3,
             localChapterIndex: 1,
             localScrollProgress: 0,
-            localLastReadAt: null,
+            localLastReadAt: baseTs,
           });
         });
         await waitFor(() => {
@@ -6090,6 +6184,10 @@ describe("useReader", () => {
             cachedCount: 3,
           });
           await novelRepo.updateBookmark(seeded.id, 1, 0);
+          const baseTs = new Date(Date.now() - 120_000).toISOString();
+          await novelRepo.updateSyncMetadata?.(seeded.id, {
+            lastReadAt: baseTs,
+          });
 
           let activeHandler: ActiveReaderConflictHandler | null = null;
           const mockSyncEngine = {
@@ -6126,18 +6224,22 @@ describe("useReader", () => {
           });
 
           // リモートしおり（第3話）反映で競合検知 -> タイマー解除
+          const remoteTs = new Date(Date.now() - 60_000).toISOString();
           await novelRepo.updateBookmark(seeded.id, 3, 0.7);
+          await novelRepo.updateSyncMetadata?.(seeded.id, {
+            lastReadAt: remoteTs,
+          });
           const updateSpy = vi.spyOn(novelRepo, "updateBookmark");
           await act(async () => {
             activeHandler?.evaluateRemoteBookmark({
               novelId: seeded.id,
               remoteChapterIndex: 3,
               remoteScrollProgress: 0.7,
-              remoteLastReadAt: new Date(Date.now() + 10_000).toISOString(),
+              remoteLastReadAt: remoteTs,
               remoteTotalChapters: 3,
               localChapterIndex: 1,
               localScrollProgress: 0.4,
-              localLastReadAt: null,
+              localLastReadAt: baseTs,
             });
             await vi.advanceTimersByTimeAsync(20);
           });
@@ -6476,6 +6578,8 @@ describe("useReader", () => {
         bookmarkChapterIndex: 1,
         bookmarkScrollProgress: 0.4,
       });
+      const baseTs = new Date(Date.now() - 120_000).toISOString();
+      await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: baseTs });
 
       let activeHandler: ActiveReaderConflictHandler | null = null;
       const mockSyncEngine = {
@@ -6520,11 +6624,11 @@ describe("useReader", () => {
           novelId: seeded.id,
           remoteChapterIndex: 2,
           remoteScrollProgress: 0.5,
-          remoteLastReadAt: new Date(Date.now() + 1000).toISOString(),
+          remoteLastReadAt: new Date(Date.now() - 60_000).toISOString(),
           remoteTotalChapters: 3,
           localChapterIndex: 1,
           localScrollProgress: 0.4,
-          localLastReadAt: null,
+          localLastReadAt: baseTs,
         });
         await Promise.resolve();
       });
@@ -7940,6 +8044,8 @@ describe("useReader", () => {
         bookmarkScrollProgress: 0,
       });
       await novelRepo.updateBookmark(seeded.id, 1, 0);
+      const baseTs = new Date(Date.now() - 120_000).toISOString();
+      await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: baseTs });
 
       let activeHandler: ActiveReaderConflictHandler | null = null;
       const mockSyncEngine = {
@@ -7983,11 +8089,11 @@ describe("useReader", () => {
           novelId: seeded.id,
           remoteChapterIndex: 3,
           remoteScrollProgress: 0.4,
-          remoteLastReadAt: new Date(Date.now() + 60_000).toISOString(),
+          remoteLastReadAt: new Date(Date.now() - 60_000).toISOString(),
           remoteTotalChapters: 3,
           localChapterIndex: 1,
           localScrollProgress: 0,
-          localLastReadAt: null,
+          localLastReadAt: baseTs,
         });
       });
       await waitFor(() => {
@@ -8139,10 +8245,16 @@ describe("useReader", () => {
         "UPDATE novels SET bookmark_chapter_index = 3, bookmark_scroll_progress = 0.0 WHERE id = ?;",
         [seeded.id],
       );
+      const getNovelSpy = vi.spyOn(novelRepo, "getNovelById");
       await act(async () => {
         pullListener?.({ pulled: true, mergedNovels: 1 });
       });
-      await new Promise((r) => setTimeout(r, 20));
+      await waitFor(() => {
+        expect(getNovelSpy).toHaveBeenCalledWith(seeded.id);
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
       expect(result.current.bookmarkConflict).toBeNull();
     });
 
@@ -8432,6 +8544,8 @@ describe("useReader", () => {
           bookmarkChapterIndex: 1,
           bookmarkScrollProgress: 0,
         });
+        const baseTs = new Date(Date.now() - 120_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: baseTs });
 
         let activeHandler: ActiveReaderConflictHandler | null = null;
         const mockSyncEngine = {
@@ -8467,11 +8581,11 @@ describe("useReader", () => {
             novelId: seeded.id,
             remoteChapterIndex: 3,
             remoteScrollProgress: 0.5,
-            remoteLastReadAt: new Date(Date.now() + 60_000).toISOString(),
+            remoteLastReadAt: new Date(Date.now() - 60_000).toISOString(),
             remoteTotalChapters: 3,
             localChapterIndex: 1,
             localScrollProgress: 0,
-            localLastReadAt: null,
+            localLastReadAt: baseTs,
           });
         });
         await waitFor(() => {
@@ -8511,6 +8625,8 @@ describe("useReader", () => {
           bookmarkChapterIndex: 1,
           bookmarkScrollProgress: 0,
         });
+        const baseTs = new Date(Date.now() - 120_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: baseTs });
 
         let activeHandler: ActiveReaderConflictHandler | null = null;
         const mockSyncEngine = {
@@ -8546,11 +8662,11 @@ describe("useReader", () => {
             novelId: seeded.id,
             remoteChapterIndex: 3,
             remoteScrollProgress: 0.5,
-            remoteLastReadAt: new Date(Date.now() + 60_000).toISOString(),
+            remoteLastReadAt: new Date(Date.now() - 60_000).toISOString(),
             remoteTotalChapters: 3,
             localChapterIndex: 1,
             localScrollProgress: 0,
-            localLastReadAt: null,
+            localLastReadAt: baseTs,
           });
         });
         await waitFor(() => {
@@ -8587,6 +8703,8 @@ describe("useReader", () => {
           bookmarkChapterIndex: 1,
           bookmarkScrollProgress: 0,
         });
+        const baseTs = new Date(Date.now() - 120_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: baseTs });
 
         let activeHandler: ActiveReaderConflictHandler | null = null;
         const mockSyncEngine = {
@@ -8622,11 +8740,11 @@ describe("useReader", () => {
             novelId: seeded.id,
             remoteChapterIndex: 3,
             remoteScrollProgress: 0.5,
-            remoteLastReadAt: new Date(Date.now() + 60_000).toISOString(),
+            remoteLastReadAt: new Date(Date.now() - 60_000).toISOString(),
             remoteTotalChapters: 3,
             localChapterIndex: 1,
             localScrollProgress: 0,
-            localLastReadAt: null,
+            localLastReadAt: baseTs,
           });
         });
         await waitFor(() => {
@@ -8824,7 +8942,7 @@ describe("useReader", () => {
         });
         expect(result.current.novel?.lastReadAt).toBe("corrupted-date");
 
-        const validRemoteTs = new Date(Date.now() + 60_000).toISOString();
+        const validRemoteTs = new Date(Date.now() - 60_000).toISOString();
         await act(async () => {
           expect(
             activeHandler?.evaluateRemoteBookmark({
@@ -8961,10 +9079,11 @@ describe("useReader", () => {
             hasNewUpdate: true,
             source: "background_update",
           });
-          await new Promise((resolve) => setTimeout(resolve, 0));
         });
 
-        expect(result.current.totalChapters).toBe(5);
+        await waitFor(() => {
+          expect(result.current.totalChapters).toBe(5);
+        });
         expect(result.current.hasNextChapter).toBe(true);
         expect(result.current.novel?.title).toBe("更新後タイトル");
         expect(result.current.novel?.author).toBe("更新後著者");
@@ -9035,10 +9154,11 @@ describe("useReader", () => {
             hasNewUpdate: true,
             source: "manual_refresh",
           });
-          await new Promise((resolve) => setTimeout(resolve, 0));
         });
 
-        expect(result.current.hasNextChapter).toBe(true);
+        await waitFor(() => {
+          expect(result.current.hasNextChapter).toBe(true);
+        });
         expect(result.current.scrollProgress).toBe(1);
 
         // setTotalPages(2) で 1ページ自動保存ロールバック（isAutoSingleScreenSavePendingRef && !hasUserChangedPageRef）が正常作動する
@@ -9061,6 +9181,8 @@ describe("useReader", () => {
           bookmarkChapterIndex: 1,
           bookmarkScrollProgress: 0.1,
         });
+        const baseTs = new Date(Date.now() - 120_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: baseTs });
 
         let activeHandler: ActiveReaderConflictHandler | null = null;
         const mockSyncEngine = {
@@ -9090,7 +9212,7 @@ describe("useReader", () => {
         );
         await waitFor(() => expect(result.current.isLoading).toBe(false));
 
-        const newerTs = new Date(Date.now() + 60_000).toISOString();
+        const newerTs = new Date(Date.now() - 60_000).toISOString();
         await act(async () => {
           activeHandler?.evaluateRemoteBookmark({
             novelId: seeded.id,
@@ -9100,9 +9222,8 @@ describe("useReader", () => {
             remoteTotalChapters: 2,
             localChapterIndex: 1,
             localScrollProgress: 0.1,
-            localLastReadAt: null,
+            localLastReadAt: baseTs,
           });
-          await new Promise((resolve) => setTimeout(resolve, 0));
         });
         expect(result.current.bookmarkConflict).toEqual(
           expect.objectContaining({
@@ -9121,10 +9242,11 @@ describe("useReader", () => {
             hasNewUpdate: true,
             source: "background_update",
           });
-          await new Promise((resolve) => setTimeout(resolve, 0));
         });
 
-        expect(result.current.totalChapters).toBe(4);
+        await waitFor(() => {
+          expect(result.current.totalChapters).toBe(4);
+        });
         expect(result.current.bookmarkConflict).toEqual(
           expect.objectContaining({
             currentChapterIndex: 1,
@@ -9335,6 +9457,7 @@ describe("useReader", () => {
         expect(getNovelSpy).toHaveBeenCalledTimes(callsAfterReady);
 
         // getNovelById が null を返しても既存 novel を維持
+        const callsBeforeNull = getNovelSpy.mock.calls.length;
         getNovelSpy.mockResolvedValueOnce(null);
         await act(async () => {
           emitNovelUpdated({
@@ -9343,11 +9466,17 @@ describe("useReader", () => {
             hasNewUpdate: true,
             source: "background_update",
           });
-          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+        await waitFor(() =>
+          expect(getNovelSpy).toHaveBeenCalledTimes(callsBeforeNull + 1),
+        );
+        await act(async () => {
+          await Promise.resolve();
         });
         expect(result.current.novel?.totalChapters).toBe(2);
 
         // getNovelById が例外を投げても安全に吸収し既存 novel を維持
+        const callsBeforeErr = getNovelSpy.mock.calls.length;
         getNovelSpy.mockRejectedValueOnce(new Error("DB error"));
         await act(async () => {
           emitNovelUpdated({
@@ -9356,7 +9485,12 @@ describe("useReader", () => {
             hasNewUpdate: true,
             source: "background_update",
           });
-          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+        await waitFor(() =>
+          expect(getNovelSpy).toHaveBeenCalledTimes(callsBeforeErr + 1),
+        );
+        await act(async () => {
+          await Promise.resolve();
         });
         expect(result.current.novel?.totalChapters).toBe(2);
 
@@ -9381,7 +9515,8 @@ describe("useReader", () => {
         expect(unsubscribeSpy).toHaveBeenCalledTimes(1);
         await act(async () => {
           resolveLateUnmount({ ...seeded, totalChapters: 99 });
-          await new Promise((resolve) => setTimeout(resolve, 0));
+          await Promise.resolve();
+          await Promise.resolve();
         });
       }
 
@@ -9470,7 +9605,8 @@ describe("useReader", () => {
         await waitFor(() => expect(result.current.novel?.id).toBe(novelB.id));
         await act(async () => {
           resolveSwitchB({ ...novelA, title: "A遅れ更新", totalChapters: 5 });
-          await new Promise((resolve) => setTimeout(resolve, 0));
+          await Promise.resolve();
+          await Promise.resolve();
         });
         expect(result.current.novel?.id).toBe(novelB.id);
         expect(result.current.novel?.title).toBe("別作品B");
@@ -9503,7 +9639,8 @@ describe("useReader", () => {
             title: "B遅れ更新",
             totalChapters: 3,
           });
-          await new Promise((resolve) => setTimeout(resolve, 0));
+          await Promise.resolve();
+          await Promise.resolve();
         });
         expect(result.current.novel).toBeNull();
         unmount();
@@ -9585,7 +9722,6 @@ describe("useReader", () => {
           hasNewUpdate: true,
           source: "background_update",
         });
-        await new Promise((resolve) => setTimeout(resolve, 0));
       });
       await waitFor(() =>
         expect(result.current.novel?.hasNewUpdate).toBe(true),
@@ -10565,6 +10701,8 @@ describe("useReader", () => {
         bookmarkChapterIndex: 1,
         bookmarkScrollProgress: 0,
       });
+      const baseTs1 = new Date(Date.now() - 180_000).toISOString();
+      await novelRepo.updateSyncMetadata?.(seeded1.id, { lastReadAt: baseTs1 });
       const seeded2 = await novelRepo.upsertNovelWithToc(
         {
           siteType: "kakuyomu",
@@ -10599,6 +10737,8 @@ describe("useReader", () => {
         new Date().toISOString(),
       );
       await novelRepo.updateBookmark(seeded2.id, 1, 0);
+      const baseTs2 = new Date(Date.now() - 180_000).toISOString();
+      await novelRepo.updateSyncMetadata?.(seeded2.id, { lastReadAt: baseTs2 });
       const mock = createSyncEngineMock();
       const origUpdate = novelRepo.updateBookmark.bind(novelRepo);
       const updateSpy = vi
@@ -10656,11 +10796,11 @@ describe("useReader", () => {
           novelId: seeded1.id,
           remoteChapterIndex: 3,
           remoteScrollProgress: 0.5,
-          remoteLastReadAt: new Date(Date.now() + 60_000).toISOString(),
+          remoteLastReadAt: new Date(Date.now() - 120_000).toISOString(),
           remoteTotalChapters: 3,
           localChapterIndex: 1,
           localScrollProgress: 0.5,
-          localLastReadAt: null,
+          localLastReadAt: baseTs1,
         });
       });
       expect(result.current.bookmarkConflict).not.toBeNull();
@@ -10673,7 +10813,7 @@ describe("useReader", () => {
       expect(result.current.bookmarkConflict).toBeNull();
 
       // subscribePullCompleted が非競合時に同一話進捗と paged ページを同期すること
-      const remoteTs = new Date(Date.now() + 120_000).toISOString();
+      const remoteTs = new Date(Date.now() - 120_000).toISOString();
       await db.execute(
         "UPDATE novels SET bookmark_chapter_index = 1, bookmark_scroll_progress = 0.15, last_read_at = ? WHERE id = ?;",
         [remoteTs, seeded2.id],
@@ -10691,7 +10831,7 @@ describe("useReader", () => {
           novelId: seeded2.id,
           remoteChapterIndex: 3,
           remoteScrollProgress: 0.8,
-          remoteLastReadAt: new Date(Date.now() + 180_000).toISOString(),
+          remoteLastReadAt: new Date(Date.now() - 60_000).toISOString(),
           remoteTotalChapters: 4,
           localChapterIndex: 1,
           localScrollProgress: 0.15,
@@ -10737,7 +10877,7 @@ describe("useReader", () => {
         expect(mock.getActiveHandler()?.getActiveNovelId()).toBe(seeded.id);
 
         // baseline === null かつ valid remoteLastReadAt -> 競合（NaN 進捗率は 0 へ正規化）
-        const remoteTs = new Date(Date.now() + 60_000).toISOString();
+        const remoteTs = new Date(Date.now() - 60_000).toISOString();
         await act(async () => {
           expect(
             mock.getActiveHandler()?.evaluateRemoteBookmark({
@@ -10841,7 +10981,7 @@ describe("useReader", () => {
           bookmarkChapterIndex: 1,
           bookmarkScrollProgress: 0,
         });
-        const baseTs = new Date(Date.now() - 60_000).toISOString();
+        const baseTs = new Date(Date.now() - 180_000).toISOString();
         await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: baseTs });
         const mock = createSyncEngineMock();
         const { result, unmount } = renderHook(
@@ -10856,7 +10996,7 @@ describe("useReader", () => {
           },
         );
         await waitFor(() => expect(result.current.isLoading).toBe(false));
-        const remoteTs1 = new Date(Date.now() - 10_000).toISOString();
+        const remoteTs1 = new Date(Date.now() - 120_000).toISOString();
         await act(async () => {
           mock.getActiveHandler()?.evaluateRemoteBookmark({
             novelId: seeded.id,
@@ -10883,12 +11023,13 @@ describe("useReader", () => {
         });
 
         // 異話 move 完了後の getNovelById が null の場合
+        const remoteTs2 = new Date(Date.now() - 60_000).toISOString();
         await act(async () => {
           mock.getActiveHandler()?.evaluateRemoteBookmark({
             novelId: seeded.id,
             remoteChapterIndex: 2,
             remoteScrollProgress: 0.3,
-            remoteLastReadAt: new Date(Date.now() + 10_000).toISOString(),
+            remoteLastReadAt: remoteTs2,
             remoteTotalChapters: 3,
             localChapterIndex: 1,
             localScrollProgress: 0.4,
@@ -10905,12 +11046,13 @@ describe("useReader", () => {
         });
 
         // 異話 move 完了後の getNovelById で lastReadAt === null の場合
+        const remoteTs3 = new Date(Date.now() - 30_000).toISOString();
         await act(async () => {
           mock.getActiveHandler()?.evaluateRemoteBookmark({
             novelId: seeded.id,
             remoteChapterIndex: 3,
             remoteScrollProgress: 0.2,
-            remoteLastReadAt: new Date(Date.now() + 20_000).toISOString(),
+            remoteLastReadAt: remoteTs3,
             remoteTotalChapters: 3,
             localChapterIndex: 2,
             localScrollProgress: 0.3,

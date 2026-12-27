@@ -669,45 +669,59 @@ describe("fetchFullNovelIndex: 複数ページ目次連続取得パイプライ�
     });
 
     it("次ページ取得待ちの間（sleep中）に abort された場合、安全に例外を送出して中断すること", async () => {
-      const canonicalUrl = "https://ncode.syosetu.com/n9669bk/";
-      const p2Url = "https://ncode.syosetu.com/n9669bk/?p=2";
+      vi.useFakeTimers();
+      try {
+        const canonicalUrl = "https://ncode.syosetu.com/n9669bk/";
+        const p2Url = "https://ncode.syosetu.com/n9669bk/?p=2";
 
-      mockHttpClient.setResponse(canonicalUrl, () => ({
-        status: 200,
-        url: canonicalUrl,
-        headers: {},
-        html: "p1",
-      }));
+        mockHttpClient.setResponse(canonicalUrl, () => ({
+          status: 200,
+          url: canonicalUrl,
+          headers: {},
+          html: "p1",
+        }));
 
-      vi.mocked(mockParser.parseNovelIndex).mockReturnValue({
-        siteType: "narou",
-        remoteWorkId: "n9669bk",
-        canonicalUrl,
-        title: "作品",
-        author: "作家",
-        synopsis: "あらすじ",
-        chapters: [
+        vi.mocked(mockParser.parseNovelIndex).mockReturnValue({
+          siteType: "narou",
+          remoteWorkId: "n9669bk",
+          canonicalUrl,
+          title: "作品",
+          author: "作家",
+          synopsis: "あらすじ",
+          chapters: [
+            {
+              chapterIndex: 1,
+              remoteChapterId: "1",
+              partTitle: null,
+              title: "1",
+              url: `${canonicalUrl}1/`,
+              publishedAt: "2026/01/01",
+            },
+          ],
+          nextTocPageUrl: p2Url,
+        });
+
+        const controller = new AbortController();
+        const promise = fetchFullNovelIndex(
+          mockHttpClient,
+          mockParser,
+          canonicalUrl,
           {
-            chapterIndex: 1,
-            remoteChapterId: "1",
-            partTitle: null,
-            title: "1",
-            url: `${canonicalUrl}1/`,
-            publishedAt: "2026/01/01",
+            intervalMs: 100,
+            signal: controller.signal,
           },
-        ],
-        nextTocPageUrl: p2Url,
-      });
+        );
+        const expectation = expect(promise).rejects.toThrow(
+          "Aborted in interval",
+        );
 
-      const controller = new AbortController();
-      setTimeout(() => controller.abort(new Error("Aborted in interval")), 10);
+        await vi.advanceTimersByTimeAsync(10);
+        controller.abort(new Error("Aborted in interval"));
 
-      await expect(
-        fetchFullNovelIndex(mockHttpClient, mockParser, canonicalUrl, {
-          intervalMs: 100,
-          signal: controller.signal,
-        }),
-      ).rejects.toThrow("Aborted in interval");
+        await expectation;
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("1ページ目の通信エラー時は例外を再送出すること", async () => {

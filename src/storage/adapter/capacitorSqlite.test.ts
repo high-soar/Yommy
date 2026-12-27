@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import type { SQLiteDBConnection } from "@capacitor-community/sqlite";
 import { CapacitorSqliteAdapter } from "./capacitorSqlite";
 import { SqlNovelRepository } from "../repositories/novelRepository";
@@ -6,6 +6,10 @@ import { SqlQueueRepository } from "../repositories/queueRepository";
 import type { ParsedNovelIndex } from "../../parsers/types";
 
 describe("CapacitorSqliteAdapter", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   const createMockConnection = (
     overrides: Partial<SQLiteDBConnection> = {},
   ): SQLiteDBConnection => {
@@ -174,6 +178,10 @@ describe("CapacitorSqliteAdapter", () => {
       });
       const adapter = new CapacitorSqliteAdapter(mockConn);
 
+      let tx1Started!: () => void;
+      const onTx1Started = new Promise<void>((r) => {
+        tx1Started = r;
+      });
       let tx1Resolve: () => void;
       const tx1Wait = new Promise<void>((r) => {
         tx1Resolve = r;
@@ -181,6 +189,7 @@ describe("CapacitorSqliteAdapter", () => {
 
       const p1 = adapter.runTransaction(async () => {
         order.push("tx1-start");
+        tx1Started();
         await tx1Wait;
         order.push("tx1-end");
       });
@@ -190,8 +199,9 @@ describe("CapacitorSqliteAdapter", () => {
         order.push("tx2-end");
       });
 
-      // マイクロタスクを進めて tx1 が開始されるのを待つ
-      await new Promise((r) => setTimeout(r, 10));
+      // tx1 の開始ラッチ完了後にマイクロタスクをフラッシュして tx2 が待機していることを確認
+      await onTx1Started;
+      await Promise.resolve();
 
       // tx1 が実行中の時点では tx2 の beginTransaction はまだ呼ばれていない
       expect(order).toEqual(["begin", "tx1-start"]);
@@ -230,6 +240,10 @@ describe("CapacitorSqliteAdapter", () => {
       });
       const adapter = new CapacitorSqliteAdapter(mockConn);
 
+      let txStarted!: () => void;
+      const onTxStarted = new Promise<void>((r) => {
+        txStarted = r;
+      });
       let txResolve: () => void;
       const txWait = new Promise<void>((r) => {
         txResolve = r;
@@ -237,14 +251,16 @@ describe("CapacitorSqliteAdapter", () => {
 
       const txPromise = adapter.runTransaction(async () => {
         order.push("tx-body");
+        txStarted();
         await txWait;
       });
 
       const extExecPromise = adapter.execute("EXTERNAL EXECUTE;");
       const extQueryPromise = adapter.query("EXTERNAL QUERY;");
 
-      // マイクロタスクを進めて tx が実行中であることを確認
-      await new Promise((r) => setTimeout(r, 10));
+      // tx の開始ラッチ完了後にマイクロタスクをフラッシュして外部操作が待機していることを確認
+      await onTxStarted;
+      await Promise.resolve();
 
       expect(order).toEqual(["tx-begin", "tx-body"]);
 
@@ -361,44 +377,27 @@ describe("CapacitorSqliteAdapter", () => {
         ],
       };
 
-      const deadlockTimeout = new Promise((_, reject) =>
-        setTimeout(
-          () => reject(new Error("Deadlock detected in upsertNovelWithToc")),
-          300,
-        ),
+      const result = await repo.upsertNovelWithToc(
+        parsedIndex,
+        "2026-01-01T00:00:00.000Z",
       );
-
-      const result = await Promise.race([
-        repo.upsertNovelWithToc(parsedIndex, "2026-01-01T00:00:00.000Z"),
-        deadlockTimeout,
-      ]);
 
       expect(result).not.toBeNull();
       expect(mockConn.beginTransaction).toHaveBeenCalledTimes(1);
       expect(mockConn.commitTransaction).toHaveBeenCalledTimes(1);
-    });
+    }, 1000);
 
     it("SqlQueueRepository.enqueueChapters が mutex 直列化アダプター下でデッドロックせず正常終了すること", async () => {
       const mockConn = createMockConnection();
       const adapter = new CapacitorSqliteAdapter(mockConn);
       const repo = new SqlQueueRepository(adapter);
 
-      const deadlockTimeout = new Promise((_, reject) =>
-        setTimeout(
-          () => reject(new Error("Deadlock detected in enqueueChapters")),
-          300,
-        ),
-      );
-
-      await Promise.race([
-        repo.enqueueChapters("narou:n1234", [
-          { chapterIndex: 1, targetUrl: "https://ncode.syosetu.com/n1234/1/" },
-        ]),
-        deadlockTimeout,
+      await repo.enqueueChapters("narou:n1234", [
+        { chapterIndex: 1, targetUrl: "https://ncode.syosetu.com/n1234/1/" },
       ]);
 
       expect(mockConn.beginTransaction).toHaveBeenCalledTimes(1);
       expect(mockConn.commitTransaction).toHaveBeenCalledTimes(1);
-    });
+    }, 1000);
   });
 });
