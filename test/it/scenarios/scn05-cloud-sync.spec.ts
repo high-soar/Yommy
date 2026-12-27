@@ -257,7 +257,7 @@ test.describe("SCN-05: Google Drive appDataFolder によるクラウド同期・
       localStorage.removeItem("yommy_sqlite_db_backup");
     });
 
-    // 3. 本棚（/）を開く（起動時マウントフック useBookshelf による自動 Pull が実行される）
+    // 3. 本棚（/）を開く（アプリルート共通フック useBackgroundAutoPull による起動時自動 Pull が実行される）
     await page.goto("/");
     await waitForServicesReady(page);
 
@@ -689,6 +689,161 @@ interface MockTimeWindow extends Window {
   __yommyAppBridge?: { triggerBackButton: () => Promise<void> };
 }
 
+interface SyncBridgeSpy {
+  pullCount: number;
+  pushCount: number;
+  authCheckCount: number;
+  authCheckResolvedCount: number;
+  pullLatched: boolean;
+  hangNextPush: boolean;
+  pushHungStarted: boolean;
+  releasePull: (() => void) | null;
+  releaseHungPush: (() => void) | null;
+  resetCounts: () => void;
+}
+
+interface SpyWindow extends MockTimeWindow {
+  __yommySyncSpy?: SyncBridgeSpy;
+}
+
+async function installSyncBridgeSpyInitScript(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    const win = window as SpyWindow & {
+      __yommyServices?: Window["__yommyServices"];
+    };
+    const spy: SyncBridgeSpy = {
+      pullCount: 0,
+      pushCount: 0,
+      authCheckCount: 0,
+      authCheckResolvedCount: 0,
+      pullLatched: false,
+      hangNextPush: false,
+      pushHungStarted: false,
+      releasePull: null,
+      releaseHungPush: null,
+      resetCounts() {
+        spy.pullCount = 0;
+        spy.pushCount = 0;
+        spy.authCheckCount = 0;
+        spy.authCheckResolvedCount = 0;
+        spy.pushHungStarted = false;
+      },
+    };
+    win.__yommySyncSpy = spy;
+
+    const wrapServices = (
+      services: Window["__yommyServices"],
+    ): Window["__yommyServices"] => {
+      const bridge = services?.cloudSyncBridge;
+      if (
+        bridge &&
+        !(bridge as unknown as { __yommyWrapped?: boolean }).__yommyWrapped
+      ) {
+        (bridge as unknown as { __yommyWrapped?: boolean }).__yommyWrapped =
+          true;
+        const origGetAuthState = bridge.getAuthState.bind(bridge);
+        const origPull = bridge.pullFile.bind(bridge);
+        const origPush = bridge.pushFile.bind(bridge);
+
+        bridge.getAuthState = async () => {
+          spy.authCheckCount += 1;
+          try {
+            return await origGetAuthState();
+          } finally {
+            spy.authCheckResolvedCount += 1;
+          }
+        };
+
+        bridge.pullFile = async () => {
+          spy.pullCount += 1;
+          if (sessionStorage.getItem("__yommy_latch_next_pull") === "1") {
+            sessionStorage.removeItem("__yommy_latch_next_pull");
+            spy.pullLatched = true;
+            await new Promise<void>((resolve) => {
+              spy.releasePull = () => {
+                spy.pullLatched = false;
+                spy.releasePull = null;
+                resolve();
+              };
+            });
+          }
+          return origPull();
+        };
+
+        bridge.pushFile = async (content: string) => {
+          spy.pushCount += 1;
+          if (spy.hangNextPush) {
+            spy.hangNextPush = false;
+            spy.pushHungStarted = true;
+            await new Promise<void>((resolve) => {
+              spy.releaseHungPush = () => {
+                spy.releaseHungPush = null;
+                resolve();
+              };
+            });
+            return;
+          }
+          return origPush(content);
+        };
+      }
+      return services;
+    };
+
+    let currentServices: Window["__yommyServices"] = win.__yommyServices;
+    Object.defineProperty(win, "__yommyServices", {
+      configurable: true,
+      get: () => currentServices,
+      set: (next: Window["__yommyServices"]) => {
+        currentServices = wrapServices(next);
+      },
+    });
+  });
+}
+
+async function waitForStartupAutoPullSettled(page: Page): Promise<void> {
+  await expect
+    .poll(() =>
+      page.evaluate(async () => {
+        const services = window.__yommyServices;
+        if (!services?.syncEngine || !services.cloudSyncBridge) {
+          return true;
+        }
+        const auth = await services.cloudSyncBridge.getAuthState();
+        if (auth.status !== "connected") {
+          return true;
+        }
+        return (
+          services.syncEngine.getLastPullCompletedAt() !== null &&
+          !services.syncEngine.isSyncing
+        );
+      }),
+    )
+    .toBe(true);
+  await page.evaluate(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
+async function waitForSyncAuthChecksSettled(page: Page): Promise<void> {
+  await page.evaluate(async () => {
+    await window.__yommyServices!.cloudSyncBridge!.getAuthState();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const spy = (window as SpyWindow).__yommySyncSpy!;
+        return (
+          spy.authCheckCount > 0 &&
+          spy.authCheckCount === spy.authCheckResolvedCount
+        );
+      }),
+    )
+    .toBe(true);
+}
+
 async function seedCloudConnectedSampleNovel(
   page: Page,
   extraChaptersCount = 0,
@@ -798,7 +953,15 @@ async function setMockRemoteState(
   );
 }
 
-async function installMockVisibilityClock(page: Page): Promise<void> {
+async function installMockVisibilityClock(
+  page: Page,
+  options: { syncBaselinePull?: boolean } = {},
+): Promise<void> {
+  const { syncBaselinePull = true } = options;
+  if (syncBaselinePull) {
+    // 仮想時計導入前に起動時自動 Pull（real Date.now()）の完了を確実に待機する（R1-20）
+    await waitForStartupAutoPullSettled(page);
+  }
   await page.evaluate((initialOffsetMs) => {
     const win = window as MockTimeWindow;
     if (win.__yommyTimeOffsetMs === undefined) {
@@ -843,6 +1006,18 @@ async function installMockVisibilityClock(page: Page): Promise<void> {
       get: () => win.__yommyVisibilityState ?? "visible",
     });
   }, INITIAL_VIRTUAL_CLOCK_OFFSET_MS);
+  if (syncBaselinePull) {
+    // 仮想時計タイムラインへ lastPullCompletedAt を揃え、now >= lastPullAt で純粋に 60 秒クールダウンを判定させる（R1-20）
+    await page.evaluate(async () => {
+      const services = window.__yommyServices;
+      if (services?.syncEngine && services.cloudSyncBridge) {
+        const auth = await services.cloudSyncBridge.getAuthState();
+        if (auth.status === "connected") {
+          await services.syncEngine.pullAndMerge();
+        }
+      }
+    });
+  }
 }
 
 async function advanceMockClock(page: Page, advanceMs: number): Promise<void> {
@@ -905,15 +1080,19 @@ test.describe("SCN-05 (Issue #342): 画面ロック・復帰時のクラウド�
   test.setTimeout(60000);
 
   test.beforeEach(async ({ page }) => {
+    await installSyncBridgeSpyInitScript(page);
     await page.goto("/");
     await waitForServicesReady(page);
-    await page.evaluate(() => localStorage.clear());
+    await page.evaluate(() => {
+      localStorage.clear();
+      sessionStorage.clear();
+    });
     await page.reload();
     await waitForServicesReady(page);
     await seedCloudConnectedSampleNovel(page);
   });
 
-  test("リーダー表示のまま5分以上画面ロック後に復帰すると自動Pullで競合ダイアログが開き、誤操作ガードと「移動する」遷移が機能する", async ({
+  test("リーダー表示のまま60秒クールダウン経過後に画面ロックから復帰すると自動Pullで競合ダイアログが開き、誤操作ガードと「移動する」遷移が機能する", async ({
     page,
   }) => {
     // 1. 本棚から作品詳細 → 第1話リーダー画面（SCR-03）へ遷移
@@ -932,10 +1111,6 @@ test.describe("SCN-05 (Issue #342): 画面ロック・復帰時のクラウド�
       .textContent();
 
     await installMockVisibilityClock(page);
-    // 仮想時計導入前の起動時 Pull (real Date.now()) を仮想時計タイムラインへ揃える
-    await page.evaluate(() =>
-      window.__yommyServices!.syncEngine!.pullAndMerge(),
-    );
 
     // 2. 別端末が第3話（より新しい lastReadAt）まで進めた状態をリモートへ設定（過去タイムライン内 T1 < T2 < T3 <= realNow）
     const newerIso = await page.evaluate(() =>
@@ -947,19 +1122,31 @@ test.describe("SCN-05 (Issue #342): 画面ロック・復帰時のクラウド�
       readChapterIndexes: [1, 2, 3],
     });
 
-    // 3. 60秒未満（30秒）ロック復帰では自動 Pull / ダイアログ表示が起きないこと
+    // 3. 60秒未満（30秒）ロック復帰では自動 Pull / ダイアログ表示が起きないこと（R1-08: authCheck 解決＋未完了呼出ゼロ待機後に厳密検証）
+    const pullCountBefore30s = await page.evaluate(
+      () => (window as SpyWindow).__yommySyncSpy?.pullCount ?? 0,
+    );
     await triggerVisibilityChange(page, "hidden");
     await triggerVisibilityChange(page, "visible", 30_000);
+    await waitForSyncAuthChecksSettled(page);
+    const pullCountAfter30s = await page.evaluate(
+      () => (window as SpyWindow).__yommySyncSpy?.pullCount ?? 0,
+    );
+    expect(pullCountAfter30s).toBe(pullCountBefore30s);
     await expect(
       page.getByTestId("bookmark-conflict-dialog"),
     ).not.toBeVisible();
 
-    // 4. 5分以上（305秒）ロック復帰で自動 Pull が走り競合ダイアログが表示されること
+    // 4. 60秒クールダウン経過後（さらに 65 秒経過）のロック復帰で自動 Pull が走り競合ダイアログが表示されること
     await triggerVisibilityChange(page, "hidden");
-    await triggerVisibilityChange(page, "visible", 305_000);
+    await triggerVisibilityChange(page, "visible", 65_000);
 
     const dialog = page.getByTestId("bookmark-conflict-dialog");
     await expect(dialog).toBeVisible({ timeout: 10000 });
+    const pullCountAfter65s = await page.evaluate(
+      () => (window as SpyWindow).__yommySyncSpy?.pullCount ?? 0,
+    );
+    expect(pullCountAfter65s).toBe(pullCountBefore30s + 1);
     await expect(page.getByTestId("bookmark-conflict-message")).toContainText(
       "第3話",
     );
@@ -1013,7 +1200,7 @@ test.describe("SCN-05 (Issue #342): 画面ロック・復帰時のクラウド�
     await expect(page.getByTestId("reader-view")).toBeVisible();
     await installMockVisibilityClock(page);
 
-    // 1. ページ送り直後（300ms デバウンス待機中）に hidden 移行すると即時 DB 保存されること
+    // 1. ページ送り直後（300ms デバウンス待機中）に hidden 移行すると即時 DB 保存および Push フラッシュされること
     const readerView = page.getByTestId("reader-view");
     await expect(readerView).toHaveAttribute("data-current-page", "1");
     const readerBox = await readerView.boundingBox();
@@ -1036,6 +1223,21 @@ test.describe("SCN-05 (Issue #342): 画面ロック・復帰時のクラウド�
       )
       .toBeGreaterThan(0);
 
+    // R1-19: hidden 発火に伴う flushDebouncedPush() がモック Drive (yommy_mock_gdrive_file) へ
+    //        最新 bookmarkScrollProgress を書き込み終えるまで待機してからモックリモート書き換えへ進む
+    await expect
+      .poll(async () =>
+        page.evaluate((novelId) => {
+          const raw = localStorage.getItem("yommy_mock_gdrive_file");
+          if (!raw) return 0;
+          const parsed = JSON.parse(raw) as {
+            novels?: Record<string, { bookmarkScrollProgress?: number }>;
+          };
+          return parsed.novels?.[novelId]?.bookmarkScrollProgress ?? 0;
+        }, SAMPLE_NOVEL_ID),
+      )
+      .toBeGreaterThan(0);
+
     // 2. 他端末の第3話と競合させて「第1話（100%）のまま読む」選択時は第1話のまま新しい lastReadAt でリモート同期されること
     await advanceMockClock(page, 10_000);
     const remoteConflictIso = await page.evaluate(() =>
@@ -1045,7 +1247,7 @@ test.describe("SCN-05 (Issue #342): 画面ロック・復帰時のクラウド�
       bookmarkChapterIndex: 3,
       lastReadAtIso: remoteConflictIso,
     });
-    await triggerVisibilityChange(page, "visible", 305_000);
+    await triggerVisibilityChange(page, "visible", 65_000);
 
     const dialog = page.getByTestId("bookmark-conflict-dialog");
     await expect(dialog).toBeVisible({ timeout: 10000 });
@@ -1088,7 +1290,7 @@ test.describe("SCN-05 (Issue #342): 画面ロック・復帰時のクラウド�
       )
       .toEqual({ bookmarkChapterIndex: 1, isNewerThanRemote: true });
 
-    // 3. 未操作のまま 5分後復帰（同一話・より新しい lastReadAt）し、「← 目次」・下部タブ・OS バックキーで離脱しても
+    // 3. 未操作のまま60秒クールダウン経過後（65秒後）に復帰（同一話・より新しい lastReadAt）し、「← 目次」・下部タブ・OS バックキーで離脱しても
     //    ローカル DB およびリモート双方の lastReadAt がローカル時刻で上書きされないこと（AC-RD-34）
     await triggerVisibilityChange(page, "hidden", 10_000);
     const remoteProtectedIso = await page.evaluate(() =>
@@ -1098,7 +1300,7 @@ test.describe("SCN-05 (Issue #342): 画面ロック・復帰時のクラウド�
       bookmarkChapterIndex: 1,
       lastReadAtIso: remoteProtectedIso,
     });
-    await triggerVisibilityChange(page, "visible", 305_000);
+    await triggerVisibilityChange(page, "visible", 65_000);
 
     await expect
       .poll(async () => readLocalAndRemoteLastReadAt(page))
@@ -1155,7 +1357,7 @@ test.describe("SCN-05 (Issue #342): 画面ロック・復帰時のクラウド�
     });
   });
 
-  test("作品詳細画面（SCR-02）表示のまま5分以上画面ロック後に復帰するとスクロール位置を維持したまましおり・既読表示が自動更新される", async ({
+  test("作品詳細画面（SCR-02）表示のまま60秒クールダウン経過後に画面ロックから復帰するとスクロール位置を維持したまましおり・既読表示が自動更新される", async ({
     page,
   }) => {
     // 1. 目次リストが確実にスクロール可能となるよう 20 話分の追加目次を投入して同期
@@ -1187,7 +1389,7 @@ test.describe("SCN-05 (Issue #342): 画面ロック・復帰時のクラウド�
     });
 
     await triggerVisibilityChange(page, "hidden");
-    await triggerVisibilityChange(page, "visible", 305_000);
+    await triggerVisibilityChange(page, "visible", 65_000);
 
     // 4. ページリロードおよびスクロールリセットなしで SCR-02 上のしおり・既読表示が自動更新されること
     await expect(resumeButton).toContainText("続きから読む（第3話）", {
@@ -1204,7 +1406,7 @@ test.describe("SCN-05 (Issue #342): 画面ロック・復帰時のクラウド�
     expect(preservedScrollTop).toBe(scrolledTop);
   });
 
-  test("本棚画面（SCR-01）表示のまま5分以上画面ロック後に復帰するとローディング表示なしで読書進捗がサイレント自動更新される（AC-BS-13）", async ({
+  test("本棚画面（SCR-01）表示のまま60秒クールダウン経過後に画面ロックから復帰するとローディング表示なしで読書進捗がサイレント自動更新される（AC-BS-13）", async ({
     page,
   }) => {
     await page.goto("/");
@@ -1240,7 +1442,7 @@ test.describe("SCN-05 (Issue #342): 画面ロック・復帰時のクラウド�
     });
 
     await triggerVisibilityChange(page, "hidden");
-    await triggerVisibilityChange(page, "visible", 305_000);
+    await triggerVisibilityChange(page, "visible", 65_000);
 
     await expect(cardBookmark).toContainText("しおり: 第3話", {
       timeout: 10000,
@@ -1278,7 +1480,7 @@ test.describe("SCN-05 (Issue #375): クラウド同期進捗率復元・Pull時�
 
     await installMockVisibilityClock(page);
 
-    // 2. 他端末で第2話・進捗率 0.75 まで読み進めた状態をリモートに設定し、5分休止復帰 Pull を発火
+    // 2. 他端末で第2話・進捗率 0.75 まで読み進めた状態をリモートに設定し、60秒クールダウン経過後（65秒後）の復帰 Pull を発火
     const remoteIso = await page.evaluate(() =>
       new Date(Date.now() - 60_000).toISOString(),
     );
@@ -1290,7 +1492,7 @@ test.describe("SCN-05 (Issue #375): クラウド同期進捗率復元・Pull時�
     });
 
     await triggerVisibilityChange(page, "hidden");
-    await triggerVisibilityChange(page, "visible", 305_000);
+    await triggerVisibilityChange(page, "visible", 65_000);
 
     await expect
       .poll(
@@ -1454,7 +1656,7 @@ test.describe("SCN-05 (Issue #375): クラウド同期進捗率復元・Pull時�
     });
 
     await triggerVisibilityChange(page, "hidden");
-    await triggerVisibilityChange(page, "visible", 305_000);
+    await triggerVisibilityChange(page, "visible", 65_000);
 
     // 3. mergeExistingNovel により第3話先頭へ自動進行し、SCR-02 のボタン・バッジ・DB の lastReadAt が整合すること
     await expect(resumeButton).toHaveText("続きから読む（第3話）", {
@@ -1596,7 +1798,7 @@ test.describe("SCN-05 (Issue #375): クラウド同期進捗率復元・Pull時�
 
     await installMockVisibilityClock(page);
 
-    // 3. リモートの lastReadAt は未更新（thirtyMinAgo のまま）で totalChapters のみ 4 に増えた状態で5分復帰 Pull を実行
+    // 3. リモートの lastReadAt は未更新（thirtyMinAgo のまま）で totalChapters のみ 4 に増えた状態で60秒クールダウン経過後（65秒後）の復帰 Pull を実行
     await setMockRemoteState(page, {
       bookmarkChapterIndex: 2,
       bookmarkScrollProgress: 1.0,
@@ -1605,7 +1807,7 @@ test.describe("SCN-05 (Issue #375): クラウド同期進捗率復元・Pull時�
     });
 
     await triggerVisibilityChange(page, "hidden");
-    await triggerVisibilityChange(page, "visible", 305_000);
+    await triggerVisibilityChange(page, "visible", 65_000);
 
     // 4. TOC 補完と DB しおり自動進行（2 -> 3, lastReadAt 保持）が行われても競合ダイアログが出ず、リーダー上の総話数（全4話）が更新されること
     await expect
@@ -1743,117 +1945,6 @@ test.describe("SCN-05 (Issue #375): クラウド同期進捗率復元・Pull時�
       });
   });
 });
-
-interface SyncBridgeSpy {
-  pullCount: number;
-  pushCount: number;
-  authCheckCount: number;
-  authCheckResolvedCount: number;
-  pullLatched: boolean;
-  hangNextPush: boolean;
-  pushHungStarted: boolean;
-  releasePull: (() => void) | null;
-  releaseHungPush: (() => void) | null;
-  resetCounts: () => void;
-}
-
-interface SpyWindow extends MockTimeWindow {
-  __yommySyncSpy?: SyncBridgeSpy;
-}
-
-async function installSyncBridgeSpyInitScript(page: Page): Promise<void> {
-  await page.addInitScript(() => {
-    const win = window as SpyWindow & {
-      __yommyServices?: Window["__yommyServices"];
-    };
-    const spy: SyncBridgeSpy = {
-      pullCount: 0,
-      pushCount: 0,
-      authCheckCount: 0,
-      authCheckResolvedCount: 0,
-      pullLatched: false,
-      hangNextPush: false,
-      pushHungStarted: false,
-      releasePull: null,
-      releaseHungPush: null,
-      resetCounts() {
-        spy.pullCount = 0;
-        spy.pushCount = 0;
-        spy.authCheckCount = 0;
-        spy.authCheckResolvedCount = 0;
-        spy.pushHungStarted = false;
-      },
-    };
-    win.__yommySyncSpy = spy;
-
-    const wrapServices = (
-      services: Window["__yommyServices"],
-    ): Window["__yommyServices"] => {
-      const bridge = services?.cloudSyncBridge;
-      if (
-        bridge &&
-        !(bridge as unknown as { __yommyWrapped?: boolean }).__yommyWrapped
-      ) {
-        (bridge as unknown as { __yommyWrapped?: boolean }).__yommyWrapped =
-          true;
-        const origGetAuthState = bridge.getAuthState.bind(bridge);
-        const origPull = bridge.pullFile.bind(bridge);
-        const origPush = bridge.pushFile.bind(bridge);
-
-        bridge.getAuthState = async () => {
-          spy.authCheckCount += 1;
-          try {
-            return await origGetAuthState();
-          } finally {
-            spy.authCheckResolvedCount += 1;
-          }
-        };
-
-        bridge.pullFile = async () => {
-          spy.pullCount += 1;
-          if (sessionStorage.getItem("__yommy_latch_next_pull") === "1") {
-            sessionStorage.removeItem("__yommy_latch_next_pull");
-            spy.pullLatched = true;
-            await new Promise<void>((resolve) => {
-              spy.releasePull = () => {
-                spy.pullLatched = false;
-                spy.releasePull = null;
-                resolve();
-              };
-            });
-          }
-          return origPull();
-        };
-
-        bridge.pushFile = async (content: string) => {
-          spy.pushCount += 1;
-          if (spy.hangNextPush) {
-            spy.hangNextPush = false;
-            spy.pushHungStarted = true;
-            await new Promise<void>((resolve) => {
-              spy.releaseHungPush = () => {
-                spy.releaseHungPush = null;
-                resolve();
-              };
-            });
-            return;
-          }
-          return origPush(content);
-        };
-      }
-      return services;
-    };
-
-    let currentServices: Window["__yommyServices"] = win.__yommyServices;
-    Object.defineProperty(win, "__yommyServices", {
-      configurable: true,
-      get: () => currentServices,
-      set: (next: Window["__yommyServices"]) => {
-        currentServices = wrapServices(next);
-      },
-    });
-  });
-}
 
 test.describe("SCN-05 (Issue #418): 同期前読書開始時の進捗競合ダイアログ・閾値判定・統一自動Pull・終了Pushフラッシュ", () => {
   test.setTimeout(60000);
@@ -2170,9 +2261,6 @@ test.describe("SCN-05 (Issue #418): 同期前読書開始時の進捗競合ダ�
     );
 
     await installMockVisibilityClock(page);
-    await page.evaluate(() =>
-      window.__yommyServices!.syncEngine!.pullAndMerge(),
-    );
 
     // 2. 進捗差 < 20%（0.15）はダイアログ非表示でサイレント自動適用されること
     const iso15 = await page.evaluate(() =>
@@ -2287,9 +2375,6 @@ test.describe("SCN-05 (Issue #418): 同期前読書開始時の進捗競合ダ�
     const onePageStepProgress = 1 / (updatedTotalPages - 1);
     expect(onePageStepProgress).toBeGreaterThanOrEqual(0.2);
     await installMockVisibilityClock(page);
-    await page.evaluate(() =>
-      window.__yommyServices!.syncEngine!.pullAndMerge(),
-    );
 
     const isoOnePageFresh = await page.evaluate(() =>
       new Date(Date.now() - 30_000).toISOString(),
@@ -2328,15 +2413,7 @@ test.describe("SCN-05 (Issue #418): 同期前読書開始時の進捗競合ダ�
     // 1. 本棚起動と初回自動 Pull 完了を待機
     await page.goto("/");
     await waitForServicesReady(page);
-    await expect
-      .poll(() =>
-        page.evaluate(
-          () =>
-            window.__yommyServices?.syncEngine?.getLastPullCompletedAt?.() ??
-            null,
-        ),
-      )
-      .not.toBeNull();
+    await waitForStartupAutoPullSettled(page);
 
     const pullCountAfterStartup = await page.evaluate(
       () => (window as SpyWindow).__yommySyncSpy?.pullCount ?? 0,
@@ -2365,19 +2442,7 @@ test.describe("SCN-05 (Issue #418): 同期前読書開始時の進捗競合ダ�
     await expect(page).toHaveURL("/");
 
     // getAuthState() 解決・マイクロタスク消化後に重複 Pull 非発生を厳密検証（No. 608）
-    await page.evaluate(async () => {
-      await window.__yommyServices!.cloudSyncBridge!.getAuthState();
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    await expect
-      .poll(() =>
-        page.evaluate(() => {
-          const spy = (window as SpyWindow).__yommySyncSpy!;
-          return spy.authCheckCount === spy.authCheckResolvedCount;
-        }),
-      )
-      .toBe(true);
+    await waitForSyncAuthChecksSettled(page);
     const pullCountAfterNavigation = await page.evaluate(
       () => (window as SpyWindow).__yommySyncSpy?.pullCount ?? 0,
     );
@@ -2385,9 +2450,6 @@ test.describe("SCN-05 (Issue #418): 同期前読書開始時の進捗競合ダ�
 
     // 3. 仮想時計を導入し、lastPullCompletedAt を仮想時計タイムラインへ揃える
     await installMockVisibilityClock(page);
-    await page.evaluate(() =>
-      window.__yommyServices!.syncEngine!.pullAndMerge(),
-    );
     const pullCountBeforeCooldown = await page.evaluate(
       () => (window as SpyWindow).__yommySyncSpy?.pullCount ?? 0,
     );
@@ -2404,19 +2466,7 @@ test.describe("SCN-05 (Issue #418): 同期前読書開始時の進捗競合ダ�
     // 4. 30 秒（< 60 秒クールダウン）の visible 復帰では Pull が発動しないこと
     await triggerVisibilityChange(page, "hidden");
     await triggerVisibilityChange(page, "visible", 30_000);
-    await page.evaluate(async () => {
-      await window.__yommyServices!.cloudSyncBridge!.getAuthState();
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    await expect
-      .poll(() =>
-        page.evaluate(() => {
-          const spy = (window as SpyWindow).__yommySyncSpy!;
-          return spy.authCheckCount === spy.authCheckResolvedCount;
-        }),
-      )
-      .toBe(true);
+    await waitForSyncAuthChecksSettled(page);
     await expect(page.getByTestId("novel-card-bookmark").first()).toHaveText(
       "しおり: 第1話",
     );
@@ -2442,6 +2492,17 @@ test.describe("SCN-05 (Issue #418): 同期前読書開始時の進捗競合ダ�
     page,
   }) => {
     // 1. リーダーで第2話ページ送り直後に hidden 移行すると保留しおり保存＋デバウンス Push が即座にフラッシュ送信されること
+    //    （仮想時計 -20m より前の 30m 前タイムスタンプで第2話先頭しおりを同期し、単調増加タイムラインを維持する）
+    await page.evaluate(async (novelId) => {
+      const services = window.__yommyServices!;
+      await services.novelRepository.updateBookmark(novelId, 2, 0);
+      const past = new Date(Date.now() - 30 * 60_000).toISOString();
+      await services.databaseAdapter.execute(
+        "UPDATE novels SET last_read_at = ?, updated_at = ? WHERE id = ?",
+        [past, past, novelId],
+      );
+      await services.syncEngine?.sync();
+    }, SAMPLE_NOVEL_ID);
     await page.goto(
       `/novels/${encodeURIComponent(SAMPLE_NOVEL_ID)}/chapters/2`,
     );
@@ -2454,6 +2515,10 @@ test.describe("SCN-05 (Issue #418): 同期前読書開始時の進捗競合ダ�
         Number(await readerView.getAttribute("data-total-pages")),
       )
       .toBeGreaterThanOrEqual(2);
+
+    // R1-20: ページ操作前に起動時 Pull 完了待機＋仮想時計導入＋ベースライン Pull を同期し、
+    //        初期第2話オープン由来の保留 Push 競合を排除してから hidden フラッシュを検証する
+    await installMockVisibilityClock(page);
 
     const pushCountBeforeHidden = await page.evaluate(
       () => (window as SpyWindow).__yommySyncSpy?.pushCount ?? 0,
@@ -2468,7 +2533,6 @@ test.describe("SCN-05 (Issue #418): 同期前読書開始時の進捗競合ダ�
     }
     await expect(readerView).toHaveAttribute("data-current-page", "2");
 
-    await installMockVisibilityClock(page);
     await triggerVisibilityChange(page, "hidden");
 
     // 2.5秒デバウンスを待たず 1500ms 以内にリモートへ Push 反映されること
@@ -2508,6 +2572,8 @@ test.describe("SCN-05 (Issue #418): 同期前読書開始時の進捗競合ダ�
     await page.goto("/");
     await waitForServicesReady(page);
     await expect(page.getByTestId("bookshelf-page")).toBeVisible();
+    // R1-21: 起動時自動 Pull の完了を待機して Trailing Push 競合・偽陽性を排除する
+    await waitForStartupAutoPullSettled(page);
 
     await page.evaluate(() => {
       const bridge = (
@@ -2525,6 +2591,21 @@ test.describe("SCN-05 (Issue #418): 同期前読書開始時の進捗競合ダ�
     const favButton = page.getByTestId("novel-card-favorite-button").first();
     await favButton.click();
     await expect(favButton).toHaveAttribute("aria-pressed", "true");
+    await expect
+      .poll(() =>
+        page.evaluate(async (novelId) => {
+          const novel =
+            await window.__yommyServices!.novelRepository.getNovelById(novelId);
+          return novel?.isFavorite ?? null;
+        }, SAMPLE_NOVEL_ID),
+      )
+      .toBe(true);
+
+    // R1-21: バックキー押下直前に自動 Push がまだ走っていないことをアサート
+    const pushCountJustBeforeExit = await page.evaluate(
+      () => (window as SpyWindow).__yommySyncSpy?.pushCount ?? 0,
+    );
+    expect(pushCountJustBeforeExit).toBe(pushCountBeforeExit);
 
     // 2回バックキー押下
     expect(await triggerAppBackButton(page)).toBe(true);
@@ -2566,6 +2647,8 @@ test.describe("SCN-05 (Issue #418): 同期前読書開始時の進捗競合ダ�
     await page.goto("/");
     await waitForServicesReady(page);
     await expect(page.getByTestId("bookshelf-page")).toBeVisible();
+    // R1-21: 起動時自動 Pull の完了を待機して Trailing Push 競合・偽陽性を排除する
+    await waitForStartupAutoPullSettled(page);
 
     await page.evaluate(() => {
       const spy = (window as SpyWindow).__yommySyncSpy!;
@@ -2595,6 +2678,12 @@ test.describe("SCN-05 (Issue #418): 同期前読書開始時の進捗競合ダ�
         }, SAMPLE_NOVEL_ID),
       )
       .toBe(false);
+
+    // R1-21: バックキー押下直前にハング Push がまだ開始していないことをアサート
+    const pushHungBeforeExit = await page.evaluate(
+      () => (window as SpyWindow).__yommySyncSpy?.pushHungStarted ?? false,
+    );
+    expect(pushHungBeforeExit).toBe(false);
 
     const hangTiming = await page.evaluate(async () => {
       const appBridge = (
