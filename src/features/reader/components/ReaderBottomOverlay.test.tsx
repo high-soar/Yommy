@@ -1,6 +1,6 @@
 import { render, screen, fireEvent, act } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { composeStories } from "@storybook/react";
 import * as stories from "./ReaderBottomOverlay.stories";
 import { ReaderBottomOverlay } from "./ReaderBottomOverlay";
@@ -23,16 +23,28 @@ const {
   ScrollMode,
 } = composeStories(stories);
 
+function spyAllReaderBottomOverlayChildren() {
+  return {
+    readerChapterNavSpy: vi
+      .spyOn(ReaderChapterNavModule, "ReaderChapterNav")
+      .mockImplementation(() => null),
+  };
+}
+
 describe("ReaderBottomOverlay", () => {
+  let childSpies: ReturnType<typeof spyAllReaderBottomOverlayChildren>;
+
+  beforeEach(() => {
+    childSpies = spyAllReaderBottomOverlayChildren();
+  });
+
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
   describe("Storybook Stories 検証 (composeStories)", () => {
     it("Default ストーリーでオーバーレイが展開表示され、ReaderChapterNav への Props と4タブが表示されること", () => {
-      const navSpy = vi
-        .spyOn(ReaderChapterNavModule, "ReaderChapterNav")
-        .mockImplementation(() => null);
+      const { readerChapterNavSpy: navSpy } = childSpies;
       render(<Default />);
       const overlay = screen.getByTestId("reader-bottom-overlay");
       expect(overlay).toBeInTheDocument();
@@ -94,9 +106,7 @@ describe("ReaderBottomOverlay", () => {
     });
 
     it("FirstChapter ストーリーで第1話の props が ReaderChapterNav へ渡されること", () => {
-      const navSpy = vi
-        .spyOn(ReaderChapterNavModule, "ReaderChapterNav")
-        .mockImplementation(() => null);
+      const { readerChapterNavSpy: navSpy } = childSpies;
       render(<FirstChapter />);
       expect(navSpy).toHaveBeenLastCalledWith(
         expect.objectContaining({
@@ -109,9 +119,7 @@ describe("ReaderBottomOverlay", () => {
     });
 
     it("LastChapter ストーリーで最終話の props が ReaderChapterNav へ渡されること", () => {
-      const navSpy = vi
-        .spyOn(ReaderChapterNavModule, "ReaderChapterNav")
-        .mockImplementation(() => null);
+      const { readerChapterNavSpy: navSpy } = childSpies;
       render(<LastChapter />);
       expect(navSpy).toHaveBeenLastCalledWith(
         expect.objectContaining({
@@ -124,9 +132,7 @@ describe("ReaderBottomOverlay", () => {
     });
 
     it("Loading ストーリーで通信中フラグ isLoading=true が ReaderChapterNav へ渡されること", () => {
-      const navSpy = vi
-        .spyOn(ReaderChapterNavModule, "ReaderChapterNav")
-        .mockImplementation(() => null);
+      const { readerChapterNavSpy: navSpy } = childSpies;
       render(<Loading />);
       expect(navSpy).toHaveBeenLastCalledWith(
         expect.objectContaining({
@@ -299,9 +305,7 @@ describe("ReaderBottomOverlay", () => {
     });
 
     it("PagedLoading ストーリーで通信中にシークバー無効化・塗り保持半透明と ReaderChapterNav への isLoading=true 伝達がされること (AC-RD-25, AC-RD-37)", () => {
-      const navSpy = vi
-        .spyOn(ReaderChapterNavModule, "ReaderChapterNav")
-        .mockImplementation(() => null);
+      const { readerChapterNavSpy: navSpy } = childSpies;
       render(<PagedLoading />);
       const seekbarSection = screen.getByTestId("reader-page-seekbar-section");
       expect(seekbarSection).toBeInTheDocument();
@@ -801,57 +805,45 @@ describe("ReaderBottomOverlay", () => {
 
   describe("ユーザーインタラクションおよびコールバックの検証", () => {
     it("ReaderChapterNav の onPrevChapter 呼び出し時に onPrevChapter コールバックが呼ばれること", () => {
-      const navSpy = vi
-        .spyOn(ReaderChapterNavModule, "ReaderChapterNav")
-        .mockImplementation(() => null);
-      try {
-        const onPrev = vi.fn();
-        render(
-          <ReaderBottomOverlay
-            isOpen={true}
-            chapterIndex={2}
-            totalChapters={5}
-            onPrevChapter={onPrev}
-            onNextChapter={vi.fn()}
-          />,
-        );
+      const { readerChapterNavSpy: navSpy } = childSpies;
+      const onPrev = vi.fn();
+      render(
+        <ReaderBottomOverlay
+          isOpen={true}
+          chapterIndex={2}
+          totalChapters={5}
+          onPrevChapter={onPrev}
+          onNextChapter={vi.fn()}
+        />,
+      );
 
-        const navProps = navSpy.mock.calls.at(-1)?.[0];
-        expect(navProps?.chapterIndex).toBe(2);
-        expect(navProps?.totalChapters).toBe(5);
-        act(() => {
-          navProps?.onPrevChapter();
-        });
-        expect(onPrev).toHaveBeenCalledTimes(1);
-      } finally {
-        navSpy.mockRestore();
-      }
+      const navProps = navSpy.mock.calls.at(-1)?.[0];
+      expect(navProps?.chapterIndex).toBe(2);
+      expect(navProps?.totalChapters).toBe(5);
+      act(() => {
+        navProps?.onPrevChapter();
+      });
+      expect(onPrev).toHaveBeenCalledTimes(1);
     });
 
     it("ReaderChapterNav の onNextChapter 呼び出し時に onNextChapter コールバックが呼ばれること", () => {
-      const navSpy = vi
-        .spyOn(ReaderChapterNavModule, "ReaderChapterNav")
-        .mockImplementation(() => null);
-      try {
-        const onNext = vi.fn();
-        render(
-          <ReaderBottomOverlay
-            isOpen={true}
-            chapterIndex={2}
-            totalChapters={5}
-            onPrevChapter={vi.fn()}
-            onNextChapter={onNext}
-          />,
-        );
+      const { readerChapterNavSpy: navSpy } = childSpies;
+      const onNext = vi.fn();
+      render(
+        <ReaderBottomOverlay
+          isOpen={true}
+          chapterIndex={2}
+          totalChapters={5}
+          onPrevChapter={vi.fn()}
+          onNextChapter={onNext}
+        />,
+      );
 
-        const navProps = navSpy.mock.calls.at(-1)?.[0];
-        act(() => {
-          navProps?.onNextChapter();
-        });
-        expect(onNext).toHaveBeenCalledTimes(1);
-      } finally {
-        navSpy.mockRestore();
-      }
+      const navProps = navSpy.mock.calls.at(-1)?.[0];
+      act(() => {
+        navProps?.onNextChapter();
+      });
+      expect(onNext).toHaveBeenCalledTimes(1);
     });
 
     it("「本棚」タブボタン押下で onSelectTab('bookshelf') が呼び出されること", async () => {

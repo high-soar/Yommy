@@ -1,6 +1,6 @@
 import { render, screen, fireEvent, act } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { composeStories } from "@storybook/react";
 import * as stories from "./ReaderPage.stories";
 import { ReaderPage, type ReaderPageProps } from "./ReaderPage";
@@ -9,6 +9,7 @@ import * as ReaderTopOverlayModule from "./ReaderTopOverlay";
 import * as ReaderBottomOverlayModule from "./ReaderBottomOverlay";
 import * as BookmarkConflictDialogModule from "./BookmarkConflictDialog";
 import type { NovelRecord, ChapterRecord } from "../../../storage/types";
+import type { DatabaseAdapter } from "../../../storage/adapter/types";
 import { ServiceProvider } from "../../../app/ServiceProvider";
 import { MockVolumeKeyBridge } from "../../../bridges/volume-key/mockVolumeKeyBridge";
 
@@ -33,6 +34,30 @@ const {
   CustomFontAndMargin,
   BookmarkConflict,
 } = composeStories(stories);
+
+const mockDatabaseAdapter: DatabaseAdapter = {
+  execute: async () => {},
+  query: async () => [],
+  runTransaction: async (fn) => fn(mockDatabaseAdapter),
+  close: async () => {},
+};
+
+function spyAllReaderPageChildren() {
+  return {
+    viewSpy: vi
+      .spyOn(ReaderViewModule, "ReaderView")
+      .mockImplementation(() => null),
+    topSpy: vi
+      .spyOn(ReaderTopOverlayModule, "ReaderTopOverlay")
+      .mockImplementation(() => null),
+    bottomSpy: vi
+      .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
+      .mockImplementation(() => null),
+    conflictDialogSpy: vi
+      .spyOn(BookmarkConflictDialogModule, "BookmarkConflictDialog")
+      .mockImplementation(() => null),
+  };
+}
 
 const sampleNovel: NovelRecord = {
   id: "kakuyomu:16817330658027210412",
@@ -113,21 +138,22 @@ function firePointer(
 }
 
 describe("ReaderPage", () => {
+  let childSpies: ReturnType<typeof spyAllReaderPageChildren>;
+
+  beforeEach(() => {
+    delete window.__yommyServices;
+    childSpies = spyAllReaderPageChildren();
+  });
+
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
+    delete window.__yommyServices;
   });
 
   describe("Storybook Stories 検証 (composeStories)", () => {
     it("Default ストーリーで全画面本文と最下部タッチゾーンが描画され、オーバーレイは初期非表示（AC-RD-09）", () => {
-      const viewSpy = vi
-        .spyOn(ReaderViewModule, "ReaderView")
-        .mockImplementation(() => null);
-      const topSpy = vi
-        .spyOn(ReaderTopOverlayModule, "ReaderTopOverlay")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { viewSpy, topSpy, bottomSpy } = childSpies;
 
       render(<Default />);
       const page = screen.getByTestId("reader-page");
@@ -159,12 +185,7 @@ describe("ReaderPage", () => {
     });
 
     it("OverlayOpen ストーリーで上下オーバーレイが展開表示されていること", () => {
-      const topSpy = vi
-        .spyOn(ReaderTopOverlayModule, "ReaderTopOverlay")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { topSpy, bottomSpy } = childSpies;
 
       render(<OverlayOpen />);
       expect(topSpy).toHaveBeenLastCalledWith(
@@ -178,12 +199,7 @@ describe("ReaderPage", () => {
     });
 
     it("OverlayOpenPaged ストーリーで上下オーバーレイおよびページシークバー用ページ設定が伝播されること", () => {
-      const topSpy = vi
-        .spyOn(ReaderTopOverlayModule, "ReaderTopOverlay")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { topSpy, bottomSpy } = childSpies;
 
       render(<OverlayOpenPaged />);
       expect(topSpy).toHaveBeenLastCalledWith(
@@ -202,9 +218,7 @@ describe("ReaderPage", () => {
     });
 
     it("OverlayOpenLongTitle ストーリーで長文タイトル・サブタイトルが ReaderTopOverlay にそのまま渡されること", () => {
-      const topSpy = vi
-        .spyOn(ReaderTopOverlayModule, "ReaderTopOverlay")
-        .mockImplementation(() => null);
+      const { topSpy } = childSpies;
 
       render(<OverlayOpenLongTitle />);
       expect(topSpy).toHaveBeenLastCalledWith(
@@ -219,9 +233,7 @@ describe("ReaderPage", () => {
     });
 
     it("HorizontalSepia ストーリーで横書き・セピアの ReaderView が描画されること", () => {
-      const viewSpy = vi
-        .spyOn(ReaderViewModule, "ReaderView")
-        .mockImplementation(() => null);
+      const { viewSpy } = childSpies;
 
       render(<HorizontalSepia />);
       expect(viewSpy).toHaveBeenLastCalledWith(
@@ -234,9 +246,7 @@ describe("ReaderPage", () => {
     });
 
     it("Loading ストーリーでローディング表示が描画され本文や空状態が非表示となること", () => {
-      const viewSpy = vi
-        .spyOn(ReaderViewModule, "ReaderView")
-        .mockImplementation(() => null);
+      const { viewSpy } = childSpies;
 
       render(<Loading />);
       expect(screen.getByTestId("reader-loading")).toBeInTheDocument();
@@ -246,9 +256,7 @@ describe("ReaderPage", () => {
     });
 
     it("TransitionLoading ストーリーで話数遷移中ローディング表示が描画され本文や空状態が非表示となること", () => {
-      const viewSpy = vi
-        .spyOn(ReaderViewModule, "ReaderView")
-        .mockImplementation(() => null);
+      const { viewSpy } = childSpies;
 
       render(<TransitionLoading />);
       expect(screen.getByTestId("reader-loading")).toBeInTheDocument();
@@ -259,15 +267,7 @@ describe("ReaderPage", () => {
     });
 
     it("ErrorState ストーリーでエラーアラートと内蔵ブラウザボタンが描画され上下オーバーレイが初期展開表示されること（AC-RD-10, AC-RD-22, AC-RD-29）", () => {
-      const viewSpy = vi
-        .spyOn(ReaderViewModule, "ReaderView")
-        .mockImplementation(() => null);
-      const topSpy = vi
-        .spyOn(ReaderTopOverlayModule, "ReaderTopOverlay")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { viewSpy, topSpy, bottomSpy } = childSpies;
 
       render(<ErrorState />);
       const errorEl = screen.getByTestId("reader-error");
@@ -292,15 +292,7 @@ describe("ReaderPage", () => {
     });
 
     it("Empty ストーリーで空状態が描画され上下オーバーレイが初期展開表示されること（AC-RD-10, AC-RD-22）", () => {
-      const viewSpy = vi
-        .spyOn(ReaderViewModule, "ReaderView")
-        .mockImplementation(() => null);
-      const topSpy = vi
-        .spyOn(ReaderTopOverlayModule, "ReaderTopOverlay")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { viewSpy, topSpy, bottomSpy } = childSpies;
 
       render(<Empty />);
       expect(screen.getByTestId("reader-empty")).toBeInTheDocument();
@@ -318,12 +310,7 @@ describe("ReaderPage", () => {
     });
 
     it("Paged ストーリーでページめくり組版プロパティが ReaderView と ReaderBottomOverlay に伝播されること（AC-RD-15, AC-RD-16）", () => {
-      const viewSpy = vi
-        .spyOn(ReaderViewModule, "ReaderView")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { viewSpy, bottomSpy } = childSpies;
 
       render(<Paged />);
       expect(viewSpy).toHaveBeenLastCalledWith(
@@ -343,12 +330,7 @@ describe("ReaderPage", () => {
     });
 
     it("ScrollMode ストーリーで連続スクロールモードとして伝播されること（AC-RD-15）", () => {
-      const viewSpy = vi
-        .spyOn(ReaderViewModule, "ReaderView")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { viewSpy, bottomSpy } = childSpies;
 
       render(<ScrollMode />);
       expect(viewSpy).toHaveBeenLastCalledWith(
@@ -408,9 +390,7 @@ describe("ReaderPage", () => {
     });
 
     it("CustomFontAndMargin ストーリーで指定フォント（klee）と余白（32px）が ReaderView に反映されること (v0.5 Issue #169)", () => {
-      const viewSpy = vi
-        .spyOn(ReaderViewModule, "ReaderView")
-        .mockImplementation(() => null);
+      const { viewSpy } = childSpies;
 
       render(<CustomFontAndMargin />);
       expect(viewSpy).toHaveBeenLastCalledWith(
@@ -423,9 +403,7 @@ describe("ReaderPage", () => {
     });
 
     it("BookmarkConflict ストーリーで BookmarkConflictDialog に競合状態 Props が渡されること (v1.1 Issue #342)", () => {
-      const conflictDialogSpy = vi
-        .spyOn(BookmarkConflictDialogModule, "BookmarkConflictDialog")
-        .mockImplementation(() => null);
+      const { conflictDialogSpy } = childSpies;
       render(<BookmarkConflict />);
       expect(conflictDialogSpy).toHaveBeenLastCalledWith(
         expect.objectContaining({
@@ -436,18 +414,12 @@ describe("ReaderPage", () => {
         }),
         undefined,
       );
-      conflictDialogSpy.mockRestore();
     });
   });
 
   describe("状態別排他描画ルールの検証", () => {
     it("error が存在する場合は isLoading が true であってもエラー表示が優先されること", () => {
-      const viewSpy = vi
-        .spyOn(ReaderViewModule, "ReaderView")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { viewSpy, bottomSpy } = childSpies;
       const props = createDefaultProps({
         error: "致命的なネットワークエラー",
         isLoading: true,
@@ -464,9 +436,7 @@ describe("ReaderPage", () => {
     });
 
     it("isLoading が true であっても既に chapter.bodyHtml が存在する場合は ReaderView が維持されること", () => {
-      const viewSpy = vi
-        .spyOn(ReaderViewModule, "ReaderView")
-        .mockImplementation(() => null);
+      const { viewSpy } = childSpies;
       const props = createDefaultProps({
         isLoading: true,
       });
@@ -477,9 +447,7 @@ describe("ReaderPage", () => {
     });
 
     it("novel === null のとき空状態となり、オーバーレイが初期展開されること", () => {
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { bottomSpy } = childSpies;
       const props = createDefaultProps({
         novel: null,
       });
@@ -511,9 +479,7 @@ describe("ReaderPage", () => {
 
   describe("最下部タッチゾーンによるオーバーレイ開閉制御（AC-RD-10）", () => {
     it("最下部タッチゾーンをタップ（移動10px未満・500ms未満）するとオーバーレイが表示され、再タップで非表示になること", () => {
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { bottomSpy } = childSpies;
       render(<ReaderPage {...createDefaultProps()} />);
       const touchZone = screen.getByTestId("reader-bottom-touch-zone");
 
@@ -541,9 +507,7 @@ describe("ReaderPage", () => {
     });
 
     it("タッチ移動距離が10px以上のスワイプ・ドラッグ操作ではオーバーレイが開かないこと", () => {
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { bottomSpy } = childSpies;
       render(<ReaderPage {...createDefaultProps()} />);
       const touchZone = screen.getByTestId("reader-bottom-touch-zone");
 
@@ -560,9 +524,7 @@ describe("ReaderPage", () => {
     });
 
     it("タッチ時間が500ms以上の長押し操作ではオーバーレイが開かないこと", () => {
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { bottomSpy } = childSpies;
       render(<ReaderPage {...createDefaultProps()} />);
       const touchZone = screen.getByTestId("reader-bottom-touch-zone");
 
@@ -577,9 +539,7 @@ describe("ReaderPage", () => {
     });
 
     it("pointercancel が発生した場合はその後の pointerup でオーバーレイが開かないこと", () => {
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { bottomSpy } = childSpies;
       render(<ReaderPage {...createDefaultProps()} />);
       const touchZone = screen.getByTestId("reader-bottom-touch-zone");
 
@@ -591,9 +551,7 @@ describe("ReaderPage", () => {
     });
 
     it("キーボード操作（Enter / Space）でオーバーレイの開閉がトグルされること", () => {
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { bottomSpy } = childSpies;
       render(<ReaderPage {...createDefaultProps()} />);
       const touchZone = screen.getByTestId("reader-bottom-touch-zone");
 
@@ -685,12 +643,7 @@ describe("ReaderPage", () => {
   describe("自動非表示（Auto-Hide）トリガーの検証（AC-RD-10）", () => {
     it("オーバーレイ展開中に本文スクロールが発生した際に自動的に閉じること", async () => {
       const onScrollProgressChange = vi.fn();
-      const viewSpy = vi
-        .spyOn(ReaderViewModule, "ReaderView")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { viewSpy, bottomSpy } = childSpies;
       render(
         <ReaderPage
           {...createDefaultProps({
@@ -712,9 +665,7 @@ describe("ReaderPage", () => {
 
     it("オーバーレイ展開中に本文エリアをクリックした際に自動的に閉じること", async () => {
       const user = userEvent.setup();
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { bottomSpy } = childSpies;
       render(
         <ReaderPage {...createDefaultProps({ initialOverlayOpen: true })} />,
       );
@@ -725,9 +676,7 @@ describe("ReaderPage", () => {
     });
 
     it("オーバーレイ展開中に「前の話へ」をクリックすると onPrevChapter が呼ばれ自動的に閉じること", async () => {
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { bottomSpy } = childSpies;
       const onPrevChapter = vi.fn();
       render(
         <ReaderPage
@@ -749,9 +698,7 @@ describe("ReaderPage", () => {
     });
 
     it("オーバーレイ展開中に「次の話へ」をクリックすると onNextChapter が呼ばれ自動的に閉じること", async () => {
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { bottomSpy } = childSpies;
       const onNextChapter = vi.fn();
       render(
         <ReaderPage
@@ -773,9 +720,7 @@ describe("ReaderPage", () => {
     });
 
     it("下部タブ（本棚 / 設定）をクリックした際に onSelectTab が呼ばれること", async () => {
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { bottomSpy } = childSpies;
       const onSelectTab = vi.fn();
       render(
         <ReaderPage
@@ -799,9 +744,7 @@ describe("ReaderPage", () => {
     });
 
     it("activeTab が指定された場合、ReaderBottomOverlay に props が反映されること (R1-32)", () => {
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { bottomSpy } = childSpies;
       const { rerender } = render(
         <ReaderPage
           {...createDefaultProps({
@@ -834,9 +777,7 @@ describe("ReaderPage", () => {
 
   describe("ページネーション状態・コールバックの伝播検証 (AC-RD-15, AC-RD-16)", () => {
     it("明示的な pagingMode, currentPage, totalPages が ReaderView に伝播されること", () => {
-      const viewSpy = vi
-        .spyOn(ReaderViewModule, "ReaderView")
-        .mockImplementation(() => null);
+      const { viewSpy } = childSpies;
       render(
         <ReaderPage
           {...createDefaultProps({
@@ -858,9 +799,7 @@ describe("ReaderPage", () => {
     });
 
     it("pagingMode, currentPage, totalPages 未指定時に既定値（auto, 1, 1）が適用されること", () => {
-      const viewSpy = vi
-        .spyOn(ReaderViewModule, "ReaderView")
-        .mockImplementation(() => null);
+      const { viewSpy } = childSpies;
       const props = createDefaultProps();
       delete (props as Partial<ReaderPageProps>).pagingMode;
       delete (props as Partial<ReaderPageProps>).currentPage;
@@ -879,9 +818,7 @@ describe("ReaderPage", () => {
     });
 
     it("ReaderView からの onTotalPagesChange イベントが親へ伝播されること", () => {
-      const viewSpy = vi
-        .spyOn(ReaderViewModule, "ReaderView")
-        .mockImplementation(() => null);
+      const { viewSpy } = childSpies;
       const onTotalPagesChange = vi.fn();
       render(
         <ReaderPage
@@ -1000,9 +937,7 @@ describe("ReaderPage", () => {
     it("縦書きページ送りタップ時に isAnimating および slideOffsetPx が ReaderView に伝達されること（AC-RD-17, R1-23）", () => {
       vi.useFakeTimers();
       try {
-        const viewSpy = vi
-          .spyOn(ReaderViewModule, "ReaderView")
-          .mockImplementation(() => null);
+        const { viewSpy } = childSpies;
         render(
           <ReaderPage
             {...createDefaultProps({
@@ -1055,9 +990,7 @@ describe("ReaderPage", () => {
     });
 
     it("画面中央タップ（幅約 60%: 60px <= x <= 240px）で下部オーバーレイ開閉がトグルすること（AC-RD-17）", () => {
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { bottomSpy } = childSpies;
       render(
         <ReaderPage
           {...createDefaultProps({
@@ -1086,9 +1019,7 @@ describe("ReaderPage", () => {
     });
 
     it("連続スクロールモード（pagingMode: 'scroll'）でも画面中央タップで下部オーバーレイ開閉がトグルすること (R2-02)", () => {
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { bottomSpy } = childSpies;
       render(
         <ReaderPage
           {...createDefaultProps({
@@ -1228,9 +1159,7 @@ describe("ReaderPage", () => {
     });
 
     it("連続スクロールモードでの 2 段階スクロール（末尾到達後の再ホイール）で次話遷移すること（AC-RD-19）", () => {
-      const viewSpy = vi
-        .spyOn(ReaderViewModule, "ReaderView")
-        .mockImplementation(() => null);
+      const { viewSpy } = childSpies;
       const onNextChapter = vi.fn();
       const onScrollProgressChange = vi.fn();
       render(
@@ -1272,9 +1201,7 @@ describe("ReaderPage", () => {
     });
 
     it("連続スクロールモードでの 2 段階スクロール（先頭到達後の再ホイール）で前話遷移すること（AC-RD-19）", () => {
-      const viewSpy = vi
-        .spyOn(ReaderViewModule, "ReaderView")
-        .mockImplementation(() => null);
+      const { viewSpy } = childSpies;
       const onPrevChapter = vi.fn();
       const onScrollProgressChange = vi.fn();
       render(
@@ -1346,9 +1273,7 @@ describe("ReaderPage", () => {
 
   describe("連続スクロール時の本文先頭・末尾前後話ボタン（AC-RD-19）", () => {
     it("スクロールモード時、ReaderView へ chapterIndex/totalChapters と onPrevChapter/onNextChapter が委譲されること", () => {
-      const viewSpy = vi
-        .spyOn(ReaderViewModule, "ReaderView")
-        .mockImplementation(() => null);
+      const { viewSpy } = childSpies;
       const onPrevChapter = vi.fn();
       const onNextChapter = vi.fn();
       render(
@@ -1387,9 +1312,7 @@ describe("ReaderPage", () => {
 
   describe("フォント種別・画面余白 props の ReaderView への伝播検証 (AC-RD-21, SYS-REQ-09, v0.5 Issue #169, #180)", () => {
     it("fontFamily と pageMarginPx が指定された場合、直接描画される ReaderView に伝播されること", () => {
-      const viewSpy = vi
-        .spyOn(ReaderViewModule, "ReaderView")
-        .mockImplementation(() => null);
+      const { viewSpy } = childSpies;
       render(
         <ReaderPage
           {...createDefaultProps({
@@ -1409,9 +1332,7 @@ describe("ReaderPage", () => {
     });
 
     it("fontFamily と pageMarginPx が省略された場合、undefined のまま ReaderView に委譲されること", () => {
-      const viewSpy = vi
-        .spyOn(ReaderViewModule, "ReaderView")
-        .mockImplementation(() => null);
+      const { viewSpy } = childSpies;
       render(<ReaderPage {...createDefaultProps()} />);
 
       expect(viewSpy).toHaveBeenLastCalledWith(
@@ -1425,17 +1346,8 @@ describe("ReaderPage", () => {
   });
 
   describe("上下連動オーバーレイおよびシークバー・目次復帰の統合検証 (AC-RD-22〜25, TR-06, v0.6 Issue #202)", () => {
-    afterEach(() => {
-      vi.restoreAllMocks();
-    });
-
     it("ReaderTopOverlay と ReaderBottomOverlay に開閉状態 isOpen が上下連動して渡されること (AC-RD-22, R1-23)", () => {
-      const topSpy = vi
-        .spyOn(ReaderTopOverlayModule, "ReaderTopOverlay")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { topSpy, bottomSpy } = childSpies;
       const { rerender } = render(
         <ReaderPage
           {...createDefaultProps({
@@ -1472,9 +1384,7 @@ describe("ReaderPage", () => {
     });
 
     it("作品タイトルとエピソードサブタイトルが ReaderTopOverlay に正しく伝播されること (AC-RD-23, R1-23)", () => {
-      const topSpy = vi
-        .spyOn(ReaderTopOverlayModule, "ReaderTopOverlay")
-        .mockImplementation(() => null);
+      const { topSpy } = childSpies;
       render(
         <ReaderPage
           {...createDefaultProps({
@@ -1501,9 +1411,7 @@ describe("ReaderPage", () => {
     });
 
     it("novel または chapter が null の場合でも ReaderTopOverlay に空文字が渡されること (R1-23)", () => {
-      const topSpy = vi
-        .spyOn(ReaderTopOverlayModule, "ReaderTopOverlay")
-        .mockImplementation(() => null);
+      const { topSpy } = childSpies;
       render(
         <ReaderPage
           {...createDefaultProps({
@@ -1524,9 +1432,7 @@ describe("ReaderPage", () => {
     });
 
     it("ReaderTopOverlay に渡された onBackToToc 呼び出し時にコールバックが発火すること (AC-RD-24, TR-06, R1-23)", () => {
-      const topSpy = vi
-        .spyOn(ReaderTopOverlayModule, "ReaderTopOverlay")
-        .mockImplementation(() => null);
+      const { topSpy } = childSpies;
       const onBackToToc = vi.fn();
       render(
         <ReaderPage
@@ -1545,9 +1451,7 @@ describe("ReaderPage", () => {
     });
 
     it("onBackToToc 省略時でも ReaderTopOverlay の onBackToToc 呼び出しでクラッシュしないこと (R1-23)", () => {
-      const topSpy = vi
-        .spyOn(ReaderTopOverlayModule, "ReaderTopOverlay")
-        .mockImplementation(() => null);
+      const { topSpy } = childSpies;
       render(
         <ReaderPage
           {...createDefaultProps({
@@ -1566,9 +1470,7 @@ describe("ReaderPage", () => {
     });
 
     it("縦書き paged モード時、ReaderBottomOverlay に effectivePagingMode='paged' とシークバー用 Props が伝播されること (AC-RD-25, R1-23)", () => {
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { bottomSpy } = childSpies;
       render(
         <ReaderPage
           {...createDefaultProps({
@@ -1592,9 +1494,7 @@ describe("ReaderPage", () => {
     });
 
     it("連続スクロールモード時、ReaderBottomOverlay に effectivePagingMode='scroll' が伝播されること (AC-RD-25, R1-23)", () => {
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { bottomSpy } = childSpies;
       render(
         <ReaderPage
           {...createDefaultProps({
@@ -1618,12 +1518,7 @@ describe("ReaderPage", () => {
     });
 
     it("ReaderBottomOverlay の onPageChange 呼び出し時、onPageChange が発火し、かつオーバーレイが開いたまま維持されること (AC-RD-25, §3.6, R1-23)", () => {
-      const topSpy = vi
-        .spyOn(ReaderTopOverlayModule, "ReaderTopOverlay")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { topSpy, bottomSpy } = childSpies;
       const onPageChange = vi.fn();
       render(
         <ReaderPage
@@ -1658,12 +1553,7 @@ describe("ReaderPage", () => {
     });
 
     it("onPageChange 省略時に ReaderBottomOverlay の onPageChange を呼び出してもクラッシュせずオーバーレイが開いたまま維持されること (R1-23)", () => {
-      const topSpy = vi
-        .spyOn(ReaderTopOverlayModule, "ReaderTopOverlay")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { topSpy, bottomSpy } = childSpies;
       render(
         <ReaderPage
           {...createDefaultProps({
@@ -1691,12 +1581,7 @@ describe("ReaderPage", () => {
     });
 
     it("画面中央タップで上下オーバーレイが同時に開閉トグルすること (AC-RD-22)", () => {
-      const topSpy = vi
-        .spyOn(ReaderTopOverlayModule, "ReaderTopOverlay")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { topSpy, bottomSpy } = childSpies;
       render(
         <ReaderPage
           {...createDefaultProps({
@@ -1731,12 +1616,7 @@ describe("ReaderPage", () => {
     });
 
     it("最下部タッチゾーン操作で上下オーバーレイが同時に開閉トグルすること (AC-RD-22)", () => {
-      const topSpy = vi
-        .spyOn(ReaderTopOverlayModule, "ReaderTopOverlay")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { topSpy, bottomSpy } = childSpies;
       render(
         <ReaderPage
           {...createDefaultProps({
@@ -1762,12 +1642,7 @@ describe("ReaderPage", () => {
     });
 
     it("前話・次話遷移時およびスクロール時に上下オーバーレイが自動で閉じること", () => {
-      const topSpy = vi
-        .spyOn(ReaderTopOverlayModule, "ReaderTopOverlay")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { topSpy, bottomSpy } = childSpies;
       const onPrevChapter = vi.fn();
       const onNextChapter = vi.fn();
       const onScrollProgressChange = vi.fn();
@@ -1812,15 +1687,7 @@ describe("ReaderPage", () => {
     });
 
     it("連続スクロールモードでの本文スクロール時に上下オーバーレイが自動で閉じること", () => {
-      const viewSpy = vi
-        .spyOn(ReaderViewModule, "ReaderView")
-        .mockImplementation(() => null);
-      const topSpy = vi
-        .spyOn(ReaderTopOverlayModule, "ReaderTopOverlay")
-        .mockImplementation(() => null);
-      const bottomSpy = vi
-        .spyOn(ReaderBottomOverlayModule, "ReaderBottomOverlay")
-        .mockImplementation(() => null);
+      const { viewSpy, topSpy, bottomSpy } = childSpies;
       const onScrollProgressChange = vi.fn();
       render(
         <ReaderPage
@@ -1849,11 +1716,15 @@ describe("ReaderPage", () => {
   describe("ハードウェア音量キー操作連携（enableVolumeKeyPaging / AC-RD-26, AC-RD-27）", () => {
     it("enableVolumeKeyPaging=true のとき addVolumeKeyListener が先に登録された後に setVolumeKeyPagingEnabled(true) が呼び出されること (R1-04)", () => {
       const mockBridge = new MockVolumeKeyBridge();
+      const services = {
+        databaseAdapter: mockDatabaseAdapter,
+        volumeKeyBridge: mockBridge,
+      };
       const setEnabledSpy = vi.spyOn(mockBridge, "setVolumeKeyPagingEnabled");
       const addListenerSpy = vi.spyOn(mockBridge, "addVolumeKeyListener");
 
       const { unmount } = render(
-        <ServiceProvider services={{ volumeKeyBridge: mockBridge }}>
+        <ServiceProvider services={services}>
           <ReaderPage
             {...createDefaultProps({
               enableVolumeKeyPaging: true,
@@ -1862,6 +1733,7 @@ describe("ReaderPage", () => {
         </ServiceProvider>,
       );
 
+      expect(window.__yommyServices?.isReady).toBe(true);
       expect(addListenerSpy).toHaveBeenCalled();
       expect(setEnabledSpy).toHaveBeenCalledWith(true);
       expect(addListenerSpy.mock.invocationCallOrder[0]).toBeLessThan(
@@ -1874,12 +1746,16 @@ describe("ReaderPage", () => {
 
     it("setVolumeKeyPagingEnabled(true) または setVolumeKeyPagingEnabled(false) が reject しても未処理の Promise Rejection が発生しないこと (R1-08)", async () => {
       const mockBridge = new MockVolumeKeyBridge();
+      const services = {
+        databaseAdapter: mockDatabaseAdapter,
+        volumeKeyBridge: mockBridge,
+      };
       vi.spyOn(mockBridge, "setVolumeKeyPagingEnabled").mockRejectedValue(
         new Error("Native plugin error"),
       );
 
       const { unmount } = render(
-        <ServiceProvider services={{ volumeKeyBridge: mockBridge }}>
+        <ServiceProvider services={services}>
           <ReaderPage
             {...createDefaultProps({
               enableVolumeKeyPaging: true,
@@ -1888,6 +1764,7 @@ describe("ReaderPage", () => {
         </ServiceProvider>,
       );
 
+      expect(window.__yommyServices?.isReady).toBe(true);
       unmount();
       await act(async () => {
         await Promise.resolve();
@@ -1896,11 +1773,15 @@ describe("ReaderPage", () => {
 
     it("enableVolumeKeyPaging=false のとき volumeKeyBridge.setVolumeKeyPagingEnabled(true) は呼び出されないこと", () => {
       const mockBridge = new MockVolumeKeyBridge();
+      const services = {
+        databaseAdapter: mockDatabaseAdapter,
+        volumeKeyBridge: mockBridge,
+      };
       const setEnabledSpy = vi.spyOn(mockBridge, "setVolumeKeyPagingEnabled");
       const addListenerSpy = vi.spyOn(mockBridge, "addVolumeKeyListener");
 
       render(
-        <ServiceProvider services={{ volumeKeyBridge: mockBridge }}>
+        <ServiceProvider services={services}>
           <ReaderPage
             {...createDefaultProps({
               enableVolumeKeyPaging: false,
@@ -1909,6 +1790,7 @@ describe("ReaderPage", () => {
         </ServiceProvider>,
       );
 
+      expect(window.__yommyServices?.isReady).toBe(true);
       expect(setEnabledSpy).not.toHaveBeenCalled();
       expect(addListenerSpy).not.toHaveBeenCalled();
     });
@@ -1917,10 +1799,14 @@ describe("ReaderPage", () => {
       vi.useFakeTimers();
       try {
         const mockBridge = new MockVolumeKeyBridge();
+        const services = {
+          databaseAdapter: mockDatabaseAdapter,
+          volumeKeyBridge: mockBridge,
+        };
         const onPageChange = vi.fn();
 
         render(
-          <ServiceProvider services={{ volumeKeyBridge: mockBridge }}>
+          <ServiceProvider services={services}>
             <ReaderPage
               {...createDefaultProps({
                 enableVolumeKeyPaging: true,
@@ -1931,6 +1817,8 @@ describe("ReaderPage", () => {
             />
           </ServiceProvider>,
         );
+
+        expect(window.__yommyServices?.isReady).toBe(true);
 
         act(() => {
           mockBridge.triggerVolumeKey("down");
@@ -1950,10 +1838,14 @@ describe("ReaderPage", () => {
       vi.useFakeTimers();
       try {
         const mockBridge = new MockVolumeKeyBridge();
+        const services = {
+          databaseAdapter: mockDatabaseAdapter,
+          volumeKeyBridge: mockBridge,
+        };
         const onPageChange = vi.fn();
 
         render(
-          <ServiceProvider services={{ volumeKeyBridge: mockBridge }}>
+          <ServiceProvider services={services}>
             <ReaderPage
               {...createDefaultProps({
                 enableVolumeKeyPaging: true,
@@ -1964,6 +1856,8 @@ describe("ReaderPage", () => {
             />
           </ServiceProvider>,
         );
+
+        expect(window.__yommyServices?.isReady).toBe(true);
 
         act(() => {
           mockBridge.triggerVolumeKey("up");
@@ -1983,10 +1877,14 @@ describe("ReaderPage", () => {
       vi.useFakeTimers();
       try {
         const mockBridge = new MockVolumeKeyBridge();
+        const services = {
+          databaseAdapter: mockDatabaseAdapter,
+          volumeKeyBridge: mockBridge,
+        };
         const onNextChapter = vi.fn();
 
         render(
-          <ServiceProvider services={{ volumeKeyBridge: mockBridge }}>
+          <ServiceProvider services={services}>
             <ReaderPage
               {...createDefaultProps({
                 enableVolumeKeyPaging: true,
@@ -1999,6 +1897,8 @@ describe("ReaderPage", () => {
             />
           </ServiceProvider>,
         );
+
+        expect(window.__yommyServices?.isReady).toBe(true);
 
         act(() => {
           mockBridge.triggerVolumeKey("down");
@@ -2024,13 +1924,15 @@ describe("ReaderPage", () => {
     });
 
     it("オーバーレイ展開中に音量キーイベントが発火した際、オーバーレイが自動で非表示になること (AC-RD-27)", () => {
-      const topSpy = vi
-        .spyOn(ReaderTopOverlayModule, "ReaderTopOverlay")
-        .mockImplementation(() => null);
+      const { topSpy } = childSpies;
       const mockBridge = new MockVolumeKeyBridge();
+      const services = {
+        databaseAdapter: mockDatabaseAdapter,
+        volumeKeyBridge: mockBridge,
+      };
 
       render(
-        <ServiceProvider services={{ volumeKeyBridge: mockBridge }}>
+        <ServiceProvider services={services}>
           <ReaderPage
             {...createDefaultProps({
               enableVolumeKeyPaging: true,
@@ -2042,6 +1944,7 @@ describe("ReaderPage", () => {
         </ServiceProvider>,
       );
 
+      expect(window.__yommyServices?.isReady).toBe(true);
       expect(topSpy.mock.calls.at(-1)?.[0]?.isOpen).toBe(true);
 
       act(() => {
@@ -2053,10 +1956,14 @@ describe("ReaderPage", () => {
 
     it("enableVolumeKeyPaging が true から false に切り替わった場合、リスナーが解除され setVolumeKeyPagingEnabled(false) が呼ばれること", () => {
       const mockBridge = new MockVolumeKeyBridge();
+      const services = {
+        databaseAdapter: mockDatabaseAdapter,
+        volumeKeyBridge: mockBridge,
+      };
       const setEnabledSpy = vi.spyOn(mockBridge, "setVolumeKeyPagingEnabled");
 
       const { rerender } = render(
-        <ServiceProvider services={{ volumeKeyBridge: mockBridge }}>
+        <ServiceProvider services={services}>
           <ReaderPage
             {...createDefaultProps({
               enableVolumeKeyPaging: true,
@@ -2065,10 +1972,11 @@ describe("ReaderPage", () => {
         </ServiceProvider>,
       );
 
+      expect(window.__yommyServices?.isReady).toBe(true);
       expect(setEnabledSpy).toHaveBeenCalledWith(true);
 
       rerender(
-        <ServiceProvider services={{ volumeKeyBridge: mockBridge }}>
+        <ServiceProvider services={services}>
           <ReaderPage
             {...createDefaultProps({
               enableVolumeKeyPaging: false,
@@ -2118,9 +2026,7 @@ describe("ReaderPage", () => {
 
   describe("しおり競合確認ダイアログ連携 (Issue #342)", () => {
     it("bookmarkConflict が設定されているとき BookmarkConflictDialog へ Props と選択コールバックが伝播し、null 時は isOpen: false が渡されること", () => {
-      const conflictDialogSpy = vi
-        .spyOn(BookmarkConflictDialogModule, "BookmarkConflictDialog")
-        .mockImplementation(() => null);
+      const { conflictDialogSpy } = childSpies;
       const onResolveMove = vi.fn();
       const onResolveKeep = vi.fn();
 
@@ -2186,15 +2092,18 @@ describe("ReaderPage", () => {
       });
       expect(onResolveMove).toHaveBeenCalledTimes(1);
       expect(onResolveKeep).toHaveBeenCalledTimes(1);
-      conflictDialogSpy.mockRestore();
     });
 
     it("bookmarkConflict 表示中はハードウェア音量キーによるページめくりが抑止されること", () => {
       const onPageChange = vi.fn();
       const mockBridge = new MockVolumeKeyBridge();
+      const services = {
+        databaseAdapter: mockDatabaseAdapter,
+        volumeKeyBridge: mockBridge,
+      };
 
       render(
-        <ServiceProvider services={{ volumeKeyBridge: mockBridge }}>
+        <ServiceProvider services={services}>
           <ReaderPage
             {...createDefaultProps({
               enableVolumeKeyPaging: true,
@@ -2210,6 +2119,8 @@ describe("ReaderPage", () => {
           />
         </ServiceProvider>,
       );
+
+      expect(window.__yommyServices?.isReady).toBe(true);
 
       act(() => {
         mockBridge.triggerVolumeKey("down");
@@ -2271,9 +2182,7 @@ describe("ReaderPage", () => {
     });
 
     it("onSingleScreenContentMeasured コールバックが ReaderView へそのまま委譲されること (Issue #375)", () => {
-      const viewSpy = vi
-        .spyOn(ReaderViewModule, "ReaderView")
-        .mockImplementation(() => null);
+      const { viewSpy } = childSpies;
       const onSingleScreenContentMeasured = vi.fn();
 
       render(
@@ -2300,9 +2209,7 @@ describe("ReaderPage", () => {
     });
 
     it("R1-12: scrollRestoreKey が ReaderView へそのまま伝播されること", () => {
-      const viewSpy = vi
-        .spyOn(ReaderViewModule, "ReaderView")
-        .mockImplementation(() => null);
+      const { viewSpy } = childSpies;
 
       render(
         <ReaderPage

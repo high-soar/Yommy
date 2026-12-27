@@ -1,6 +1,6 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, it, expect, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { composeStories } from "@storybook/react";
 import * as stories from "./BookshelfPage.stories";
 import { BookshelfPage } from "./BookshelfPage";
@@ -17,6 +17,17 @@ const {
   FavoriteFilterActive,
   FavoriteFilterEmpty,
 } = composeStories(stories);
+
+function spyAllBookshelfPageChildren() {
+  return {
+    novelCardSpy: vi
+      .spyOn(NovelCardModule, "NovelCard")
+      .mockImplementation(() => null),
+    emptyStateSpy: vi
+      .spyOn(BookshelfEmptyStateModule, "BookshelfEmptyState")
+      .mockImplementation(() => null),
+  };
+}
 
 const sampleNovels: NovelSummary[] = [
   {
@@ -58,93 +69,63 @@ const sampleNovels: NovelSummary[] = [
 ];
 
 describe("BookshelfPage", () => {
+  let childSpies: ReturnType<typeof spyAllBookshelfPageChildren>;
+
+  beforeEach(() => {
+    childSpies = spyAllBookshelfPageChildren();
+  });
+
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
   describe("Storybook Stories 検証 (composeStories)", () => {
     it("WithNovels ストーリーでヘッダー・作品一覧が表示され、URL追加ボタンや空状態・ローディングが表示されないこと (AC-BS-04, AC-BS-07)", () => {
-      const novelCardSpy = vi
-        .spyOn(NovelCardModule, "NovelCard")
-        .mockImplementation(() => null);
-      const emptyStateSpy = vi
-        .spyOn(BookshelfEmptyStateModule, "BookshelfEmptyState")
-        .mockImplementation(() => null);
-      try {
-        render(<WithNovels />);
-        expect(screen.getByTestId("bookshelf-page")).toBeInTheDocument();
-        expect(screen.getByTestId("novel-list")).toBeInTheDocument();
-        expect(novelCardSpy).toHaveBeenCalledTimes(2);
-        expect(
-          screen.queryByTestId("bookshelf-loading"),
-        ).not.toBeInTheDocument();
-        expect(emptyStateSpy).not.toHaveBeenCalled();
+      const { novelCardSpy, emptyStateSpy } = childSpies;
+      render(<WithNovels />);
+      expect(screen.getByTestId("bookshelf-page")).toBeInTheDocument();
+      expect(screen.getByTestId("novel-list")).toBeInTheDocument();
+      expect(novelCardSpy).toHaveBeenCalledTimes(2);
+      expect(screen.queryByTestId("bookshelf-loading")).not.toBeInTheDocument();
+      expect(emptyStateSpy).not.toHaveBeenCalled();
 
-        // URL追加ボタンおよび AddNovelDialog は廃止されていること (AC-BS-02, AC-BS-03)
-        expect(
-          screen.queryByTestId("open-add-novel-button"),
-        ).not.toBeInTheDocument();
-        expect(
-          screen.queryByTestId("add-novel-dialog"),
-        ).not.toBeInTheDocument();
-      } finally {
-        novelCardSpy.mockRestore();
-        emptyStateSpy.mockRestore();
-      }
+      // URL追加ボタンおよび AddNovelDialog は廃止されていること (AC-BS-02, AC-BS-03)
+      expect(
+        screen.queryByTestId("open-add-novel-button"),
+      ).not.toBeInTheDocument();
+      expect(screen.queryByTestId("add-novel-dialog")).not.toBeInTheDocument();
     });
 
     it("Empty ストーリーで空状態コンポーネントへ誘導 props が渡されること (AC-BS-01, TR-15)", () => {
-      const emptyStateSpy = vi
-        .spyOn(BookshelfEmptyStateModule, "BookshelfEmptyState")
-        .mockImplementation(() => null);
-      const novelCardSpy = vi
-        .spyOn(NovelCardModule, "NovelCard")
-        .mockImplementation(() => null);
-      try {
-        render(<Empty />);
-        expect(screen.getByTestId("bookshelf-page")).toBeInTheDocument();
-        expect(emptyStateSpy).toHaveBeenCalledWith(
-          expect.objectContaining({
-            onNavigateSearch: expect.any(Function),
-            onNavigateRanking: expect.any(Function),
-          }),
-          undefined,
-        );
-        expect(
-          emptyStateSpy.mock.calls.at(-1)?.[0].isFavoriteFilterActive,
-        ).toBeUndefined();
-        expect(novelCardSpy).not.toHaveBeenCalled();
-        expect(screen.queryByTestId("novel-list")).not.toBeInTheDocument();
-        expect(
-          screen.queryByTestId("bookshelf-loading"),
-        ).not.toBeInTheDocument();
-        expect(
-          screen.queryByTestId("open-add-novel-button"),
-        ).not.toBeInTheDocument();
-      } finally {
-        emptyStateSpy.mockRestore();
-        novelCardSpy.mockRestore();
-      }
+      const { emptyStateSpy, novelCardSpy } = childSpies;
+      render(<Empty />);
+      expect(screen.getByTestId("bookshelf-page")).toBeInTheDocument();
+      expect(emptyStateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          onNavigateSearch: expect.any(Function),
+          onNavigateRanking: expect.any(Function),
+        }),
+        undefined,
+      );
+      expect(
+        emptyStateSpy.mock.calls.at(-1)?.[0].isFavoriteFilterActive,
+      ).toBeUndefined();
+      expect(novelCardSpy).not.toHaveBeenCalled();
+      expect(screen.queryByTestId("novel-list")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("bookshelf-loading")).not.toBeInTheDocument();
+      expect(
+        screen.queryByTestId("open-add-novel-button"),
+      ).not.toBeInTheDocument();
     });
 
     it("Loading ストーリーでローディング表示になり、作品一覧や空状態が表示されないこと", () => {
-      const emptyStateSpy = vi
-        .spyOn(BookshelfEmptyStateModule, "BookshelfEmptyState")
-        .mockImplementation(() => null);
-      const novelCardSpy = vi
-        .spyOn(NovelCardModule, "NovelCard")
-        .mockImplementation(() => null);
-      try {
-        render(<Loading />);
-        expect(screen.getByTestId("bookshelf-page")).toBeInTheDocument();
-        expect(screen.getByTestId("bookshelf-loading")).toBeInTheDocument();
-        expect(screen.queryByTestId("novel-list")).not.toBeInTheDocument();
-        expect(emptyStateSpy).not.toHaveBeenCalled();
-        expect(novelCardSpy).not.toHaveBeenCalled();
-      } finally {
-        emptyStateSpy.mockRestore();
-        novelCardSpy.mockRestore();
-      }
+      const { emptyStateSpy, novelCardSpy } = childSpies;
+      render(<Loading />);
+      expect(screen.getByTestId("bookshelf-page")).toBeInTheDocument();
+      expect(screen.getByTestId("bookshelf-loading")).toBeInTheDocument();
+      expect(screen.queryByTestId("novel-list")).not.toBeInTheDocument();
+      expect(emptyStateSpy).not.toHaveBeenCalled();
+      expect(novelCardSpy).not.toHaveBeenCalled();
     });
 
     it("CheckingUpdates ストーリーで更新中進捗表示および更新ボタンのdisabled状態が反映されること (AC-BS-10)", () => {
@@ -164,59 +145,42 @@ describe("BookshelfPage", () => {
     });
 
     it("FavoriteFilterActive ストーリーでお気に入りフィルタボタンが aria-pressed=true かつ ★ アイコンのみで強調表示され、絞り込まれた作品のみ描画されること (Issue #266, R2-20)", () => {
-      const novelCardSpy = vi
-        .spyOn(NovelCardModule, "NovelCard")
-        .mockImplementation(() => null);
-      try {
-        render(<FavoriteFilterActive />);
-        const filterButton = screen.getByTestId(
-          "bookshelf-favorite-filter-button",
-        );
-        expect(filterButton).toBeInTheDocument();
-        expect(filterButton).toHaveAttribute("aria-pressed", "true");
-        expect(filterButton).toHaveAttribute(
-          "aria-label",
-          "お気に入りのみ表示",
-        );
-        expect(filterButton.textContent?.trim()).toBe("★");
-        expect(filterButton).toHaveClass(
-          "shrink-0",
-          "whitespace-nowrap",
-          "border-amber-300",
-        );
-        expect(screen.getByTestId("novel-list")).toBeInTheDocument();
-        expect(novelCardSpy).toHaveBeenCalledTimes(1);
-        expect(novelCardSpy.mock.calls[0]?.[0].novel.isFavorite).toBe(true);
-      } finally {
-        novelCardSpy.mockRestore();
-      }
+      const { novelCardSpy } = childSpies;
+      render(<FavoriteFilterActive />);
+      const filterButton = screen.getByTestId(
+        "bookshelf-favorite-filter-button",
+      );
+      expect(filterButton).toBeInTheDocument();
+      expect(filterButton).toHaveAttribute("aria-pressed", "true");
+      expect(filterButton).toHaveAttribute("aria-label", "お気に入りのみ表示");
+      expect(filterButton.textContent?.trim()).toBe("★");
+      expect(filterButton).toHaveClass(
+        "shrink-0",
+        "whitespace-nowrap",
+        "border-amber-300",
+      );
+      expect(screen.getByTestId("novel-list")).toBeInTheDocument();
+      expect(novelCardSpy).toHaveBeenCalledTimes(1);
+      expect(novelCardSpy.mock.calls[0]?.[0].novel.isFavorite).toBe(true);
     });
 
     it("FavoriteFilterEmpty ストーリーでお気に入りフィルタ0件時用の props で BookshelfEmptyState が呼び出されること (Issue #266)", () => {
-      const emptyStateSpy = vi
-        .spyOn(BookshelfEmptyStateModule, "BookshelfEmptyState")
-        .mockImplementation(() => null);
-      try {
-        render(<FavoriteFilterEmpty />);
-        expect(emptyStateSpy).toHaveBeenCalledWith(
-          expect.objectContaining({
-            isFavoriteFilterActive: true,
-            onClearFavoriteFilter: expect.any(Function),
-          }),
-          undefined,
-        );
-        expect(screen.queryByTestId("novel-list")).not.toBeInTheDocument();
-      } finally {
-        emptyStateSpy.mockRestore();
-      }
+      const { emptyStateSpy } = childSpies;
+      render(<FavoriteFilterEmpty />);
+      expect(emptyStateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          isFavoriteFilterActive: true,
+          onClearFavoriteFilter: expect.any(Function),
+        }),
+        undefined,
+      );
+      expect(screen.queryByTestId("novel-list")).not.toBeInTheDocument();
     });
   });
 
   describe("ユーザーインタラクションおよびProps結合の検証（親子分離原則）", () => {
     it("空状態で「小説を検索する」ボタンをクリックしたときに onNavigateSearch が呼び出されること (TR-15)", () => {
-      const emptyStateSpy = vi
-        .spyOn(BookshelfEmptyStateModule, "BookshelfEmptyState")
-        .mockImplementation(() => null);
+      const { emptyStateSpy } = childSpies;
       const onNavigateSearch = vi.fn();
       const onNavigateRanking = vi.fn();
 
@@ -245,13 +209,10 @@ describe("BookshelfPage", () => {
 
       expect(onNavigateSearch).toHaveBeenCalledTimes(1);
       expect(onNavigateRanking).not.toHaveBeenCalled();
-      emptyStateSpy.mockRestore();
     });
 
     it("空状態で「ランキングを見る」ボタンをクリックしたときに onNavigateRanking が呼び出されること (TR-15)", () => {
-      const emptyStateSpy = vi
-        .spyOn(BookshelfEmptyStateModule, "BookshelfEmptyState")
-        .mockImplementation(() => null);
+      const { emptyStateSpy } = childSpies;
       const onNavigateSearch = vi.fn();
       const onNavigateRanking = vi.fn();
 
@@ -280,13 +241,10 @@ describe("BookshelfPage", () => {
 
       expect(onNavigateRanking).toHaveBeenCalledTimes(1);
       expect(onNavigateSearch).not.toHaveBeenCalled();
-      emptyStateSpy.mockRestore();
     });
 
     it("作品カードの選択時に onSelectNovel が正しい novelId で呼び出されること (AC-BS-05, TR-02)", () => {
-      const novelCardSpy = vi
-        .spyOn(NovelCardModule, "NovelCard")
-        .mockImplementation(() => null);
+      const { novelCardSpy } = childSpies;
       const onSelectNovel = vi.fn();
 
       render(
@@ -312,13 +270,10 @@ describe("BookshelfPage", () => {
       passedProps.onSelect(sampleNovels[0].id);
 
       expect(onSelectNovel).toHaveBeenCalledWith(sampleNovels[0].id);
-      novelCardSpy.mockRestore();
     });
 
     it("作品カードの「続きから読む」クリック時に onResumeNovel が正しい引数で呼び出されること (AC-BS-06, TR-03)", () => {
-      const novelCardSpy = vi
-        .spyOn(NovelCardModule, "NovelCard")
-        .mockImplementation(() => null);
+      const { novelCardSpy } = childSpies;
       const onResumeNovel = vi.fn();
 
       render(
@@ -350,7 +305,6 @@ describe("BookshelfPage", () => {
         sampleNovels[0].id,
         sampleNovels[0].bookmarkChapterIndex,
       );
-      novelCardSpy.mockRestore();
     });
 
     it("ソートセレクターを変更したときに onSortChange が選択されたソート順で呼び出されること (AC-BS-11, TR-16)", async () => {
@@ -481,9 +435,7 @@ describe("BookshelfPage", () => {
     });
 
     it("favoriteOnly === true かつ totalNovelsCount > 0 かつ novels.length === 0 のとき、BookshelfEmptyState に isFavoriteFilterActive=true と解除コールバックが正しく伝搬されること (Issue #266, R1-04)", () => {
-      const emptyStateSpy = vi
-        .spyOn(BookshelfEmptyStateModule, "BookshelfEmptyState")
-        .mockImplementation(() => null);
+      const { emptyStateSpy } = childSpies;
       const onToggleFavoriteFilter = vi.fn();
 
       render(
@@ -510,14 +462,10 @@ describe("BookshelfPage", () => {
         emptyStateSpy.mock.calls[emptyStateSpy.mock.calls.length - 1][0];
       passedProps.onClearFavoriteFilter?.();
       expect(onToggleFavoriteFilter).toHaveBeenCalledTimes(1);
-
-      emptyStateSpy.mockRestore();
     });
 
     it("favoriteOnly === true でも totalNovelsCount === 0 のときは通常空状態（isFavoriteFilterActive なし）が BookshelfEmptyState へ伝搬すること (Issue #266, R1-04)", () => {
-      const emptyStateSpy = vi
-        .spyOn(BookshelfEmptyStateModule, "BookshelfEmptyState")
-        .mockImplementation(() => null);
+      const { emptyStateSpy } = childSpies;
 
       render(
         <BookshelfPage
@@ -536,14 +484,10 @@ describe("BookshelfPage", () => {
         }),
         undefined,
       );
-
-      emptyStateSpy.mockRestore();
     });
 
     it("onToggleFavoriteNovel が指定された場合、各 NovelCard にコールバックが正しく伝搬されること (Issue #266, R1-04)", () => {
-      const novelCardSpy = vi
-        .spyOn(NovelCardModule, "NovelCard")
-        .mockImplementation(() => null);
+      const { novelCardSpy } = childSpies;
       const onToggleFavoriteNovel = vi.fn();
 
       render(
@@ -570,8 +514,6 @@ describe("BookshelfPage", () => {
         sampleNovels[0].id,
         true,
       );
-
-      novelCardSpy.mockRestore();
     });
   });
 });
