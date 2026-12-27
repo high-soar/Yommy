@@ -4,7 +4,7 @@ title: "Google Drive同期前の読書開始時におけるしおり上書き防
 description: "Issue #418 に対する差分仕様。リーダー表示中のしおり進捗競合ダイアログ選択（話数差または同一話20%以上かつpaged時2ページ以上）、SyncEngine 2段階Pull/双方向Push・ActiveReaderConflictHandler・CacheScheduler.runRateLimitedTask 連携、アプリルート統一自動Pull（起動時・visible 60sクールダウン）と hidden/exitApp Push フラッシュ保護、テスト計画、Sub-issue 3本分割計画、および実機検証計画（HO-44）。"
 issue: "#418"
 status: "Completed (Archived)"
-updated: "2026-12-26"
+updated: "2026-12-27"
 tags:
   - delta
   - cloud-sync
@@ -36,11 +36,14 @@ related_tests:
   - src/app/ServiceProvider.test.tsx
   - src/App.test.tsx
   - src/features/bookshelf/hooks/useBookshelf.test.ts
+  - src/features/bookshelf/components/BookshelfContainer.test.tsx
   - src/features/novel-detail/hooks/useNovelDetail.test.ts
+  - src/features/settings/hooks/useStorageCache.test.tsx
   - src/features/reader/components/BookmarkConflictDialog.test.tsx
   - src/features/reader/components/ReaderPage.test.tsx
   - src/features/reader/components/ReaderContainer.test.tsx
   - src/features/reader/hooks/useReader.test.ts
+  - test/vrt/vrt.spec.ts
   - test/it/scenarios/scn05-cloud-sync.spec.ts
 ---
 
@@ -190,8 +193,8 @@ export interface ActiveReaderConflictHandler {
 
 - **Stage 1（排他ロック `runExclusive` 内・外部 HTTP 通信 0 回・即時ローカル反映）**:
   1. `cloudSyncBridge.getAuthState()` が `connected` 以外なら即 `{ pulled: false, mergedNovels: 0 }` を返す（`lastPullCompletedAt` は更新しない）。
-  2. `pullFile()` → `validateSyncState()` → Tombstone 解決（`deletedNovels` 削除伝播・`purgeExpiredDeletedNovels`）を実行する。
-  3. ローカル既存作品に対し、`isFavorite`/`updatedAt` LWW・ローカルに存在する `readChapterIds` の和集合・範囲内しおり（`remoteChapterIndex <= Math.max(localNovel.totalChapters, remoteNovel.totalChapters)` かつローカル章が存在する場合）を即時反映する。
+  2. `pullFile()` → `validateSyncState()` → Tombstone 解決（`deletedNovels` 削除伝播・現存作品向け `purgeDeletedNovels`）を実行する。
+  3. ローカル既存作品に対し、`isFavorite`/`updatedAt` LWW・ローカルに存在する `readChapterIds` の和集合・範囲内しおり（`remoteChapterIndex <= localNovel.totalChapters` かつローカル章が存在する場合）を即時反映する。
      - `activeReaderHandler?.getActiveNovelId() === novelId` の場合は `evaluateRemoteBookmark(candidate)` を呼び出し、`"conflict"` の場合は DB しおり上書きを保留し `pendingConflictBookmarks` に登録する。
      - `"apply"` またはリーダー未表示時は既存 LWW ルール（`lastReadAt` 比較・旧形式 `undefined` 互換・末尾到達時の新着自動進行 `lastReadAt` 保持）を即時適用する。
   4. 目次取得が必要な作品（未登録の新規作品、または `remoteNovel.totalChapters > localNovel.totalChapters` / 未登録 `readChapterIds` / 範囲外 `bookmarkChapterIndex` を持つ既存作品）を `deferredTocTargets` としてキューに積む（範囲外かつ新しいリモートしおりは上記 §2.3.1 に従い Stage 1 ロック解放前に `pendingConflictBookmarks` へ暫定登録済み）。

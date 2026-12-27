@@ -2,8 +2,8 @@
 type: spec-feature
 title: "設定画面仕様書（SCR-05: Settings）"
 description: 小説リーダーの組版設定（縦書き/横書き、ページ送りモード、4カラーテーマ、文字サイズ、行間、フォント種別、画面余白、ハードウェア音量キー送り）の一括カスタマイズ・永続化、ルビ・傍点を含むサンプル文章プレビュー、Google Drive クラウド同期連携、ストレージ・本文キャッシュ管理、および下部タブ・OSバックキー連携を提供する設定画面（SCR-05）の正本仕様。
-status: "Review (#418)"
-updated: "2026-12-26"
+status: "Review (#433)"
+updated: "2026-12-27"
 tags:
   [
     settings,
@@ -163,6 +163,7 @@ src/features/settings/
 | `lineHeight`   | `number`           | 必須 | -                 | 行間倍率 (`1.4 〜 2.4`)                                           |
 | `fontFamily`   | `ReaderFontFamily` | 任意 | `'biz-ud-mincho'` | フォント種別（5種、v0.5 Issue #169）                              |
 | `pageMarginPx` | `number`           | 任意 | `20`              | 画面余白px (`8 〜 48` px、v0.5 Issue #169)                        |
+| `className`    | `string`           | 任意 | `""`              | 追加の CSS クラス名                                               |
 
 #### サンプル文章内容とセマンティック属性
 
