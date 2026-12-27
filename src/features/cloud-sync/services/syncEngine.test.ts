@@ -7016,5 +7016,227 @@ describe("syncEngine", () => {
 
       warnSpy.mockRestore();
     });
+
+    it("flushDebouncedPush は activeReaderHandler.flushPendingBookmark を pushCurrentState より先に待機完了して最新 SQLite 値で 1 回のみ Push し、並行呼び出し合流および例外保護を行うこと (R1-15)", async () => {
+      await resetTestDb();
+      const db = await createInMemoryDb();
+      const novelRepo = new SqlNovelRepository(db);
+      const chapterRepo = new SqlChapterRepository(db);
+      const appSettingsRepo = new SqlAppSettingsRepository(db);
+      const bridge = new MockCloudSyncBridge();
+      await bridge.signIn();
+      const parserRegistry = createDefaultParserRegistry();
+      const httpClient = new MockHttpClient();
+
+      const workId = "16817330658027210412";
+      const url = `https://kakuyomu.jp/works/${workId}`;
+      const novelId = `kakuyomu:${workId}`;
+      const parser = parserRegistry.getParser(url)!;
+      const fullIndex = parser.parseNovelIndex(workIndexHtml, url);
+      const nowMs = Date.now();
+      const t1 = new Date(nowMs - 120_000).toISOString();
+
+      await novelRepo.upsertNovelWithToc(fullIndex, t1);
+      await novelRepo.updateBookmark(novelId, 1, 0.2);
+      await novelRepo.updateSyncMetadata?.(novelId, {
+        lastReadAt: t1,
+        createdAt: t1,
+        updatedAt: t1,
+      });
+
+      const engine = new SyncEngine({
+        bridge,
+        novelRepository: novelRepo,
+        chapterRepository: chapterRepo,
+        appSettingsRepository: appSettingsRepo,
+        parserRegistry,
+        httpClient,
+      });
+
+      const callOrder: string[] = [];
+      let notifyFlushStarted!: () => void;
+      const flushStarted = new Promise<void>((r) => {
+        notifyFlushStarted = r;
+      });
+      let releaseFlush!: () => void;
+      const flushGate = new Promise<void>((r) => {
+        releaseFlush = r;
+      });
+
+      const origPushFile = bridge.pushFile.bind(bridge);
+      const pushFileSpy = vi
+        .spyOn(bridge, "pushFile")
+        .mockImplementation(async (content: string) => {
+          callOrder.push("pushFile");
+          return origPushFile(content);
+        });
+
+      // 1) 保留 Push がある状態で flushPendingBookmark が遅延保存＋notifyChanged しても 1 回だけ最新値で Push され、並行 flushDebouncedPush も合流すること
+      const flushPendingMock = vi.fn(async () => {
+        callOrder.push("flushPendingBookmark:start");
+        notifyFlushStarted();
+        await flushGate;
+        await novelRepo.updateBookmark(novelId, 1, 0.85);
+        void engine.notifyChanged();
+        callOrder.push("flushPendingBookmark:end");
+      });
+
+      const unregister = engine.registerActiveReaderHandler({
+        getActiveNovelId: () => novelId,
+        evaluateRemoteBookmark: () => "apply",
+        flushPendingBookmark: flushPendingMock,
+      });
+
+      // 事前の保留 Push を作成（古い進捗 0.2 時点）
+      void engine.notifyChanged(10_000);
+
+      const flushP1 = engine.flushDebouncedPush();
+      await Promise.race([flushStarted, flushP1]);
+      expect(flushPendingMock).toHaveBeenCalledTimes(1);
+      // 並行 2 回目呼び出しも同一フライトに合流し二重 Push にならないこと
+      const flushP2 = engine.flushDebouncedPush();
+
+      expect(pushFileSpy).not.toHaveBeenCalled();
+      releaseFlush();
+      await Promise.all([flushP1, flushP2]);
+
+      expect(flushPendingMock).toHaveBeenCalledTimes(1);
+      expect(pushFileSpy).toHaveBeenCalledTimes(1);
+      expect(callOrder).toEqual([
+        "flushPendingBookmark:start",
+        "flushPendingBookmark:end",
+        "pushFile",
+      ]);
+
+      const pushedState = validateSyncState((await bridge.pullFile())!);
+      expect(pushedState.novels[novelId].bookmarkScrollProgress).toBe(0.85);
+      unregister();
+
+      // 2) hasUnsyncedChanges === false の初期状態でも flushPendingBookmark が notifyChanged() すれば 1 回 Push されること
+      pushFileSpy.mockClear();
+      const unreg2 = engine.registerActiveReaderHandler({
+        getActiveNovelId: () => novelId,
+        evaluateRemoteBookmark: () => "apply",
+        flushPendingBookmark: async () => {
+          await novelRepo.updateBookmark(novelId, 1, 0.92);
+          void engine.notifyChanged();
+        },
+      });
+
+      await engine.flushDebouncedPush();
+      expect(pushFileSpy).toHaveBeenCalledTimes(1);
+      const pushedState2 = validateSyncState((await bridge.pullFile())!);
+      expect(pushedState2.novels[novelId].bookmarkScrollProgress).toBe(0.92);
+      unreg2();
+
+      // 3) flushPendingBookmark が例外を投げても console.error で保護され、既存保留 Push を継続完遂すること
+      pushFileSpy.mockClear();
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      const unreg3 = engine.registerActiveReaderHandler({
+        getActiveNovelId: () => novelId,
+        evaluateRemoteBookmark: () => "apply",
+        flushPendingBookmark: async () => {
+          throw new Error("flush bookmark failed");
+        },
+      });
+
+      void engine.notifyChanged(10_000);
+      await engine.flushDebouncedPush();
+      expect(errorSpy).toHaveBeenCalledWith(
+        "[SyncEngine] Active reader flushPendingBookmark failed:",
+        expect.any(Error),
+      );
+      expect(pushFileSpy).toHaveBeenCalledTimes(1);
+      unreg3();
+      errorSpy.mockRestore();
+    });
+
+    it("flushDebouncedPush は flushPendingBookmark 待機前に既存 debounceTimer を停止し、待機中にデバウンス時間が経過しても最新 SQLite 値で 1 回のみ Push すること (PR #435 R1: 5063728051)", async () => {
+      vi.useFakeTimers();
+      try {
+        await resetTestDb();
+        const db = await createInMemoryDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const appSettingsRepo = new SqlAppSettingsRepository(db);
+        const bridge = new MockCloudSyncBridge();
+        await bridge.signIn();
+        const parserRegistry = createDefaultParserRegistry();
+        const httpClient = new MockHttpClient();
+
+        const workId = "16817330658027210412";
+        const url = `https://kakuyomu.jp/works/${workId}`;
+        const novelId = `kakuyomu:${workId}`;
+        const parser = parserRegistry.getParser(url)!;
+        const fullIndex = parser.parseNovelIndex(workIndexHtml, url);
+        const t1 = new Date(Date.now() - 120_000).toISOString();
+
+        await novelRepo.upsertNovelWithToc(fullIndex, t1);
+        await novelRepo.updateBookmark(novelId, 1, 0.2);
+        await novelRepo.updateSyncMetadata?.(novelId, {
+          lastReadAt: t1,
+          createdAt: t1,
+          updatedAt: t1,
+        });
+
+        const engine = new SyncEngine({
+          bridge,
+          novelRepository: novelRepo,
+          chapterRepository: chapterRepo,
+          appSettingsRepository: appSettingsRepo,
+          parserRegistry,
+          httpClient,
+        });
+
+        const origPushFile = bridge.pushFile.bind(bridge);
+        const pushFileSpy = vi
+          .spyOn(bridge, "pushFile")
+          .mockImplementation(async (content: string) => {
+            return origPushFile(content);
+          });
+
+        let notifyFlushStarted!: () => void;
+        const flushStarted = new Promise<void>((r) => {
+          notifyFlushStarted = r;
+        });
+        let releaseFlush!: () => void;
+        const flushGate = new Promise<void>((r) => {
+          releaseFlush = r;
+        });
+
+        const unregister = engine.registerActiveReaderHandler({
+          getActiveNovelId: () => novelId,
+          evaluateRemoteBookmark: () => "apply",
+          flushPendingBookmark: async () => {
+            notifyFlushStarted();
+            await flushGate;
+            await novelRepo.updateBookmark(novelId, 1, 0.95);
+            void engine.notifyChanged(100);
+          },
+        });
+
+        // 既存 100ms デバウンス Push を予約（古い SQLite 0.2 時点）
+        const scheduledPushPromise = engine.notifyChanged(100);
+
+        const flushPromise = engine.flushDebouncedPush();
+        await flushStarted;
+
+        // flushPendingBookmark 待機中に既存 100ms デバウンス時間を超過しても先行 Push が発火しないこと
+        await vi.advanceTimersByTimeAsync(500);
+        expect(pushFileSpy).not.toHaveBeenCalled();
+
+        releaseFlush();
+        await Promise.all([flushPromise, scheduledPushPromise]);
+
+        // 後続の余分なタイマー発火も起きず、最新値 0.95 で 1 回のみ Push されること
+        await vi.advanceTimersByTimeAsync(500);
+        expect(pushFileSpy).toHaveBeenCalledTimes(1);
+        const pushedState = validateSyncState((await bridge.pullFile())!);
+        expect(pushedState.novels[novelId].bookmarkScrollProgress).toBe(0.95);
+        unregister();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 });

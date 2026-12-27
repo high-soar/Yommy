@@ -2042,5 +2042,125 @@ describe("ReaderView", () => {
       expect(content).toHaveClass("w-full");
       expect(content).not.toHaveClass("h-full");
     });
+
+    it("R1-12: scroll モードで initialScrollProgress が同値のまま scrollRestoreKey がインクリメントされたとき、ユーザー移動後の DOM スクロール位置（横書き・縦書き・0.0 境界）が再復元され復元直後の scroll イベントが抑止されること", () => {
+      const rafCallbacks: FrameRequestCallback[] = [];
+      const rafSpy = vi
+        .spyOn(window, "requestAnimationFrame")
+        .mockImplementation((cb: FrameRequestCallback) => {
+          rafCallbacks.push(cb);
+          return rafCallbacks.length;
+        });
+      const cancelRafSpy = vi
+        .spyOn(window, "cancelAnimationFrame")
+        .mockImplementation(() => {});
+
+      try {
+        // 1) 横書き scroll モード: initialScrollProgress=0.4 のままユーザーが 850px へ移動後、scrollRestoreKey=1 で 400px へ再復元
+        const onProgress = vi.fn();
+        const horizontalBaseProps = {
+          bodyHtml: "<p>長い本文です。</p>",
+          writingMode: "horizontal-tb" as const,
+          pagingMode: "scroll" as const,
+          chapterIndex: 1,
+          initialScrollProgress: 0.4,
+          onScrollProgressChange: onProgress,
+          scrollRestoreKey: 0,
+        };
+        const { rerender } = render(<ReaderView {...horizontalBaseProps} />);
+
+        const container = screen.getByTestId("reader-view");
+        mockElementDimensions(container, {
+          clientHeight: 500,
+          scrollHeight: 1500,
+          clientWidth: 400,
+          scrollWidth: 400,
+        });
+        act(() => {
+          while (rafCallbacks.length > 0) {
+            rafCallbacks.shift()?.(0);
+          }
+        });
+        // ユーザーが 85% 位置へスクロール
+        container.scrollTop = 850;
+        onProgress.mockClear();
+
+        // initialScrollProgress は 0.4 のまま scrollRestoreKey を 0 -> 1 へ更新
+        rerender(<ReaderView {...horizontalBaseProps} scrollRestoreKey={1} />);
+        expect(container.scrollTop).toBe(400);
+        // プログラム的復元直後の scroll イベントは onScrollProgressChange を発火させないこと
+        fireEvent.scroll(container);
+        expect(onProgress).not.toHaveBeenCalled();
+
+        // rAF 完了後のユーザー操作では通常通り進捗通知されること
+        act(() => {
+          while (rafCallbacks.length > 0) {
+            rafCallbacks.shift()?.(0);
+          }
+        });
+        container.scrollTop = 700;
+        fireEvent.scroll(container);
+        expect(onProgress).toHaveBeenCalledWith(0.7);
+
+        // 2) 横書き initialScrollProgress=0 境界でも scrollRestoreKey 更新で scrollTop が 0 へ再復元されること
+        rerender(
+          <ReaderView
+            {...horizontalBaseProps}
+            initialScrollProgress={0}
+            scrollRestoreKey={1}
+          />,
+        );
+        act(() => {
+          while (rafCallbacks.length > 0) {
+            rafCallbacks.shift()?.(0);
+          }
+        });
+        container.scrollTop = 600;
+        onProgress.mockClear();
+        rerender(
+          <ReaderView
+            {...horizontalBaseProps}
+            initialScrollProgress={0}
+            scrollRestoreKey={2}
+          />,
+        );
+        expect(container.scrollTop).toBe(0);
+        fireEvent.scroll(container);
+        expect(onProgress).not.toHaveBeenCalled();
+
+        // 3) 縦書き scroll モード: initialScrollProgress=0.4 のままユーザーが -850px へ移動後、scrollRestoreKey 増加で -400px へ再復元
+        mockElementDimensions(container, {
+          clientWidth: 500,
+          scrollWidth: 1500,
+          clientHeight: 600,
+          scrollHeight: 600,
+        });
+        const verticalBaseProps = {
+          bodyHtml: "<p>長い縦書き本文です。</p>",
+          writingMode: "vertical-rl" as const,
+          pagingMode: "scroll" as const,
+          chapterIndex: 1,
+          initialScrollProgress: 0.4,
+          onScrollProgressChange: onProgress,
+          scrollRestoreKey: 2,
+        };
+        rerender(<ReaderView {...verticalBaseProps} />);
+        act(() => {
+          while (rafCallbacks.length > 0) {
+            rafCallbacks.shift()?.(0);
+          }
+        });
+        container.scrollLeft = -850;
+        onProgress.mockClear();
+
+        rerender(<ReaderView {...verticalBaseProps} scrollRestoreKey={3} />);
+        expect(container.scrollLeft).toBe(-400);
+        fireEvent.scroll(container);
+        expect(onProgress).not.toHaveBeenCalled();
+      } finally {
+        rafSpy.mockRestore();
+        cancelRafSpy.mockRestore();
+      }
+    });
   });
 });

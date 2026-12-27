@@ -28,10 +28,14 @@ import type {
   SettingsRepository,
   ReaderPagingMode,
 } from "../../../storage/types";
-import type {
-  ActiveReaderConflictHandler,
+import {
   SyncEngine,
+  validateSyncState,
+  type ActiveReaderConflictHandler,
 } from "../../cloud-sync/services/syncEngine";
+import { useBackgroundAutoPull } from "../../cloud-sync/hooks/useBackgroundAutoPull";
+import { MockCloudSyncBridge } from "../../../bridges/cloud-sync/mockCloudSyncBridge";
+import { SqlAppSettingsRepository } from "../../../storage/repositories/appSettingsRepository";
 import type { CacheScheduler, NovelUpdatedEvent } from "../../cache/types";
 import { createCacheScheduler } from "../../cache/services/cacheScheduler";
 import { SqlQueueRepository } from "../../../storage/repositories/queueRepository";
@@ -10551,7 +10555,7 @@ describe("useReader", () => {
       }
     });
 
-    it("visibilitychange hidden 時に flushBookmark 完了後に flushDebouncedPush を実行し、novelId 切替で競合状態がリセットされること", async () => {
+    it("visibilitychange hidden 時に useReader 単独では SQLite へ flushBookmark のみ実行し二重 flushDebouncedPush せず、novelId 切替で競合状態がリセットされること (R1-15)", async () => {
       const db = await resetTestDb();
       const novelRepo = new SqlNovelRepository(db);
       const chapterRepo = new SqlChapterRepository(db);
@@ -10595,18 +10599,13 @@ describe("useReader", () => {
         new Date().toISOString(),
       );
       await novelRepo.updateBookmark(seeded2.id, 1, 0);
-      const callOrder: string[] = [];
       const mock = createSyncEngineMock();
-      mock.flushDebouncedPush.mockImplementation(async () => {
-        callOrder.push("flushDebouncedPush");
-      });
       const origUpdate = novelRepo.updateBookmark.bind(novelRepo);
-      vi.spyOn(novelRepo, "updateBookmark").mockImplementation(
-        async (...args) => {
+      const updateSpy = vi
+        .spyOn(novelRepo, "updateBookmark")
+        .mockImplementation(async (...args) => {
           await origUpdate(...args);
-          callOrder.push("updateBookmark");
-        },
-      );
+        });
 
       const { result, rerender } = renderHook(
         ({ novelId }: { novelId: string }) =>
@@ -10622,7 +10621,11 @@ describe("useReader", () => {
       );
       await waitFor(() => expect(result.current.isLoading).toBe(false));
 
-      callOrder.length = 0;
+      expect(typeof mock.getActiveHandler()?.flushPendingBookmark).toBe(
+        "function",
+      );
+
+      updateSpy.mockClear();
       await act(async () => {
         void result.current.updateScrollProgress(0.5);
       });
@@ -10638,12 +10641,14 @@ describe("useReader", () => {
         document.dispatchEvent(new Event("visibilitychange"));
       });
       await waitFor(() => {
-        expect(mock.flushDebouncedPush).toHaveBeenCalledTimes(1);
+        expect(updateSpy).toHaveBeenCalledTimes(1);
+        expect(updateSpy).toHaveBeenCalledWith(seeded1.id, 1, 0.5);
       });
       if (origVis) {
         Object.defineProperty(document, "visibilityState", origVis);
       }
-      expect(callOrder).toEqual(["updateBookmark", "flushDebouncedPush"]);
+      // useReader の hidden リスナーは flushDebouncedPush を直接多重呼び出ししないこと (R1-15)
+      expect(mock.flushDebouncedPush).not.toHaveBeenCalled();
 
       // 競合を発生させた後に novelId 切替 -> 競合状態がクリアされること
       await act(async () => {
@@ -11319,6 +11324,2297 @@ describe("useReader", () => {
         });
         expect(moveOk).toBe(true);
         expect(mock.clearPendingConflictBookmark).not.toHaveBeenCalled();
+      }
+    });
+
+    it("R1-15: useBackgroundAutoPull と useReader 同時マウント時の visibilitychange hidden で flushBookmark が先行完了し最新 SQLite 値で 1 回のみ Push され、並行 flushBookmark も単一フライト化されること", async () => {
+      const db = await resetTestDb();
+      const novelRepo = new SqlNovelRepository(db);
+      const chapterRepo = new SqlChapterRepository(db);
+      const settingsRepo = new SqlSettingsRepository(db);
+      const appSettingsRepo = new SqlAppSettingsRepository(db);
+      const bridge = new MockCloudSyncBridge();
+      await bridge.signIn();
+      const parserRegistry = createDefaultParserRegistry();
+      const httpClient = createMockHttpClient();
+
+      const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+        chapterCount: 3,
+        cachedCount: 3,
+        bookmarkChapterIndex: 1,
+        bookmarkScrollProgress: 0.1,
+      });
+      const t0 = new Date(Date.now() - 120_000).toISOString();
+      await novelRepo.updateSyncMetadata?.(seeded.id, {
+        lastReadAt: t0,
+        createdAt: t0,
+        updatedAt: t0,
+      });
+
+      const realSyncEngine = new SyncEngine({
+        bridge,
+        novelRepository: novelRepo,
+        chapterRepository: chapterRepo,
+        appSettingsRepository: appSettingsRepo,
+        parserRegistry,
+        httpClient,
+      });
+
+      const callOrder: string[] = [];
+      let notifyUpdateStarted!: () => void;
+      const updateStarted = new Promise<void>((r) => {
+        notifyUpdateStarted = r;
+      });
+      let releaseUpdate!: () => void;
+      const updateGate = new Promise<void>((r) => {
+        releaseUpdate = r;
+      });
+      let gateEnabled = false;
+
+      const origUpdate = novelRepo.updateBookmark.bind(novelRepo);
+      const updateSpy = vi
+        .spyOn(novelRepo, "updateBookmark")
+        .mockImplementation(async (id, chIdx, prog) => {
+          if (gateEnabled) {
+            callOrder.push(`updateBookmark:start:${prog}`);
+            notifyUpdateStarted();
+            await updateGate;
+            await origUpdate(id, chIdx, prog);
+            callOrder.push(`updateBookmark:end:${prog}`);
+            return;
+          }
+          await origUpdate(id, chIdx, prog);
+        });
+
+      const origPushFile = bridge.pushFile.bind(bridge);
+      const pushFileSpy = vi
+        .spyOn(bridge, "pushFile")
+        .mockImplementation(async (content: string) => {
+          callOrder.push("pushFile");
+          return origPushFile(content);
+        });
+
+      // AppContent と同じ順序（useBackgroundAutoPull 先 -> useReader 後）で同時マウント
+      const { result, unmount } = renderHook(
+        () => {
+          useBackgroundAutoPull();
+          return useReader({ novelId: seeded.id, chapterIndex: 1 });
+        },
+        {
+          wrapper: createWrapper({
+            novelRepository: novelRepo,
+            chapterRepository: chapterRepo,
+            settingsRepository: settingsRepo,
+            appSettingsRepository: appSettingsRepo,
+            cloudSyncBridge: bridge,
+            syncEngine: realSyncEngine,
+            httpClient,
+          }),
+        },
+      );
+      await waitFor(() => expect(result.current.isLoading).toBe(false));
+      // 起動時 Pull 完了を待機
+      await waitFor(() => {
+        expect(realSyncEngine.getLastPullCompletedAt()).not.toBeNull();
+      });
+
+      updateSpy.mockClear();
+      pushFileSpy.mockClear();
+      callOrder.length = 0;
+
+      // 事前の保留 Push（古い SQLite 0.1）＋ 300ms デバウンス待機中の最新スクロール（0.77）
+      void realSyncEngine.notifyChanged(10_000);
+      act(() => {
+        void result.current.updateScrollProgress(0.77);
+      });
+
+      gateEnabled = true;
+      const origVis = Object.getOwnPropertyDescriptor(
+        document,
+        "visibilityState",
+      );
+      try {
+        Object.defineProperty(document, "visibilityState", {
+          value: "hidden",
+          configurable: true,
+        });
+        act(() => {
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+        await updateStarted;
+        // ゲート待機中に pushFile が先行実行されていないこと、および追加の flushBookmark も同一フライトに合流すること
+        expect(pushFileSpy).not.toHaveBeenCalled();
+        const extraFlushP = result.current.flushBookmark();
+        releaseUpdate();
+        await act(async () => {
+          await extraFlushP;
+        });
+
+        await waitFor(() => {
+          expect(pushFileSpy).toHaveBeenCalledTimes(1);
+        });
+        expect(updateSpy).toHaveBeenCalledTimes(1);
+        expect(callOrder).toEqual([
+          "updateBookmark:start:0.77",
+          "updateBookmark:end:0.77",
+          "pushFile",
+        ]);
+        const pushed = validateSyncState((await bridge.pullFile())!);
+        expect(pushed.novels[seeded.id].bookmarkScrollProgress).toBe(0.77);
+      } finally {
+        if (origVis) {
+          Object.defineProperty(document, "visibilityState", origVis);
+        }
+        unmount();
+      }
+    });
+
+    it("R1-03: 初期ロード確定前（getReaderSettings/getNovelById 待機中）の evaluateRemoteBookmark はバッファリングして conflict を返し、初期化確定後に最新候補を再評価（偽陽性抑止・scroll競合・paged保留・非競合サイレント適用・novelId切替リセット）すること", async () => {
+      // 1) 同値 T1 候補の偽陽性抑止（初期ロード完了前に T1 が着信してもダイアログを開かず clearPendingConflictBookmark のみ呼ぶ）
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 3,
+          cachedCount: 3,
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: 0.5,
+        });
+        const t0 = new Date(Date.now() - 120_000).toISOString();
+        const t1 = new Date(Date.now() - 60_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+
+        let isSettingsCalled = false;
+        let releaseSettings!: () => void;
+        const settingsGate = new Promise<void>((r) => {
+          releaseSettings = r;
+        });
+        const origGetSettings =
+          settingsRepo.getReaderSettings.bind(settingsRepo);
+        vi.spyOn(settingsRepo, "getReaderSettings").mockImplementationOnce(
+          async () => {
+            isSettingsCalled = true;
+            await settingsGate;
+            return origGetSettings();
+          },
+        );
+        const updateBookmarkSpy = vi.spyOn(novelRepo, "updateBookmark");
+        const mock = createSyncEngineMock();
+
+        const { result, unmount } = renderHook(
+          () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
+          {
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              syncEngine: mock.syncEngine,
+            }),
+          },
+        );
+
+        await waitFor(() => expect(isSettingsCalled).toBe(true));
+        // 初期化確定前に null / 不正日時 / 同値 T1 / 古い T0 が着信しても即座に "apply" を返し pendingConflictBookmarks を汚染しないこと
+        act(() => {
+          expect(
+            mock.getActiveHandler()?.evaluateRemoteBookmark({
+              novelId: seeded.id,
+              remoteChapterIndex: 1,
+              remoteScrollProgress: 0.9,
+              remoteLastReadAt: null,
+              remoteTotalChapters: 3,
+              localChapterIndex: 1,
+              localScrollProgress: 0.5,
+              localLastReadAt: t1,
+            }),
+          ).toBe("apply");
+          expect(
+            mock.getActiveHandler()?.evaluateRemoteBookmark({
+              novelId: seeded.id,
+              remoteChapterIndex: 1,
+              remoteScrollProgress: 0.8,
+              remoteLastReadAt: "invalid-date",
+              remoteTotalChapters: 3,
+              localChapterIndex: 1,
+              localScrollProgress: 0.5,
+              localLastReadAt: t1,
+            }),
+          ).toBe("apply");
+          expect(
+            mock.getActiveHandler()?.evaluateRemoteBookmark({
+              novelId: seeded.id,
+              remoteChapterIndex: 1,
+              remoteScrollProgress: 0.5,
+              remoteLastReadAt: t1,
+              remoteTotalChapters: 3,
+              localChapterIndex: 1,
+              localScrollProgress: 0.5,
+              localLastReadAt: t1,
+            }),
+          ).toBe("apply");
+          expect(
+            mock.getActiveHandler()?.evaluateRemoteBookmark({
+              novelId: seeded.id,
+              remoteChapterIndex: 3,
+              remoteScrollProgress: 0.9,
+              remoteLastReadAt: t0,
+              remoteTotalChapters: 3,
+              localChapterIndex: 1,
+              localScrollProgress: 0.5,
+              localLastReadAt: t1,
+            }),
+          ).toBe("apply");
+          // 一方 localLastReadAt が null の候補は一時バッファ保護し、初期化確定後に DB の T1 と同値判明すればダイアログを開かず解除のみ行うこと
+          expect(
+            mock.getActiveHandler()?.evaluateRemoteBookmark({
+              novelId: seeded.id,
+              remoteChapterIndex: 1,
+              remoteScrollProgress: 0.5,
+              remoteLastReadAt: t1,
+              remoteTotalChapters: 3,
+              localChapterIndex: 1,
+              localScrollProgress: 0.5,
+              localLastReadAt: null,
+            }),
+          ).toBe("conflict");
+        });
+        expect(result.current.bookmarkConflict).toBeNull();
+
+        releaseSettings();
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+        expect(result.current.bookmarkConflict).toBeNull();
+        expect(mock.clearPendingConflictBookmark).toHaveBeenCalledWith(
+          seeded.id,
+        );
+        expect(updateBookmarkSpy).not.toHaveBeenCalled();
+        unmount();
+      }
+
+      // 2) 初期設定が scroll モードのとき、設定確定前に着信した複数候補のうち最新 T3 (>=20%差) が scroll 基準で即競合ダイアログを開くこと
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        await settingsRepo.updateReaderSettings({
+          writingMode: "horizontal-tb",
+          pagingMode: "scroll",
+        });
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 3,
+          cachedCount: 3,
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: 0.1,
+        });
+        const t1 = new Date(Date.now() - 120_000).toISOString();
+        const t2 = new Date(Date.now() - 60_000).toISOString();
+        const t3 = new Date(Date.now() - 30_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+
+        let isSettingsCalled = false;
+        let releaseSettings!: () => void;
+        const settingsGate = new Promise<void>((r) => {
+          releaseSettings = r;
+        });
+        const origGetSettings =
+          settingsRepo.getReaderSettings.bind(settingsRepo);
+        vi.spyOn(settingsRepo, "getReaderSettings").mockImplementationOnce(
+          async () => {
+            isSettingsCalled = true;
+            await settingsGate;
+            return origGetSettings();
+          },
+        );
+        const mock = createSyncEngineMock();
+
+        const { result, unmount } = renderHook(
+          () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
+          {
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              syncEngine: mock.syncEngine,
+            }),
+          },
+        );
+
+        await waitFor(() => expect(isSettingsCalled).toBe(true));
+        act(() => {
+          expect(
+            mock.getActiveHandler()?.evaluateRemoteBookmark({
+              novelId: seeded.id,
+              remoteChapterIndex: 1,
+              remoteScrollProgress: 0.25,
+              remoteLastReadAt: t2,
+              remoteTotalChapters: 3,
+              localChapterIndex: 1,
+              localScrollProgress: 0.1,
+              localLastReadAt: t1,
+            }),
+          ).toBe("conflict");
+          expect(
+            mock.getActiveHandler()?.evaluateRemoteBookmark({
+              novelId: seeded.id,
+              remoteChapterIndex: 1,
+              remoteScrollProgress: 0.6,
+              remoteLastReadAt: t3,
+              remoteTotalChapters: 3,
+              localChapterIndex: 1,
+              localScrollProgress: 0.1,
+              localLastReadAt: t1,
+            }),
+          ).toBe("conflict");
+        });
+        expect(result.current.bookmarkConflict).toBeNull();
+
+        releaseSettings();
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+        expect(result.current.bookmarkConflict).toEqual(
+          expect.objectContaining({
+            currentChapterIndex: 1,
+            remoteChapterIndex: 1,
+            currentScrollProgress: 0.1,
+            remoteScrollProgress: 0.6,
+            effectivePagingMode: "scroll",
+            remoteLastReadAt: t3,
+          }),
+        );
+        unmount();
+      }
+
+      // 3) 初期ロード前バッファの非競合新着候補（差 15% < 20%）は DB 書込完了後に clearPendingConflictBookmark を呼んでサイレント適用されること
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 3,
+          cachedCount: 3,
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: 0.1,
+        });
+        const t1 = new Date(Date.now() - 120_000).toISOString();
+        const t2 = new Date(Date.now() - 30_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+
+        let isSettingsCalled = false;
+        let releaseSettings!: () => void;
+        const settingsGate = new Promise<void>((r) => {
+          releaseSettings = r;
+        });
+        const origGetSettings =
+          settingsRepo.getReaderSettings.bind(settingsRepo);
+        vi.spyOn(settingsRepo, "getReaderSettings").mockImplementationOnce(
+          async () => {
+            isSettingsCalled = true;
+            await settingsGate;
+            return origGetSettings();
+          },
+        );
+
+        const callOrder: string[] = [];
+        const origUpdate = novelRepo.updateBookmark.bind(novelRepo);
+        vi.spyOn(novelRepo, "updateBookmark").mockImplementation(
+          async (...args) => {
+            await origUpdate(...args);
+            callOrder.push("updateBookmark");
+          },
+        );
+        const origMeta = novelRepo.updateSyncMetadata!.bind(novelRepo);
+        vi.spyOn(novelRepo, "updateSyncMetadata").mockImplementation(
+          async (...args) => {
+            await origMeta(...args);
+            callOrder.push("updateSyncMetadata");
+          },
+        );
+        const mock = createSyncEngineMock();
+        mock.clearPendingConflictBookmark.mockImplementation(() => {
+          callOrder.push("clearPendingConflictBookmark");
+        });
+
+        const { result, unmount } = renderHook(
+          () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
+          {
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              syncEngine: mock.syncEngine,
+            }),
+          },
+        );
+
+        await waitFor(() => expect(isSettingsCalled).toBe(true));
+        act(() => {
+          expect(
+            mock.getActiveHandler()?.evaluateRemoteBookmark({
+              novelId: seeded.id,
+              remoteChapterIndex: 1,
+              remoteScrollProgress: 0.25,
+              remoteLastReadAt: t2,
+              remoteTotalChapters: 3,
+              localChapterIndex: 1,
+              localScrollProgress: 0.1,
+              localLastReadAt: t1,
+            }),
+          ).toBe("conflict");
+        });
+
+        releaseSettings();
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+        expect(result.current.bookmarkConflict).toBeNull();
+        expect(result.current.scrollProgress).toBe(0.25);
+        expect(result.current.initialScrollProgress).toBe(0.25);
+        expect(result.current.novel?.lastReadAt).toBe(t2);
+        expect(callOrder).toEqual([
+          "updateBookmark",
+          "updateSyncMetadata",
+          "clearPendingConflictBookmark",
+        ]);
+        unmount();
+      }
+
+      // 4) 初期設定が paged モードのとき、設定確定前に着信した同一話 >=20% 候補は pendingSameChapterConflictRef へ保留され setTotalPages 後に再評価されること
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 3,
+          cachedCount: 3,
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: 0.1,
+        });
+        const t1 = new Date(Date.now() - 120_000).toISOString();
+        const t2 = new Date(Date.now() - 30_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+
+        let isSettingsCalled = false;
+        let releaseSettings!: () => void;
+        const settingsGate = new Promise<void>((r) => {
+          releaseSettings = r;
+        });
+        const origGetSettings =
+          settingsRepo.getReaderSettings.bind(settingsRepo);
+        vi.spyOn(settingsRepo, "getReaderSettings").mockImplementationOnce(
+          async () => {
+            isSettingsCalled = true;
+            await settingsGate;
+            return origGetSettings();
+          },
+        );
+        const mock = createSyncEngineMock();
+
+        const { result, unmount } = renderHook(
+          () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
+          {
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              syncEngine: mock.syncEngine,
+            }),
+          },
+        );
+
+        await waitFor(() => expect(isSettingsCalled).toBe(true));
+        act(() => {
+          expect(
+            mock.getActiveHandler()?.evaluateRemoteBookmark({
+              novelId: seeded.id,
+              remoteChapterIndex: 1,
+              remoteScrollProgress: 0.6,
+              remoteLastReadAt: t2,
+              remoteTotalChapters: 3,
+              localChapterIndex: 1,
+              localScrollProgress: 0.1,
+              localLastReadAt: t1,
+            }),
+          ).toBe("conflict");
+        });
+
+        releaseSettings();
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+        // paged 未計測なのでダイアログ未表示で保留
+        expect(result.current.bookmarkConflict).toBeNull();
+        act(() => {
+          result.current.setTotalPages(11);
+        });
+        expect(result.current.bookmarkConflict).toEqual(
+          expect.objectContaining({
+            currentChapterIndex: 1,
+            remoteChapterIndex: 1,
+            effectivePagingMode: "paged",
+            currentPage: 2,
+            remotePage: 7,
+          }),
+        );
+        unmount();
+      }
+    });
+
+    it("R1-06: pendingSameChapterConflictRef の scroll 切替/確定時再評価・goToChapter クリア・setTotalPages 不一致フォールスルー・非競合サイレント適用の DB 書込後 clearPendingConflictBookmark 順序を検証すること", async () => {
+      // 1) toggleWritingMode / changePagingMode で実効 scroll へ切替時に pendingSameChapterConflictRef が即再評価され競合ダイアログが開くこと
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 3,
+          cachedCount: 3,
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: 0.1,
+        });
+        const t1 = new Date(Date.now() - 120_000).toISOString();
+        const t2 = new Date(Date.now() - 30_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+        const mock = createSyncEngineMock();
+
+        const { result, unmount } = renderHook(
+          () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
+          {
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              syncEngine: mock.syncEngine,
+            }),
+          },
+        );
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+        act(() => {
+          expect(
+            mock.getActiveHandler()?.evaluateRemoteBookmark({
+              novelId: seeded.id,
+              remoteChapterIndex: 1,
+              remoteScrollProgress: 0.6,
+              remoteLastReadAt: t2,
+              remoteTotalChapters: 3,
+              localChapterIndex: 1,
+              localScrollProgress: 0.1,
+              localLastReadAt: t1,
+            }),
+          ).toBe("conflict");
+        });
+        expect(result.current.bookmarkConflict).toBeNull();
+
+        // toggleWritingMode (vertical-rl -> horizontal-tb => scroll) で即再評価しダイアログ表示
+        await act(async () => {
+          await result.current.toggleWritingMode();
+        });
+        expect(result.current.bookmarkConflict).toEqual(
+          expect.objectContaining({
+            currentChapterIndex: 1,
+            remoteChapterIndex: 1,
+            effectivePagingMode: "scroll",
+            remoteScrollProgress: 0.6,
+          }),
+        );
+        unmount();
+      }
+
+      // 1b) changePagingMode("scroll") で実効 scroll へ切替時も pendingSameChapterConflictRef が即再評価され競合ダイアログが開くこと
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 3,
+          cachedCount: 3,
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: 0.1,
+        });
+        const t1 = new Date(Date.now() - 120_000).toISOString();
+        const t2 = new Date(Date.now() - 30_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+        const mock = createSyncEngineMock();
+
+        const { result, unmount } = renderHook(
+          () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
+          {
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              syncEngine: mock.syncEngine,
+            }),
+          },
+        );
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+        act(() => {
+          expect(
+            mock.getActiveHandler()?.evaluateRemoteBookmark({
+              novelId: seeded.id,
+              remoteChapterIndex: 1,
+              remoteScrollProgress: 0.8,
+              remoteLastReadAt: t2,
+              remoteTotalChapters: 3,
+              localChapterIndex: 1,
+              localScrollProgress: 0.1,
+              localLastReadAt: t1,
+            }),
+          ).toBe("conflict");
+        });
+        expect(result.current.bookmarkConflict).toBeNull();
+
+        await act(async () => {
+          await result.current.changePagingMode("scroll");
+        });
+        expect(result.current.bookmarkConflict).toEqual(
+          expect.objectContaining({
+            currentChapterIndex: 1,
+            remoteChapterIndex: 1,
+            effectivePagingMode: "scroll",
+            remoteScrollProgress: 0.8,
+          }),
+        );
+        unmount();
+      }
+
+      // 2) goToChapter 実行時に pendingSameChapterConflictRef がクリアされ clearPendingConflictBookmark が呼ばれ、遷移先での自動保存が停止しないこと
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 3,
+          cachedCount: 3,
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: 0.1,
+        });
+        const t1 = new Date(Date.now() - 120_000).toISOString();
+        const t2 = new Date(Date.now() - 30_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+        const mock = createSyncEngineMock();
+
+        const { result, unmount } = renderHook(
+          () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
+          {
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              syncEngine: mock.syncEngine,
+            }),
+          },
+        );
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+        act(() => {
+          expect(
+            mock.getActiveHandler()?.evaluateRemoteBookmark({
+              novelId: seeded.id,
+              remoteChapterIndex: 1,
+              remoteScrollProgress: 0.6,
+              remoteLastReadAt: t2,
+              remoteTotalChapters: 3,
+              localChapterIndex: 1,
+              localScrollProgress: 0.1,
+              localLastReadAt: t1,
+            }),
+          ).toBe("conflict");
+        });
+
+        mock.clearPendingConflictBookmark.mockClear();
+        await act(async () => {
+          expect(await result.current.goToChapter(2)).toBe(true);
+        });
+        expect(mock.clearPendingConflictBookmark).toHaveBeenCalledWith(
+          seeded.id,
+        );
+
+        // 第2話での進捗更新と flushBookmark が正常に DB 保存されること（永久停止していないこと）
+        const updateSpy = vi.spyOn(novelRepo, "updateBookmark");
+        act(() => {
+          void result.current.updateScrollProgress(0.45);
+        });
+        await act(async () => {
+          await result.current.flushBookmark();
+        });
+        expect(updateSpy).toHaveBeenCalledWith(seeded.id, 2, 0.45);
+        unmount();
+      }
+
+      // 3) setTotalPages で pendingSameChapterConflictRef が章不一致/作品不一致のとき clearPendingConflictBookmark を呼び、return せず単一画面 1.0 自動保存へフォールスルーすること
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 3,
+          cachedCount: 3,
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: 0,
+        });
+        const t1 = new Date(Date.now() - 120_000).toISOString();
+        const t2 = new Date(Date.now() - 30_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+        const mock = createSyncEngineMock();
+
+        const { result, rerender, unmount } = renderHook(
+          ({ chIdx }: { chIdx: number }) =>
+            useReader({ novelId: seeded.id, chapterIndex: chIdx }),
+          {
+            initialProps: { chIdx: 1 },
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              syncEngine: mock.syncEngine,
+            }),
+          },
+        );
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+        act(() => {
+          expect(
+            mock.getActiveHandler()?.evaluateRemoteBookmark({
+              novelId: seeded.id,
+              remoteChapterIndex: 1,
+              remoteScrollProgress: 0.6,
+              remoteLastReadAt: t2,
+              remoteTotalChapters: 3,
+              localChapterIndex: 1,
+              localScrollProgress: 0,
+              localLastReadAt: t1,
+            }),
+          ).toBe("conflict");
+        });
+
+        // props 経由で第2話へ切替（goToChapter を経由しない章不一致）
+        rerender({ chIdx: 2 });
+        await waitFor(() => {
+          expect(result.current.chapterIndex).toBe(2);
+          expect(result.current.isLoading).toBe(false);
+        });
+
+        mock.clearPendingConflictBookmark.mockClear();
+        const updateSpy = vi.spyOn(novelRepo, "updateBookmark");
+        act(() => {
+          result.current.setTotalPages(1);
+        });
+        expect(mock.clearPendingConflictBookmark).toHaveBeenCalledWith(
+          seeded.id,
+        );
+        // 単一画面自動保存（1.0）へフォールスルーしていること
+        expect(result.current.scrollProgress).toBe(1.0);
+        await act(async () => {
+          await result.current.flushBookmark();
+        });
+        expect(updateSpy).toHaveBeenCalledWith(seeded.id, 2, 1.0);
+        unmount();
+      }
+
+      // 4) setTotalPages の非競合サイレント自動反映では updateBookmark -> updateSyncMetadata 完了後に clearPendingConflictBookmark が呼ばれること (#3 補強)
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 3,
+          cachedCount: 3,
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: 0,
+        });
+        const t1 = new Date(Date.now() - 120_000).toISOString();
+        const t2 = new Date(Date.now() - 30_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+
+        const callOrder: string[] = [];
+        let releaseUpdate!: () => void;
+        const updateGate = new Promise<void>((r) => {
+          releaseUpdate = r;
+        });
+        let notifyUpdateEntered!: () => void;
+        const updateEntered = new Promise<void>((r) => {
+          notifyUpdateEntered = r;
+        });
+        let gateOn = false;
+        const origUpdate = novelRepo.updateBookmark.bind(novelRepo);
+        vi.spyOn(novelRepo, "updateBookmark").mockImplementation(
+          async (...args) => {
+            if (gateOn) {
+              notifyUpdateEntered();
+              await updateGate;
+            }
+            await origUpdate(...args);
+            callOrder.push("updateBookmark");
+          },
+        );
+        const origMeta = novelRepo.updateSyncMetadata!.bind(novelRepo);
+        vi.spyOn(novelRepo, "updateSyncMetadata").mockImplementation(
+          async (...args) => {
+            await origMeta(...args);
+            callOrder.push("updateSyncMetadata");
+          },
+        );
+        const mock = createSyncEngineMock();
+        mock.clearPendingConflictBookmark.mockImplementation(() => {
+          callOrder.push("clearPendingConflictBookmark");
+        });
+
+        const { result, unmount } = renderHook(
+          () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
+          {
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              syncEngine: mock.syncEngine,
+            }),
+          },
+        );
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+        callOrder.length = 0;
+
+        act(() => {
+          expect(
+            mock.getActiveHandler()?.evaluateRemoteBookmark({
+              novelId: seeded.id,
+              remoteChapterIndex: 1,
+              remoteScrollProgress: 0.5,
+              remoteLastReadAt: t2,
+              remoteTotalChapters: 3,
+              localChapterIndex: 1,
+              localScrollProgress: 0,
+              localLastReadAt: t1,
+            }),
+          ).toBe("conflict");
+        });
+
+        gateOn = true;
+        act(() => {
+          result.current.setTotalPages(1);
+        });
+        await updateEntered;
+        // DB 書込完了前は clearPendingConflictBookmark がまだ呼ばれていないこと
+        expect(mock.clearPendingConflictBookmark).not.toHaveBeenCalled();
+
+        releaseUpdate();
+        await waitFor(() => {
+          expect(callOrder).toEqual([
+            "updateBookmark",
+            "updateSyncMetadata",
+            "clearPendingConflictBookmark",
+          ]);
+        });
+        unmount();
+      }
+    });
+
+    it("R1-13: resolveBookmarkConflict('keep') は updateBookmark -> clearPendingConflictBookmark -> notifyChanged の順序で実行し、getNovelById 待機中アンマウントでも順序維持・updateBookmark 失敗時は解除/通知しないこと", async () => {
+      // 1) 通常成功: updateBookmark -> clearPendingConflictBookmark -> notifyChanged
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 3,
+          cachedCount: 3,
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: 0.2,
+        });
+        const t1 = new Date(Date.now() - 120_000).toISOString();
+        const t2 = new Date(Date.now() - 30_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+
+        const callOrder: string[] = [];
+        const origUpdate = novelRepo.updateBookmark.bind(novelRepo);
+        vi.spyOn(novelRepo, "updateBookmark").mockImplementation(
+          async (...args) => {
+            await origUpdate(...args);
+            callOrder.push("updateBookmark");
+          },
+        );
+        const mock = createSyncEngineMock();
+        mock.clearPendingConflictBookmark.mockImplementation(() => {
+          callOrder.push("clearPendingConflictBookmark");
+        });
+        mock.notifyChanged.mockImplementation(async () => {
+          callOrder.push("notifyChanged");
+        });
+
+        const { result, unmount } = renderHook(
+          () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
+          {
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              syncEngine: mock.syncEngine,
+            }),
+          },
+        );
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+        callOrder.length = 0;
+
+        act(() => {
+          mock.getActiveHandler()?.evaluateRemoteBookmark({
+            novelId: seeded.id,
+            remoteChapterIndex: 3,
+            remoteScrollProgress: 0.8,
+            remoteLastReadAt: t2,
+            remoteTotalChapters: 3,
+            localChapterIndex: 1,
+            localScrollProgress: 0.2,
+            localLastReadAt: t1,
+          });
+        });
+
+        await act(async () => {
+          expect(await result.current.resolveBookmarkConflict("keep")).toBe(
+            true,
+          );
+        });
+        expect(callOrder).toEqual([
+          "updateBookmark",
+          "clearPendingConflictBookmark",
+          "notifyChanged",
+        ]);
+        unmount();
+      }
+
+      // 2) getNovelById 待機中にアンマウントされても clearPendingConflictBookmark -> notifyChanged が完了すること
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 3,
+          cachedCount: 3,
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: 0.2,
+        });
+        const t1 = new Date(Date.now() - 120_000).toISOString();
+        const t2 = new Date(Date.now() - 30_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+
+        const callOrder: string[] = [];
+        const origUpdate = novelRepo.updateBookmark.bind(novelRepo);
+        vi.spyOn(novelRepo, "updateBookmark").mockImplementation(
+          async (...args) => {
+            await origUpdate(...args);
+            callOrder.push("updateBookmark");
+          },
+        );
+        const mock = createSyncEngineMock();
+        mock.clearPendingConflictBookmark.mockImplementation(() => {
+          callOrder.push("clearPendingConflictBookmark");
+        });
+        mock.notifyChanged.mockImplementation(async () => {
+          callOrder.push("notifyChanged");
+        });
+
+        const { result, unmount } = renderHook(
+          () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
+          {
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              syncEngine: mock.syncEngine,
+            }),
+          },
+        );
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+        callOrder.length = 0;
+
+        act(() => {
+          mock.getActiveHandler()?.evaluateRemoteBookmark({
+            novelId: seeded.id,
+            remoteChapterIndex: 3,
+            remoteScrollProgress: 0.8,
+            remoteLastReadAt: t2,
+            remoteTotalChapters: 3,
+            localChapterIndex: 1,
+            localScrollProgress: 0.2,
+            localLastReadAt: t1,
+          });
+        });
+
+        const origGet = novelRepo.getNovelById.bind(novelRepo);
+        vi.spyOn(novelRepo, "getNovelById").mockImplementationOnce(
+          async (id) => {
+            unmount();
+            return origGet(id);
+          },
+        );
+        let keepOk = true;
+        await act(async () => {
+          keepOk = await result.current.resolveBookmarkConflict("keep");
+        });
+        expect(keepOk).toBe(false);
+        expect(callOrder).toEqual([
+          "updateBookmark",
+          "clearPendingConflictBookmark",
+          "notifyChanged",
+        ]);
+      }
+
+      // 3) updateBookmark 失敗時は clearPendingConflictBookmark / notifyChanged を呼ばず競合ダイアログを維持すること
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 3,
+          cachedCount: 3,
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: 0.2,
+        });
+        const t1 = new Date(Date.now() - 120_000).toISOString();
+        const t2 = new Date(Date.now() - 30_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+        const mock = createSyncEngineMock();
+
+        const { result, unmount } = renderHook(
+          () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
+          {
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              syncEngine: mock.syncEngine,
+            }),
+          },
+        );
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+        act(() => {
+          mock.getActiveHandler()?.evaluateRemoteBookmark({
+            novelId: seeded.id,
+            remoteChapterIndex: 3,
+            remoteScrollProgress: 0.8,
+            remoteLastReadAt: t2,
+            remoteTotalChapters: 3,
+            localChapterIndex: 1,
+            localScrollProgress: 0.2,
+            localLastReadAt: t1,
+          });
+        });
+
+        mock.clearPendingConflictBookmark.mockClear();
+        mock.notifyChanged.mockClear();
+        vi.spyOn(novelRepo, "updateBookmark").mockRejectedValueOnce(
+          new Error("keep db failed"),
+        );
+
+        await act(async () => {
+          expect(await result.current.resolveBookmarkConflict("keep")).toBe(
+            false,
+          );
+        });
+        expect(mock.clearPendingConflictBookmark).not.toHaveBeenCalled();
+        expect(mock.notifyChanged).not.toHaveBeenCalled();
+        expect(result.current.bookmarkConflict).not.toBeNull();
+        unmount();
+      }
+    });
+
+    it("R1-17: 異話 move の範囲外目次補完で cacheScheduler 注入時は refreshNovelIndex を優先し、成功・null 中断・例外・アンマウント・未注入フォールバックを正しく処理すること", async () => {
+      // 1) cacheScheduler 注入時: refreshNovelIndex 成功 -> 第3話へ移動し進捗復元
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const queueRepo = new SqlQueueRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 2,
+          cachedCount: 2,
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: 0,
+        });
+        const t1 = new Date(Date.now() - 120_000).toISOString();
+        const t2 = new Date(Date.now() - 30_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+
+        const httpClient = createMockHttpClient();
+        vi.spyOn(httpClient, "getHtml").mockImplementation(async (options) => {
+          if (options.url.includes("/episodes/")) {
+            return {
+              status: 200,
+              url: options.url,
+              headers: {},
+              html: episodeContentHtml,
+            };
+          }
+          return {
+            status: 200,
+            url: options.url,
+            headers: {},
+            html: workIndexHtml,
+          };
+        });
+        const scheduler = createCacheScheduler({
+          novelRepository: novelRepo,
+          chapterRepository: chapterRepo,
+          queueRepository: queueRepo,
+          httpClient,
+          parserRegistry: createDefaultParserRegistry(),
+        });
+        const refreshSpy = vi.spyOn(scheduler, "refreshNovelIndex");
+        const mock = createSyncEngineMock();
+
+        const { result, unmount } = renderHook(
+          () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
+          {
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              httpClient,
+              cacheScheduler: scheduler,
+              syncEngine: mock.syncEngine,
+            }),
+          },
+        );
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+        act(() => {
+          mock.getActiveHandler()?.evaluateRemoteBookmark({
+            novelId: seeded.id,
+            remoteChapterIndex: 3,
+            remoteScrollProgress: 0.4,
+            remoteLastReadAt: t2,
+            remoteTotalChapters: 3,
+            localChapterIndex: 1,
+            localScrollProgress: 0,
+            localLastReadAt: t1,
+          });
+        });
+
+        await act(async () => {
+          expect(await result.current.resolveBookmarkConflict("move")).toBe(
+            true,
+          );
+        });
+        expect(refreshSpy).toHaveBeenCalledTimes(1);
+        expect(refreshSpy).toHaveBeenCalledWith(seeded.id);
+        expect(result.current.bookmarkConflict).toBeNull();
+        expect(result.current.chapterIndex).toBe(3);
+        expect(result.current.scrollProgress).toBe(0.4);
+        scheduler.dispose();
+        unmount();
+      }
+
+      // 2) cacheScheduler.refreshNovelIndex が null を返却 -> 安全中断 false（ダイアログ維持・goToChapter 非実行）
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const queueRepo = new SqlQueueRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 2,
+          cachedCount: 2,
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: 0,
+        });
+        const t1 = new Date(Date.now() - 120_000).toISOString();
+        const t2 = new Date(Date.now() - 30_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+
+        const httpClient = createMockHttpClient();
+        const scheduler = createCacheScheduler({
+          novelRepository: novelRepo,
+          chapterRepository: chapterRepo,
+          queueRepository: queueRepo,
+          httpClient,
+          parserRegistry: createDefaultParserRegistry(),
+        });
+        const refreshSpy = vi
+          .spyOn(scheduler, "refreshNovelIndex")
+          .mockResolvedValueOnce(null);
+        const mock = createSyncEngineMock();
+
+        const { result, unmount } = renderHook(
+          () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
+          {
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              httpClient,
+              cacheScheduler: scheduler,
+              syncEngine: mock.syncEngine,
+            }),
+          },
+        );
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+        act(() => {
+          mock.getActiveHandler()?.evaluateRemoteBookmark({
+            novelId: seeded.id,
+            remoteChapterIndex: 3,
+            remoteScrollProgress: 0.4,
+            remoteLastReadAt: t2,
+            remoteTotalChapters: 3,
+            localChapterIndex: 1,
+            localScrollProgress: 0,
+            localLastReadAt: t1,
+          });
+        });
+
+        await act(async () => {
+          expect(await result.current.resolveBookmarkConflict("move")).toBe(
+            false,
+          );
+        });
+        expect(refreshSpy).toHaveBeenCalledWith(seeded.id);
+        expect(result.current.bookmarkConflict).not.toBeNull();
+        expect(result.current.chapterIndex).toBe(1);
+
+        // refreshNovelIndex 待機中アンマウント -> false
+        refreshSpy.mockImplementationOnce(async () => {
+          unmount();
+          return null;
+        });
+        await act(async () => {
+          expect(await result.current.resolveBookmarkConflict("move")).toBe(
+            false,
+          );
+        });
+        scheduler.dispose();
+      }
+
+      // 3) refreshNovelIndex 後の getNovelById が null / 待機中アンマウント / 例外時も安全中断すること
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const queueRepo = new SqlQueueRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 2,
+          cachedCount: 2,
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: 0,
+        });
+        const t1 = new Date(Date.now() - 120_000).toISOString();
+        const t2 = new Date(Date.now() - 30_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+
+        const httpClient = createMockHttpClient();
+        const scheduler = createCacheScheduler({
+          novelRepository: novelRepo,
+          chapterRepository: chapterRepo,
+          queueRepository: queueRepo,
+          httpClient,
+          parserRegistry: createDefaultParserRegistry(),
+        });
+        const parser = createDefaultParserRegistry().requireParser(
+          seeded.canonicalUrl,
+        );
+        const parsedIndex = parser.parseNovelIndex(
+          workIndexHtml,
+          seeded.canonicalUrl,
+        );
+        const refreshSpy = vi
+          .spyOn(scheduler, "refreshNovelIndex")
+          .mockRejectedValueOnce(new Error("scheduler refresh fail"))
+          .mockResolvedValueOnce(parsedIndex)
+          .mockResolvedValueOnce(parsedIndex);
+        const mock = createSyncEngineMock();
+
+        const { result, unmount } = renderHook(
+          () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
+          {
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              httpClient,
+              cacheScheduler: scheduler,
+              syncEngine: mock.syncEngine,
+            }),
+          },
+        );
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+        act(() => {
+          mock.getActiveHandler()?.evaluateRemoteBookmark({
+            novelId: seeded.id,
+            remoteChapterIndex: 3,
+            remoteScrollProgress: 0.4,
+            remoteLastReadAt: t2,
+            remoteTotalChapters: 3,
+            localChapterIndex: 1,
+            localScrollProgress: 0,
+            localLastReadAt: t1,
+          });
+        });
+
+        // 例外時: error 設定・false 返却
+        await act(async () => {
+          expect(await result.current.resolveBookmarkConflict("move")).toBe(
+            false,
+          );
+        });
+        expect(result.current.error).toContain("scheduler refresh fail");
+        expect(result.current.bookmarkConflict).not.toBeNull();
+
+        // refreshNovelIndex 非 null 後 getNovelById が null -> 作品未更新のまま false
+        vi.spyOn(novelRepo, "getNovelById").mockResolvedValueOnce(null);
+        await act(async () => {
+          expect(await result.current.resolveBookmarkConflict("move")).toBe(
+            false,
+          );
+        });
+        expect(result.current.bookmarkConflict).not.toBeNull();
+
+        // refreshNovelIndex 非 null 後 getNovelById 待機中にアンマウント -> false
+        const origGet = novelRepo.getNovelById.bind(novelRepo);
+        vi.spyOn(novelRepo, "getNovelById").mockImplementationOnce(
+          async (id) => {
+            unmount();
+            return origGet(id);
+          },
+        );
+        await act(async () => {
+          expect(await result.current.resolveBookmarkConflict("move")).toBe(
+            false,
+          );
+        });
+        expect(refreshSpy).toHaveBeenCalledTimes(3);
+        scheduler.dispose();
+      }
+    });
+
+    it("R1-12: scrollRestoreKey が初期値 0 から同一話 in-place move・非競合同期（subscribePullCompleted）・サイレント自動反映で同値進捗でも単調増加すること", async () => {
+      // 1) 同一話 in-place move & subscribePullCompleted 非競合同一話進捗同期（remoteScrollProgress === initialScrollProgress）
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        await settingsRepo.updateReaderSettings({
+          writingMode: "horizontal-tb",
+          pagingMode: "scroll",
+        });
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 3,
+          cachedCount: 3,
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: 0.4,
+        });
+        const t1 = new Date(Date.now() - 120_000).toISOString();
+        const t2 = new Date(Date.now() - 60_000).toISOString();
+        const t3 = new Date(Date.now() - 30_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+        const mock = createSyncEngineMock();
+
+        const { result, unmount } = renderHook(
+          () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
+          {
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              syncEngine: mock.syncEngine,
+            }),
+          },
+        );
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+        expect(result.current.initialScrollProgress).toBe(0.4);
+        expect(result.current.scrollRestoreKey).toBe(0);
+
+        // ユーザーが 0.85 へスクロールした後に remoteScrollProgress=0.4（initialScrollProgress と同値）で競合 -> move
+        act(() => {
+          void result.current.updateScrollProgress(0.85);
+        });
+        act(() => {
+          expect(
+            mock.getActiveHandler()?.evaluateRemoteBookmark({
+              novelId: seeded.id,
+              remoteChapterIndex: 1,
+              remoteScrollProgress: 0.4,
+              remoteLastReadAt: t2,
+              remoteTotalChapters: 3,
+              localChapterIndex: 1,
+              localScrollProgress: 0.85,
+              localLastReadAt: t1,
+            }),
+          ).toBe("conflict");
+        });
+        await act(async () => {
+          expect(await result.current.resolveBookmarkConflict("move")).toBe(
+            true,
+          );
+        });
+        expect(result.current.initialScrollProgress).toBe(0.4);
+        expect(result.current.scrollRestoreKey).toBe(1);
+
+        // 続けて非競合の同一話進捗同期（同値 0.4, 新しい lastReadAt=t3）で scrollRestoreKey が 2 へ増加
+        await novelRepo.updateBookmark(seeded.id, 1, 0.4);
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t3 });
+        await act(async () => {
+          mock.getPullListener()?.({ pulled: true, mergedNovels: 1 });
+        });
+        await waitFor(() => expect(result.current.novel?.lastReadAt).toBe(t3));
+        expect(result.current.initialScrollProgress).toBe(0.4);
+        expect(result.current.scrollRestoreKey).toBe(2);
+        unmount();
+      }
+
+      // 2) 非競合サイレント自動反映（setTotalPages 時のページ差 < 2）でも scrollRestoreKey が増加すること
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 3,
+          cachedCount: 3,
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: 0.1,
+        });
+        const t1 = new Date(Date.now() - 120_000).toISOString();
+        const t2 = new Date(Date.now() - 30_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+        const mock = createSyncEngineMock();
+
+        const { result, unmount } = renderHook(
+          () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
+          {
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              syncEngine: mock.syncEngine,
+            }),
+          },
+        );
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+        expect(result.current.scrollRestoreKey).toBe(0);
+
+        act(() => {
+          expect(
+            mock.getActiveHandler()?.evaluateRemoteBookmark({
+              novelId: seeded.id,
+              remoteChapterIndex: 1,
+              remoteScrollProgress: 0.35,
+              remoteLastReadAt: t2,
+              remoteTotalChapters: 3,
+              localChapterIndex: 1,
+              localScrollProgress: 0.1,
+              localLastReadAt: t1,
+            }),
+          ).toBe("conflict");
+        });
+
+        await act(async () => {
+          result.current.setTotalPages(2);
+        });
+        await waitFor(() => expect(result.current.novel?.lastReadAt).toBe(t2));
+        expect(result.current.initialScrollProgress).toBe(0.35);
+        expect(result.current.scrollRestoreKey).toBe(1);
+        unmount();
+      }
+    });
+
+    it("R1-03/R1-06 境界分岐補完: 初期バッファの別作品破棄・サイレント適用中アンマウント・scroll確定再評価時の章不一致破棄と20%未満サイレント反映およびアンマウント保護を網羅すること", async () => {
+      // 1) 初期ロード前バッファ候補が別 novelId の場合は clearPendingConflictBookmark(otherId) を呼んで破棄すること
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 3,
+          cachedCount: 3,
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: 0.1,
+        });
+        const t1 = new Date(Date.now() - 120_000).toISOString();
+        const t2 = new Date(Date.now() - 30_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+
+        let isSettingsCalled = false;
+        let releaseSettings!: () => void;
+        const settingsGate = new Promise<void>((r) => {
+          releaseSettings = r;
+        });
+        const origGetSettings =
+          settingsRepo.getReaderSettings.bind(settingsRepo);
+        vi.spyOn(settingsRepo, "getReaderSettings").mockImplementationOnce(
+          async () => {
+            isSettingsCalled = true;
+            await settingsGate;
+            return origGetSettings();
+          },
+        );
+        const mock = createSyncEngineMock();
+
+        const { result, unmount } = renderHook(
+          () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
+          {
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              syncEngine: mock.syncEngine,
+            }),
+          },
+        );
+
+        await waitFor(() => expect(isSettingsCalled).toBe(true));
+        act(() => {
+          expect(
+            mock.getActiveHandler()?.evaluateRemoteBookmark({
+              novelId: "other-novel-id",
+              remoteChapterIndex: 2,
+              remoteScrollProgress: 0.7,
+              remoteLastReadAt: t2,
+              remoteTotalChapters: 3,
+              localChapterIndex: 1,
+              localScrollProgress: 0.1,
+              localLastReadAt: t1,
+            }),
+          ).toBe("conflict");
+        });
+
+        releaseSettings();
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+        expect(mock.clearPendingConflictBookmark).toHaveBeenCalledWith(
+          "other-novel-id",
+        );
+        expect(result.current.bookmarkConflict).toBeNull();
+        unmount();
+      }
+
+      // 2) 初期ロード前バッファの非競合サイレント適用中にアンマウントされた場合は安全に中断すること
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 3,
+          cachedCount: 3,
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: 0.1,
+        });
+        const t1 = new Date(Date.now() - 120_000).toISOString();
+        const t2 = new Date(Date.now() - 30_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+
+        let isSettingsCalled = false;
+        let releaseSettings!: () => void;
+        const settingsGate = new Promise<void>((r) => {
+          releaseSettings = r;
+        });
+        const origGetSettings =
+          settingsRepo.getReaderSettings.bind(settingsRepo);
+        vi.spyOn(settingsRepo, "getReaderSettings").mockImplementationOnce(
+          async () => {
+            isSettingsCalled = true;
+            await settingsGate;
+            return origGetSettings();
+          },
+        );
+
+        const mock = createSyncEngineMock();
+
+        const { unmount } = renderHook(
+          () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
+          {
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              syncEngine: mock.syncEngine,
+            }),
+          },
+        );
+
+        let isUpdateCalled = false;
+        const origUpdate = novelRepo.updateBookmark.bind(novelRepo);
+        vi.spyOn(novelRepo, "updateBookmark").mockImplementationOnce(
+          async (...args) => {
+            isUpdateCalled = true;
+            unmount();
+            await origUpdate(...args);
+          },
+        );
+
+        await waitFor(() => expect(isSettingsCalled).toBe(true));
+        act(() => {
+          mock.getActiveHandler()?.evaluateRemoteBookmark({
+            novelId: seeded.id,
+            remoteChapterIndex: 1,
+            remoteScrollProgress: 0.25,
+            remoteLastReadAt: t2,
+            remoteTotalChapters: 3,
+            localChapterIndex: 1,
+            localScrollProgress: 0.1,
+            localLastReadAt: t1,
+          });
+        });
+
+        releaseSettings();
+        await waitFor(() => expect(isUpdateCalled).toBe(true));
+      }
+
+      // 3) pendingSameChapterConflictRef 保持中に別話 chapterIndex かつ scroll 設定で再ロードされた場合、章不一致で破棄しつつ clearPendingConflictBookmark を呼ぶこと
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 3,
+          cachedCount: 3,
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: 0.1,
+        });
+        const t1 = new Date(Date.now() - 120_000).toISOString();
+        const t2 = new Date(Date.now() - 30_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+        const mock = createSyncEngineMock();
+
+        const { result, rerender, unmount } = renderHook(
+          ({ ch }: { ch?: number }) =>
+            useReader({ novelId: seeded.id, chapterIndex: ch }),
+          {
+            initialProps: { ch: undefined as number | undefined },
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              syncEngine: mock.syncEngine,
+            }),
+          },
+        );
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+        act(() => {
+          expect(
+            mock.getActiveHandler()?.evaluateRemoteBookmark({
+              novelId: seeded.id,
+              remoteChapterIndex: 1,
+              remoteScrollProgress: 0.6,
+              remoteLastReadAt: t2,
+              remoteTotalChapters: 3,
+              localChapterIndex: 1,
+              localScrollProgress: 0.1,
+              localLastReadAt: t1,
+            }),
+          ).toBe("conflict");
+        });
+
+        await settingsRepo.updateReaderSettings({
+          writingMode: "horizontal-tb",
+          pagingMode: "scroll",
+        });
+        rerender({ ch: 2 });
+        await waitFor(() => expect(result.current.chapterIndex).toBe(2));
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+        expect(mock.clearPendingConflictBookmark).toHaveBeenCalledWith(
+          seeded.id,
+        );
+        expect(result.current.bookmarkConflict).toBeNull();
+        unmount();
+      }
+
+      // 4) pendingSameChapterConflictRef 保持中に実効 scroll で同一話再ロードし差分 < 20% となった場合、サイレント適用＋DB 書込後解除が完遂すること
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 3,
+          cachedCount: 3,
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: 0.1,
+        });
+        const t1 = new Date(Date.now() - 120_000).toISOString();
+        const t2 = new Date(Date.now() - 30_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+        const mock = createSyncEngineMock();
+
+        const { result, rerender, unmount } = renderHook(
+          ({ ch }: { ch?: number }) =>
+            useReader({ novelId: seeded.id, chapterIndex: ch }),
+          {
+            initialProps: { ch: undefined as number | undefined },
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              syncEngine: mock.syncEngine,
+            }),
+          },
+        );
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+        act(() => {
+          expect(
+            mock.getActiveHandler()?.evaluateRemoteBookmark({
+              novelId: seeded.id,
+              remoteChapterIndex: 1,
+              remoteScrollProgress: 0.35,
+              remoteLastReadAt: t2,
+              remoteTotalChapters: 3,
+              localChapterIndex: 1,
+              localScrollProgress: 0.1,
+              localLastReadAt: t1,
+            }),
+          ).toBe("conflict");
+        });
+
+        await novelRepo.updateBookmark(seeded.id, 1, 0.25);
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+        await settingsRepo.updateReaderSettings({
+          writingMode: "horizontal-tb",
+          pagingMode: "scroll",
+        });
+
+        const callOrder: string[] = [];
+        const origUpdate = novelRepo.updateBookmark.bind(novelRepo);
+        vi.spyOn(novelRepo, "updateBookmark").mockImplementation(
+          async (...args) => {
+            await origUpdate(...args);
+            callOrder.push("updateBookmark");
+          },
+        );
+        const origMeta = novelRepo.updateSyncMetadata!.bind(novelRepo);
+        vi.spyOn(novelRepo, "updateSyncMetadata").mockImplementation(
+          async (...args) => {
+            await origMeta(...args);
+            callOrder.push("updateSyncMetadata");
+          },
+        );
+        mock.clearPendingConflictBookmark.mockImplementation(() => {
+          callOrder.push("clearPendingConflictBookmark");
+        });
+
+        rerender({ ch: 1 });
+        await waitFor(() => expect(result.current.novel?.lastReadAt).toBe(t2));
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+        expect(result.current.bookmarkConflict).toBeNull();
+        expect(result.current.scrollProgress).toBe(0.35);
+        expect(result.current.scrollRestoreKey).toBe(1);
+        expect(callOrder).toEqual([
+          "updateBookmark",
+          "updateSyncMetadata",
+          "clearPendingConflictBookmark",
+        ]);
+        unmount();
+      }
+
+      // 5) scroll 確定再評価のサイレント適用（scrollReevalPromise）待機中にアンマウントされた場合は安全に中断すること
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 3,
+          cachedCount: 3,
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: 0.1,
+        });
+        const t1 = new Date(Date.now() - 120_000).toISOString();
+        const t2 = new Date(Date.now() - 30_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+        const mock = createSyncEngineMock();
+
+        const { result, rerender, unmount } = renderHook(
+          ({ ch }: { ch?: number }) =>
+            useReader({ novelId: seeded.id, chapterIndex: ch }),
+          {
+            initialProps: { ch: undefined as number | undefined },
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              syncEngine: mock.syncEngine,
+            }),
+          },
+        );
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+        act(() => {
+          mock.getActiveHandler()?.evaluateRemoteBookmark({
+            novelId: seeded.id,
+            remoteChapterIndex: 1,
+            remoteScrollProgress: 0.35,
+            remoteLastReadAt: t2,
+            remoteTotalChapters: 3,
+            localChapterIndex: 1,
+            localScrollProgress: 0.1,
+            localLastReadAt: t1,
+          });
+        });
+
+        await novelRepo.updateBookmark(seeded.id, 1, 0.25);
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+        await settingsRepo.updateReaderSettings({
+          writingMode: "horizontal-tb",
+          pagingMode: "scroll",
+        });
+
+        let isUpdateCalled = false;
+        const origUpdate = novelRepo.updateBookmark.bind(novelRepo);
+        vi.spyOn(novelRepo, "updateBookmark").mockImplementationOnce(
+          async (...args) => {
+            isUpdateCalled = true;
+            unmount();
+            await origUpdate(...args);
+          },
+        );
+
+        rerender({ ch: 1 });
+        await waitFor(() => expect(isUpdateCalled).toBe(true));
+      }
+    });
+
+    it("PR #435 Round 1 (5063728043): 初期ロード窓・novelId 切替窓で古い/同値/不正/自己生成リモート候補は即 apply を返して実 SyncEngine の Trailing Push・アンマウント時上書きを防ぎ、新着候補のみバッファ・置換・切替跨ぎ維持されること", async () => {
+      // 1) 実 SyncEngine: ローカルの方が新しい状態で初期ロード中に Pull + Trailing Push やアンマウント後 Push が起きても古いリモート値へ巻き戻されないこと
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        const appSettingsRepo = new SqlAppSettingsRepository(db);
+        const parserRegistry = createDefaultParserRegistry();
+        const httpClient = createMockHttpClient();
+        const bridge = new MockCloudSyncBridge();
+        await bridge.signIn();
+
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 3,
+          cachedCount: 3,
+          bookmarkChapterIndex: 2,
+          bookmarkScrollProgress: 0.7,
+        });
+        const t1 = new Date(Date.now() - 120_000).toISOString();
+        const t2 = new Date(Date.now() - 30_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, {
+          lastReadAt: t2,
+          createdAt: t1,
+          updatedAt: t2,
+        });
+
+        // Drive 側には古いリモート進捗（第1話 0.1, T1 < T2）を配置
+        await bridge.pushFile(
+          JSON.stringify({
+            version: 1,
+            lastSyncedAt: t1,
+            novels: {
+              [seeded.id]: {
+                id: seeded.id,
+                siteType: seeded.siteType,
+                remoteWorkId: seeded.remoteWorkId,
+                canonicalUrl: seeded.canonicalUrl,
+                title: seeded.title,
+                author: seeded.author,
+                synopsis: seeded.synopsis,
+                totalChapters: 3,
+                hasNewUpdate: 0,
+                latestEpisodePublishedAt: null,
+                bookmarkChapterIndex: 1,
+                bookmarkScrollProgress: 0.1,
+                lastReadAt: t1,
+                isFavorite: 0,
+                readChapterIds: ["1"],
+                createdAt: t1,
+                updatedAt: t1,
+              },
+            },
+            deletedNovels: {},
+          }),
+        );
+
+        const realSyncEngine = new SyncEngine({
+          bridge,
+          novelRepository: novelRepo,
+          chapterRepository: chapterRepo,
+          appSettingsRepository: appSettingsRepo,
+          parserRegistry,
+          httpClient,
+        });
+        // 未送信ローカル変更フラグを立てた状態（Pull 完了後に Trailing Push が走る）
+        void realSyncEngine.notifyChanged(60_000);
+
+        let isSettingsCalled = false;
+        let releaseSettings!: () => void;
+        const settingsGate = new Promise<void>((r) => {
+          releaseSettings = r;
+        });
+        const origGetSettings =
+          settingsRepo.getReaderSettings.bind(settingsRepo);
+        vi.spyOn(settingsRepo, "getReaderSettings").mockImplementationOnce(
+          async () => {
+            isSettingsCalled = true;
+            await settingsGate;
+            return origGetSettings();
+          },
+        );
+
+        const { unmount } = renderHook(
+          () => useReader({ novelId: seeded.id, chapterIndex: 2 }),
+          {
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              appSettingsRepository: appSettingsRepo,
+              cloudSyncBridge: bridge,
+              syncEngine: realSyncEngine,
+              httpClient,
+            }),
+          },
+        );
+
+        await waitFor(() => expect(isSettingsCalled).toBe(true));
+
+        // 初期ロード確定前に Pull（＋Trailing Push）が走っても古いリモート T1 が pendingConflictBookmarks を汚染せずローカル T2（第2話 0.7）が Push されること
+        await act(async () => {
+          await realSyncEngine.pullAndMerge();
+        });
+        const stateAfterPull = validateSyncState((await bridge.pullFile())!);
+        expect(stateAfterPull.novels[seeded.id].bookmarkChapterIndex).toBe(2);
+        expect(stateAfterPull.novels[seeded.id].bookmarkScrollProgress).toBe(
+          0.7,
+        );
+        expect(stateAfterPull.novels[seeded.id].lastReadAt).toBe(t2);
+
+        // 初期ロード完了前にアンマウントしてから追加 Push してもローカル T2 が維持されること
+        unmount();
+        releaseSettings();
+        await realSyncEngine.pushCurrentState();
+        const stateAfterUnmountPush = validateSyncState(
+          (await bridge.pullFile())!,
+        );
+        expect(
+          stateAfterUnmountPush.novels[seeded.id].bookmarkChapterIndex,
+        ).toBe(2);
+        expect(
+          stateAfterUnmountPush.novels[seeded.id].bookmarkScrollProgress,
+        ).toBe(0.7);
+      }
+
+      // 2) selfGeneratedReadAtSetRef 包含時は初期ロード窓でも即 "apply"、localLastReadAt 不正日時時はバッファ保護・古い候補は上書きしないこと
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        await settingsRepo.updateReaderSettings({
+          writingMode: "horizontal-tb",
+          pagingMode: "scroll",
+        });
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 3,
+          cachedCount: 3,
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: 0.1,
+        });
+        const t1 = new Date(Date.now() - 120_000).toISOString();
+        const t2 = new Date(Date.now() - 60_000).toISOString();
+        const t3 = new Date(Date.now() - 30_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+        const mock = createSyncEngineMock();
+
+        const { result, rerender, unmount } = renderHook(
+          ({ ch }: { ch: number }) =>
+            useReader({ novelId: seeded.id, chapterIndex: ch }),
+          {
+            initialProps: { ch: 1 },
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              syncEngine: mock.syncEngine,
+            }),
+          },
+        );
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+        // 自端末書き込みで selfGeneratedReadAtSetRef に現在時刻を登録
+        act(() => {
+          void result.current.updateScrollProgress(0.4);
+        });
+        await act(async () => {
+          await result.current.flushBookmark();
+        });
+        const selfTs = result.current.novel!.lastReadAt!;
+
+        // 同一作品で再ロード窓を作る（DB の lastReadAt を t1 に戻して t3 が新着になるよう調整）
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+        let isSettingsCalled = false;
+        let releaseSettings!: () => void;
+        const settingsGate = new Promise<void>((r) => {
+          releaseSettings = r;
+        });
+        const origGetSettings =
+          settingsRepo.getReaderSettings.bind(settingsRepo);
+        vi.spyOn(settingsRepo, "getReaderSettings").mockImplementationOnce(
+          async () => {
+            isSettingsCalled = true;
+            await settingsGate;
+            return origGetSettings();
+          },
+        );
+
+        rerender({ ch: 2 });
+        await waitFor(() => expect(isSettingsCalled).toBe(true));
+
+        act(() => {
+          // 自己生成タイムスタンプは初期ロード窓でも即 "apply"
+          expect(
+            mock.getActiveHandler()?.evaluateRemoteBookmark({
+              novelId: seeded.id,
+              remoteChapterIndex: 3,
+              remoteScrollProgress: 0.9,
+              remoteLastReadAt: selfTs,
+              remoteTotalChapters: 3,
+              localChapterIndex: 2,
+              localScrollProgress: 0,
+              localLastReadAt: null,
+            }),
+          ).toBe("apply");
+          // localLastReadAt が不正日時文字列のときは有効な remoteLastReadAt=t3 をバッファ保護
+          expect(
+            mock.getActiveHandler()?.evaluateRemoteBookmark({
+              novelId: seeded.id,
+              remoteChapterIndex: 3,
+              remoteScrollProgress: 0.8,
+              remoteLastReadAt: t3,
+              remoteTotalChapters: 3,
+              localChapterIndex: 2,
+              localScrollProgress: 0,
+              localLastReadAt: "invalid-local-date",
+            }),
+          ).toBe("conflict");
+          // 既バッファ t3 より古い t2 は上書きしないこと
+          expect(
+            mock.getActiveHandler()?.evaluateRemoteBookmark({
+              novelId: seeded.id,
+              remoteChapterIndex: 3,
+              remoteScrollProgress: 0.2,
+              remoteLastReadAt: t2,
+              remoteTotalChapters: 3,
+              localChapterIndex: 2,
+              localScrollProgress: 0,
+              localLastReadAt: "invalid-local-date",
+            }),
+          ).toBe("conflict");
+        });
+
+        releaseSettings();
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+        expect(result.current.bookmarkConflict).toEqual(
+          expect.objectContaining({
+            remoteChapterIndex: 3,
+            remoteScrollProgress: 0.8,
+            remoteLastReadAt: t3,
+          }),
+        );
+        unmount();
+      }
+
+      // 3) novelId 切替窓（novelRef.current?.id !== candidate.novelId）で旧作品と誤比較せず、新作品向けバッファが置換・切替跨ぎ維持され、別作品切替時はクリアされること
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        await settingsRepo.updateReaderSettings({
+          writingMode: "horizontal-tb",
+          pagingMode: "scroll",
+        });
+
+        const novelA = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 2,
+          cachedCount: 2,
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: 0.1,
+        });
+        const novelB = await novelRepo.upsertNovelWithToc(
+          {
+            siteType: "kakuyomu",
+            remoteWorkId: "2222222222222222222",
+            canonicalUrl: "https://kakuyomu.jp/works/2222222222222222222",
+            title: "作品B",
+            author: "作者B",
+            synopsis: "概要B",
+            chapters: [
+              {
+                chapterIndex: 1,
+                remoteChapterId: "b1",
+                partTitle: null,
+                title: "B第1話",
+                url: "https://kakuyomu.jp/works/2222222222222222222/episodes/b1",
+                publishedAt: null,
+              },
+            ],
+            nextTocPageUrl: null,
+          },
+          "2026-01-01T00:00:00Z",
+        );
+        await chapterRepo.saveChapterBody(
+          novelB.id,
+          1,
+          {
+            remoteChapterId: "b1",
+            title: "B第1話",
+            bodyHtml: "<p>作品B第1話本文</p>",
+            byteSize: 100,
+            prevChapterUrl: null,
+            nextChapterUrl: null,
+          },
+          new Date().toISOString(),
+        );
+        const novelC = await novelRepo.upsertNovelWithToc(
+          {
+            siteType: "kakuyomu",
+            remoteWorkId: "3333333333333333333",
+            canonicalUrl: "https://kakuyomu.jp/works/3333333333333333333",
+            title: "作品C",
+            author: "作者C",
+            synopsis: "概要C",
+            chapters: [
+              {
+                chapterIndex: 1,
+                remoteChapterId: "c1",
+                partTitle: null,
+                title: "C第1話",
+                url: "https://kakuyomu.jp/works/3333333333333333333/episodes/c1",
+                publishedAt: null,
+              },
+            ],
+            nextTocPageUrl: null,
+          },
+          "2026-01-01T00:00:00Z",
+        );
+        await chapterRepo.saveChapterBody(
+          novelC.id,
+          1,
+          {
+            remoteChapterId: "c1",
+            title: "C第1話",
+            bodyHtml: "<p>作品C第1話本文</p>",
+            byteSize: 100,
+            prevChapterUrl: null,
+            nextChapterUrl: null,
+          },
+          new Date().toISOString(),
+        );
+
+        const t0 = new Date(Date.now() - 180_000).toISOString();
+        const t1 = new Date(Date.now() - 120_000).toISOString();
+        const t2 = new Date(Date.now() - 60_000).toISOString();
+        const t3 = new Date(Date.now() - 30_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(novelA.id, { lastReadAt: t1 });
+        await novelRepo.updateBookmark(novelB.id, 1, 0.2);
+        await novelRepo.updateSyncMetadata?.(novelB.id, { lastReadAt: t1 });
+        await novelRepo.updateBookmark(novelC.id, 1, 0.2);
+        await novelRepo.updateSyncMetadata?.(novelC.id, { lastReadAt: t1 });
+        const mock = createSyncEngineMock();
+
+        const { result, rerender, unmount } = renderHook(
+          ({ id }: { id: string }) =>
+            useReader({ novelId: id, chapterIndex: 1 }),
+          {
+            initialProps: { id: novelA.id },
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              syncEngine: mock.syncEngine,
+            }),
+          },
+        );
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+        expect(result.current.novel?.id).toBe(novelA.id);
+
+        // novelA ロード済み（isInitialLoadReadyRef === true）の状態で novelB 候補が着信（レンダー〜useEffect 間の novelId 切替窓を模擬）
+        act(() => {
+          // 1) novelB の古い候補は旧作品 novelA と誤比較されず即 "apply"
+          expect(
+            mock.getActiveHandler()?.evaluateRemoteBookmark({
+              novelId: novelB.id,
+              remoteChapterIndex: 1,
+              remoteScrollProgress: 0.9,
+              remoteLastReadAt: t0,
+              remoteTotalChapters: 1,
+              localChapterIndex: 1,
+              localScrollProgress: 0.2,
+              localLastReadAt: t1,
+            }),
+          ).toBe("apply");
+          expect(result.current.bookmarkConflict).toBeNull();
+
+          // 2) 別作品（novelC）の最新 T3 候補が先に入っていても、後続の novelB（T2 < T3）が existing.novelId !== candidate.novelId で置換すること
+          expect(
+            mock.getActiveHandler()?.evaluateRemoteBookmark({
+              novelId: novelC.id,
+              remoteChapterIndex: 1,
+              remoteScrollProgress: 0.9,
+              remoteLastReadAt: t3,
+              remoteTotalChapters: 1,
+              localChapterIndex: 1,
+              localScrollProgress: 0.2,
+              localLastReadAt: t1,
+            }),
+          ).toBe("conflict");
+          expect(
+            mock.getActiveHandler()?.evaluateRemoteBookmark({
+              novelId: novelB.id,
+              remoteChapterIndex: 1,
+              remoteScrollProgress: 0.8,
+              remoteLastReadAt: t2,
+              remoteTotalChapters: 1,
+              localChapterIndex: 1,
+              localScrollProgress: 0.2,
+              localLastReadAt: t1,
+            }),
+          ).toBe("conflict");
+          // novelA 側にはダイアログを出さないこと
+          expect(result.current.bookmarkConflict).toBeNull();
+        });
+
+        // novelB へ切替 -> useEffect([novelId]) で novelB 向けバッファは消去されず、novelB 初期ロード完了時に競合ダイアログが開くこと
+        rerender({ id: novelB.id });
+        await waitFor(() => expect(result.current.novel?.id).toBe(novelB.id));
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+        expect(result.current.bookmarkConflict).toEqual(
+          expect.objectContaining({
+            currentChapterIndex: 1,
+            remoteChapterIndex: 1,
+            currentScrollProgress: 0.2,
+            remoteScrollProgress: 0.8,
+            remoteLastReadAt: t2,
+          }),
+        );
+
+        // 逆に novelA 向けバッファが残った状態で novelC へ切替えた場合は useEffect([novelId]) でクリアされること
+        act(() => {
+          expect(
+            mock.getActiveHandler()?.evaluateRemoteBookmark({
+              novelId: novelA.id,
+              remoteChapterIndex: 2,
+              remoteScrollProgress: 0.9,
+              remoteLastReadAt: t3,
+              remoteTotalChapters: 2,
+              localChapterIndex: 1,
+              localScrollProgress: 0.1,
+              localLastReadAt: t1,
+            }),
+          ).toBe("conflict");
+        });
+        rerender({ id: novelC.id });
+        await waitFor(() => expect(result.current.novel?.id).toBe(novelC.id));
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+        expect(result.current.bookmarkConflict).toBeNull();
+        unmount();
       }
     });
   });

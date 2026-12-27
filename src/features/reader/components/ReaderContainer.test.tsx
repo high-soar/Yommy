@@ -2519,5 +2519,115 @@ describe("ReaderContainer", () => {
         vi.useRealTimers();
       }
     });
+
+    it("R1-12: scrollRestoreKey が ReaderPage へ伝播され、同値 initialScrollProgress の同一話 move および非競合進捗同期で単調増加すること", async () => {
+      const pageSpy = vi
+        .spyOn(ReaderPageModule, "ReaderPage")
+        .mockImplementation(() => null);
+      const t1 = new Date(Date.now() - 120_000).toISOString();
+      const t2 = new Date(Date.now() - 60_000).toISOString();
+      const t3 = new Date(Date.now() - 30_000).toISOString();
+      const { repo: novelRepository } = createMockNovelRepo({
+        ...sampleNovel,
+        bookmarkChapterIndex: 1,
+        bookmarkScrollProgress: 0.4,
+        lastReadAt: t1,
+      });
+      const { repo: chapterRepository } = createMockChapterRepo();
+      const settingsRepository = createMockSettingsRepo({
+        writingMode: "horizontal-tb",
+        pagingMode: "scroll",
+      });
+      const { mockSyncEngine, getActiveHandler, getPullListener } =
+        createConflictMockSyncEngine();
+
+      render(
+        <TestWrapper
+          novelId={sampleNovel.id}
+          chapterIndex={1}
+          novelRepository={novelRepository}
+          chapterRepository={chapterRepository}
+          settingsRepository={settingsRepository}
+          syncEngine={mockSyncEngine}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(pageSpy).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            isLoading: false,
+            initialScrollProgress: 0.4,
+            scrollRestoreKey: 0,
+          }),
+          undefined,
+        );
+      });
+
+      // ユーザーが 0.85 へスクロールした後に remoteScrollProgress=0.4（initialScrollProgress と同値）で競合 -> move
+      act(() => {
+        pageSpy.mock.lastCall?.[0]?.onScrollProgressChange?.(0.85);
+      });
+      act(() => {
+        getActiveHandler()?.evaluateRemoteBookmark({
+          novelId: sampleNovel.id,
+          remoteChapterIndex: 1,
+          remoteScrollProgress: 0.4,
+          remoteLastReadAt: t2,
+          remoteTotalChapters: 3,
+          localChapterIndex: 1,
+          localScrollProgress: 0.85,
+          localLastReadAt: t1,
+        });
+      });
+
+      await waitFor(() => {
+        expect(pageSpy).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            bookmarkConflict: expect.objectContaining({
+              remoteChapterIndex: 1,
+              remoteScrollProgress: 0.4,
+            }),
+          }),
+          undefined,
+        );
+      });
+
+      await act(async () => {
+        await pageSpy.mock.lastCall?.[0]?.onResolveBookmarkConflictMove?.();
+      });
+
+      await waitFor(() => {
+        expect(pageSpy).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            bookmarkConflict: null,
+            initialScrollProgress: 0.4,
+            scrollRestoreKey: 1,
+          }),
+          undefined,
+        );
+      });
+
+      // さらに非競合の同一話進捗同期（同値 0.4, 新しい lastReadAt=t3）で scrollRestoreKey が 2 へ増加すること
+      vi.spyOn(novelRepository, "getNovelById").mockResolvedValueOnce({
+        ...sampleNovel,
+        bookmarkChapterIndex: 1,
+        bookmarkScrollProgress: 0.4,
+        lastReadAt: t3,
+      });
+      await act(async () => {
+        getPullListener()?.({ pulled: true, mergedNovels: 1 });
+      });
+
+      await waitFor(() => {
+        expect(pageSpy).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            initialScrollProgress: 0.4,
+            scrollRestoreKey: 2,
+          }),
+          undefined,
+        );
+      });
+      pageSpy.mockRestore();
+    });
   });
 });

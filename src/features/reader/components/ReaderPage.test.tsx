@@ -2298,5 +2298,29 @@ describe("ReaderPage", () => {
       passedCallback?.(true);
       expect(onSingleScreenContentMeasured).toHaveBeenCalledWith(true);
     });
+
+    it("R1-12: scrollRestoreKey が ReaderView へそのまま伝播されること", () => {
+      const viewSpy = vi
+        .spyOn(ReaderViewModule, "ReaderView")
+        .mockImplementation(() => null);
+
+      render(
+        <ReaderPage
+          {...createDefaultProps({
+            pagingMode: "scroll",
+            initialScrollProgress: 0.4,
+            scrollRestoreKey: 3,
+          })}
+        />,
+      );
+
+      expect(viewSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          initialScrollProgress: 0.4,
+          scrollRestoreKey: 3,
+        }),
+        undefined,
+      );
+    });
   });
 });

@@ -12,7 +12,7 @@ export const BACKGROUND_SYNC_THRESHOLD_MS = AUTO_PULL_COOLDOWN_MS;
  * AppContent ルートに常時マウントされ、以下を統一管理する:
  * 1. アプリ起動時（isReady === true 到達時に 1 回）の自動 Pull
  * 2. フォアグラウンド復帰時（visible）の 60 秒クールダウン付き自動 Pull（後方時刻ズレ保護あり）
- * 3. バックグラウンド移行時（hidden）の未送信変更即時 Push フラッシュ
+ * 3. バックグラウンド移行時（hidden）の単一 Push フラッシュ（SyncEngine.flushDebouncedPush 先頭でアクティブリーダーの flushPendingBookmark を先行待機、R1-15）
  */
 export function useBackgroundAutoPull(): void {
   const { syncEngine, cloudSyncBridge, isReady } = useServices();
