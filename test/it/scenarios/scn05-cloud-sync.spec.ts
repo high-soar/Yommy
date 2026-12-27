@@ -8,6 +8,36 @@ async function waitForServicesReady(page: Page): Promise<void> {
   );
 }
 
+interface MockHttpClientHandle {
+  setResponse: (
+    urlPattern: string | RegExp,
+    response:
+      | {
+          status?: number;
+          url?: string;
+          html?: string;
+          headers?: Record<string, string>;
+        }
+      | ((options: {
+          url: string;
+          timeoutMs?: number;
+          signal?: AbortSignal;
+        }) =>
+          | {
+              status?: number;
+              url?: string;
+              html?: string;
+              headers?: Record<string, string>;
+            }
+          | Promise<{
+              status?: number;
+              url?: string;
+              html?: string;
+              headers?: Record<string, string>;
+            }>),
+  ) => void;
+}
+
 test.describe("SCN-05: Google Drive appDataFolder によるクラウド同期・端末間引き継ぎ・Tombstone伝播・401失効検知シナリオ", () => {
   test.setTimeout(60000);
 
@@ -676,6 +706,193 @@ test.describe("SCN-05: Google Drive appDataFolder によるクラウド同期・
       page.getByText("無職転生 - 異世界行ったら本気だす"),
     ).toBeVisible();
   });
+
+  test("なろう短編作品（1話完結・.p-eplistなし）のリモート同期Pull復元により擬似1話目次登録とリーダー本文・ルビ描画が機能する（AC-NR-05）", async ({
+    page,
+  }) => {
+    const shortNcode = "n9999sh";
+    const shortNovelId = `narou:${shortNcode}`;
+    const shortWorkUrl = `https://ncode.syosetu.com/${shortNcode}/`;
+    const shortStoryHtml = `<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <title>星降る夜の短編</title>
+    <meta
+      name="description"
+      content="これは短編小説のあらすじです。 // 無料オンライン小説です"
+    />
+  </head>
+  <body>
+    <div class="p-novel">
+      <h1 class="p-novel__title">星降る夜の短編</h1>
+      <div class="p-novel__author">作者: 短編作家</div>
+      <div class="p-novel__info">
+        <span class="p-novel__date-published">掲載日：2026/11/06</span>
+      </div>
+      <div class="p-novel__body">
+        <div class="p-novel__text">
+          <p>短編の本文です。1話で完結します。</p>
+          <p>
+            夜空に<ruby>星屑<rp>(</rp><rt>ほしくず</rt><rp>)</rp></ruby>が舞い、
+            <ruby>奇跡<rp>(</rp><rt>・・</rt><rp>)</rp></ruby>が起きた。
+          </p>
+        </div>
+      </div>
+    </div>
+  </body>
+</html>`;
+
+    // 1. Google 連携有効化＋短編 URL 向けモック HTML 登録＋リモート同期 JSON 準備
+    await page.evaluate(
+      async ({ novelId, ncode, workUrl, html }) => {
+        const services = window.__yommyServices!;
+        await services.cloudSyncBridge.signIn();
+
+        const client = services.httpClient as unknown as MockHttpClientHandle;
+        client.setResponse(workUrl, {
+          status: 200,
+          url: workUrl,
+          headers: {},
+          html,
+        });
+
+        const pastIso = new Date(Date.now() - 120_000).toISOString();
+        const remoteState = {
+          version: 1,
+          lastSyncedAt: pastIso,
+          novels: {
+            [novelId]: {
+              id: novelId,
+              siteType: "narou",
+              remoteWorkId: ncode,
+              canonicalUrl: workUrl,
+              title: "星降る夜の短編",
+              author: "短編作家",
+              synopsis: "これは短編小説のあらすじです。",
+              totalChapters: 1,
+              isFavorite: 1,
+              hasNewUpdate: 0,
+              latestEpisodePublishedAt: null,
+              bookmarkChapterIndex: 1,
+              bookmarkScrollProgress: 0,
+              lastReadAt: pastIso,
+              readChapterIds: [],
+              createdAt: pastIso,
+              updatedAt: pastIso,
+            },
+          },
+          deletedNovels: {},
+        };
+        localStorage.setItem(
+          "yommy_mock_gdrive_file",
+          JSON.stringify(remoteState),
+        );
+      },
+      {
+        novelId: shortNovelId,
+        ncode: shortNcode,
+        workUrl: shortWorkUrl,
+        html: shortStoryHtml,
+      },
+    );
+
+    // 2. pullAndMerge() を実行し、.p-eplist を持たない短編作品が擬似 1 話目次としてローカル SQLite へ復元されること
+    const pullResult = await page.evaluate(async () => {
+      return await window.__yommyServices!.syncEngine!.pullAndMerge();
+    });
+    expect(pullResult.pulled).toBe(true);
+
+    const dbState = await page.evaluate(async (novelId) => {
+      const services = window.__yommyServices!;
+      const novel = await services.novelRepository.getNovelById(novelId);
+      const chapters =
+        await services.chapterRepository.listChaptersByNovelId(novelId);
+      return {
+        novel: novel
+          ? {
+              id: novel.id,
+              title: novel.title,
+              author: novel.author,
+              synopsis: novel.synopsis,
+              totalChapters: novel.totalChapters,
+              bookmarkChapterIndex: novel.bookmarkChapterIndex,
+              isFavorite: novel.isFavorite,
+            }
+          : null,
+        chapters: chapters.map((ch) => ({
+          chapterIndex: ch.chapterIndex,
+          remoteChapterId: ch.remoteChapterId,
+          partTitle: ch.partTitle,
+          title: ch.title,
+          url: ch.url,
+          publishedAt: ch.publishedAt,
+        })),
+      };
+    }, shortNovelId);
+
+    expect(dbState.novel).toEqual({
+      id: shortNovelId,
+      title: "星降る夜の短編",
+      author: "短編作家",
+      synopsis: "これは短編小説のあらすじです。",
+      totalChapters: 1,
+      bookmarkChapterIndex: 1,
+      isFavorite: true,
+    });
+    expect(dbState.chapters).toEqual([
+      {
+        chapterIndex: 1,
+        remoteChapterId: "1",
+        partTitle: null,
+        title: "星降る夜の短編",
+        url: shortWorkUrl,
+        publishedAt: "2026/11/06",
+      },
+    ]);
+
+    // 3. 本棚（SCR-01）→ 作品詳細（SCR-02）で擬似 1 話目次が表示され、リーダー画面（SCR-03）へ遷移できること
+    const novelCards = page.getByTestId("novel-card");
+    await expect(novelCards).toHaveCount(1, { timeout: 10000 });
+    await expect(page.getByText("星降る夜の短編")).toBeVisible();
+    await expect(
+      novelCards.first().getByTestId("novel-card-bookmark"),
+    ).toHaveText("しおり: 第1話");
+
+    await novelCards.first().getByTestId("novel-card-select").click();
+    await expect(page).toHaveURL(/\/novels\/narou(%3A|:)n9999sh$/);
+
+    const episodeItems = page.getByTestId("episode-item");
+    await expect(episodeItems).toHaveCount(1);
+    await expect(episodeItems.first()).toContainText("星降る夜の短編");
+    await episodeItems.first().click();
+
+    // 4. リーダー画面（SCR-03）で短編トップ URL から抽出した本文・ルビ・傍点および全 1 話構成が正常描画されること
+    await expect(page).toHaveURL(/\/novels\/narou(%3A|:)n9999sh\/chapters\/1$/);
+    await expect(page.getByTestId("reader-view")).toBeVisible();
+    await expect(page.getByTestId("reader-chapter-title")).toHaveText(
+      "星降る夜の短編",
+    );
+    const readerContent = page.getByTestId("reader-content");
+    await expect(readerContent).toBeVisible();
+    await expect(readerContent).toContainText(
+      "短編の本文です。1話で完結します。",
+    );
+    await expect(readerContent).toContainText("夜空に");
+    await expect(
+      page.locator("ruby rt", { hasText: "ほしくず" }),
+    ).toBeVisible();
+    const boutenEl = page.locator("em.bouten");
+    await expect(boutenEl).toHaveCount(1);
+    await expect(boutenEl.first()).toHaveText("奇跡");
+
+    await page.getByTestId("reader-bottom-touch-zone").click();
+    await expect(page.getByTestId("reader-chapter-indicator")).toHaveText(
+      "第 1 話 / 全 1 話",
+    );
+    await expect(page.getByTestId("reader-prev-chapter")).toBeDisabled();
+    await expect(page.getByTestId("reader-next-chapter")).toBeDisabled();
+  });
 });
 
 const SAMPLE_NOVEL_ID = "kakuyomu:16817330658027210412";
@@ -1092,7 +1309,7 @@ test.describe("SCN-05 (Issue #342): 画面ロック・復帰時のクラウド�
     await seedCloudConnectedSampleNovel(page);
   });
 
-  test("リーダー表示のまま60秒クールダウン経過後に画面ロックから復帰すると自動Pullで競合ダイアログが開き、誤操作ガードと「移動する」遷移が機能する", async ({
+  test("リーダー表示のまま60秒クールダウン経過後に画面ロックから復帰すると自動Pullで競合ダイアログが開き、背面inert・フォーカストラップ等の誤操作ガードと「移動する」遷移が機能する（AC-RD-32）", async ({
     page,
   }) => {
     // 1. 本棚から作品詳細 → 第1話リーダー画面（SCR-03）へ遷移
@@ -1137,6 +1354,19 @@ test.describe("SCN-05 (Issue #342): 画面ロック・復帰時のクラウド�
       page.getByTestId("bookmark-conflict-dialog"),
     ).not.toBeVisible();
 
+    // 競合ダイアログ表示前は背面要素に inert が付いていないことを確認（AC-RD-32 対照）
+    const readerMain = page.locator('[data-testid="reader-page"] > main');
+    const topOverlayWrapper = page.getByTestId("reader-top-overlay-wrapper");
+    const bottomTouchZone = page.getByTestId("reader-bottom-touch-zone");
+    const bottomOverlayWrapper = page.getByTestId(
+      "reader-bottom-overlay-wrapper",
+    );
+    await expect(readerMain).not.toHaveAttribute("inert", "");
+    await expect(topOverlayWrapper).not.toHaveAttribute("inert", "");
+    await expect(bottomTouchZone).not.toHaveAttribute("inert", "");
+    await expect(bottomTouchZone).toHaveAttribute("tabindex", "0");
+    await expect(bottomOverlayWrapper).not.toHaveAttribute("inert", "");
+
     // 4. 60秒クールダウン経過後（さらに 65 秒経過）のロック復帰で自動 Pull が走り競合ダイアログが表示されること
     await triggerVisibilityChange(page, "hidden");
     await triggerVisibilityChange(page, "visible", 65_000);
@@ -1154,7 +1384,90 @@ test.describe("SCN-05 (Issue #342): 画面ロック・復帰時のクラウド�
       "第1話",
     );
 
-    // 5. 誤操作ガード: 背景クリック・Escape キー・ブラウザ戻る（popstate）・Android OS バックキーで閉じず遷移もしないこと
+    // 5. 誤操作ガード（AC-RD-32, R1-30）:
+    //    5-a. 背面要素（main・上下オーバーレイラッパー・下部タッチゾーン）へ inert 属性が付与されること
+    await expect(readerMain).toHaveAttribute("inert", "");
+    await expect(topOverlayWrapper).toHaveAttribute("inert", "");
+    await expect(bottomTouchZone).toHaveAttribute("inert", "");
+    await expect(bottomTouchZone).toHaveAttribute("tabindex", "-1");
+    await expect(bottomOverlayWrapper).toHaveAttribute("inert", "");
+    const inertStatesDuringModal = await page.evaluate(() => {
+      const main = document.querySelector<HTMLElement>(
+        '[data-testid="reader-page"] > main',
+      );
+      const top = document.querySelector<HTMLElement>(
+        '[data-testid="reader-top-overlay-wrapper"]',
+      );
+      const touchZone = document.querySelector<HTMLElement>(
+        '[data-testid="reader-bottom-touch-zone"]',
+      );
+      const bottom = document.querySelector<HTMLElement>(
+        '[data-testid="reader-bottom-overlay-wrapper"]',
+      );
+      return {
+        mainInert: main?.inert ?? false,
+        topInert: top?.inert ?? false,
+        touchZoneInert: touchZone?.inert ?? false,
+        bottomInert: bottom?.inert ?? false,
+      };
+    });
+    expect(inertStatesDuringModal).toEqual({
+      mainInert: true,
+      topInert: true,
+      touchZoneInert: true,
+      bottomInert: true,
+    });
+
+    //    5-b. 初期フォーカス移動および Tab / Shift+Tab 複数回押下で [role="dialog"] 内の 2 ボタン間を循環し背面へ漏洩しないこと
+    const keepButton = page.getByTestId("bookmark-conflict-keep-button");
+    const moveButton = page.getByTestId("bookmark-conflict-move-button");
+    await expect(keepButton).toBeFocused();
+
+    const expectedTabOrder = [
+      "bookmark-conflict-move-button",
+      "bookmark-conflict-keep-button",
+      "bookmark-conflict-move-button",
+      "bookmark-conflict-keep-button",
+    ];
+    for (const expectedTestId of expectedTabOrder) {
+      await page.keyboard.press("Tab");
+      const activeInfo = await page.evaluate(() => {
+        const dialogEl = document.querySelector('[role="dialog"]');
+        const active = document.activeElement as HTMLElement | null;
+        return {
+          inDialog: Boolean(dialogEl && active && dialogEl.contains(active)),
+          testId: active?.getAttribute("data-testid") ?? null,
+        };
+      });
+      expect(activeInfo).toEqual({
+        inDialog: true,
+        testId: expectedTestId,
+      });
+    }
+
+    const expectedShiftTabOrder = [
+      "bookmark-conflict-move-button",
+      "bookmark-conflict-keep-button",
+      "bookmark-conflict-move-button",
+      "bookmark-conflict-keep-button",
+    ];
+    for (const expectedTestId of expectedShiftTabOrder) {
+      await page.keyboard.press("Shift+Tab");
+      const activeInfo = await page.evaluate(() => {
+        const dialogEl = document.querySelector('[role="dialog"]');
+        const active = document.activeElement as HTMLElement | null;
+        return {
+          inDialog: Boolean(dialogEl && active && dialogEl.contains(active)),
+          testId: active?.getAttribute("data-testid") ?? null,
+        };
+      });
+      expect(activeInfo).toEqual({
+        inDialog: true,
+        testId: expectedTestId,
+      });
+    }
+
+    //    5-c. 背景クリック・Escape キー・ブラウザ戻る（popstate）・Android OS バックキーで閉じず遷移もしないこと
     await page
       .getByTestId("bookmark-conflict-backdrop")
       .click({ position: { x: 8, y: 8 }, force: true });
@@ -1176,12 +1489,16 @@ test.describe("SCN-05 (Issue #342): 画面ロック・復帰時のクラウド�
     );
     await expect(dialog).toBeVisible();
 
-    // 6. 「第3話（0%）へ移動する」押下で第3話へ遷移すること
-    const moveButton = page.getByTestId("bookmark-conflict-move-button");
+    // 6. 「第3話（0%）へ移動する」押下で第3話へ遷移し、背面要素の inert が解除されること
     await expect(moveButton).toHaveText("第3話（0%）へ移動する");
     await moveButton.click();
 
     await expect(dialog).not.toBeVisible();
+    await expect(readerMain).not.toHaveAttribute("inert", "");
+    await expect(topOverlayWrapper).not.toHaveAttribute("inert", "");
+    await expect(bottomTouchZone).not.toHaveAttribute("inert", "");
+    await expect(bottomTouchZone).toHaveAttribute("tabindex", "0");
+    await expect(bottomOverlayWrapper).not.toHaveAttribute("inert", "");
     await expect(page).toHaveURL(
       /\/novels\/kakuyomu(%3A|:)16817330658027210412\/chapters\/3$/,
     );
@@ -2712,5 +3029,694 @@ test.describe("SCN-05 (Issue #418): 同期前読書開始時の進捗競合ダ�
     expect(hangTiming.exitAppCount).toBe(1);
     expect(hangTiming.elapsedMs).toBeGreaterThanOrEqual(1900);
     expect(hangTiming.elapsedMs).toBeLessThan(3500);
+  });
+
+  test("2段階 pullAndMerge() の Stage 2 HTTP 保留中に既存作品の Stage 1 更新が SQLite・UI へ先行反映され、ラッチ解放後に Stage 2 新規作品が完了する（R1-30）", async ({
+    page,
+  }) => {
+    interface Stage2LatchWindow extends SpyWindow {
+      __yommyStage2LatchStarted?: boolean;
+      __yommyStage2Release?: (() => void) | null;
+      __yommyStage2PullFinished?: boolean;
+    }
+
+    // 1. 本棚起動（既存カクヨム 1 作品・第1話・お気に入り OFF）と初回自動 Pull 完了を待機
+    await page.goto("/");
+    await waitForServicesReady(page);
+    await waitForStartupAutoPullSettled(page);
+
+    const novelCards = page.getByTestId("novel-card");
+    await expect(novelCards).toHaveCount(1);
+    await expect(
+      novelCards.first().getByTestId("novel-card-bookmark"),
+    ).toHaveText("しおり: 第1話");
+    await expect(
+      novelCards.first().getByTestId("novel-card-favorite-button"),
+    ).toHaveAttribute("aria-pressed", "false");
+
+    // 2. 新規リモート作品（narou:n9669bk）の Stage 2 HTTP 取得を Promise ラッチで保留し、
+    //    リモート同期 JSON へ「既存カクヨム更新（第3話・0.5・お気に入り ON）」＋「新規なろう作品」を設定
+    const narouNovelId = "narou:n9669bk";
+    const narouWorkUrl = "https://ncode.syosetu.com/n9669bk/";
+    const stage1Iso = await page.evaluate(
+      async ({ existingNovelId, newNovelId, newWorkUrl }) => {
+        const services = window.__yommyServices!;
+        const win = window as Stage2LatchWindow;
+
+        // 先に既存のデフォルト応答 HTML を確保してから Promise ラッチで上書きする
+        const originalPage1Res = await services.httpClient.getHtml({
+          url: newWorkUrl,
+        });
+        win.__yommyStage2LatchStarted = false;
+        win.__yommyStage2Release = null;
+        win.__yommyStage2PullFinished = false;
+
+        const client = services.httpClient as unknown as MockHttpClientHandle;
+        client.setResponse(newWorkUrl, async (options) => {
+          win.__yommyStage2LatchStarted = true;
+          await new Promise<void>((resolve) => {
+            win.__yommyStage2Release = () => {
+              win.__yommyStage2Release = null;
+              resolve();
+            };
+          });
+          return {
+            status: 200,
+            url: options.url,
+            headers: {},
+            html: originalPage1Res.html,
+          };
+        });
+
+        const t1 = new Date(Date.now() - 60_000).toISOString();
+        const raw = localStorage.getItem("yommy_mock_gdrive_file");
+        if (!raw) throw new Error("yommy_mock_gdrive_file is missing");
+        const parsed = JSON.parse(raw) as {
+          version: number;
+          lastSyncedAt: string;
+          novels: Record<string, Record<string, unknown>>;
+          deletedNovels: Record<string, string>;
+        };
+        const chapters =
+          await services.chapterRepository.listChaptersByNovelId(
+            existingNovelId,
+          );
+        const existing = parsed.novels[existingNovelId];
+        existing.bookmarkChapterIndex = 3;
+        existing.bookmarkScrollProgress = 0.5;
+        existing.isFavorite = 1;
+        existing.lastReadAt = t1;
+        existing.updatedAt = t1;
+        existing.readChapterIds = chapters
+          .filter((ch) => ch.chapterIndex <= 3)
+          .map((ch) => ch.remoteChapterId);
+
+        parsed.novels[newNovelId] = {
+          id: newNovelId,
+          siteType: "narou",
+          remoteWorkId: "n9669bk",
+          canonicalUrl: newWorkUrl,
+          title: "無職転生 - 異世界行ったら本気だす",
+          author: "理不尽な孫の手",
+          synopsis: "なろう複数ページ目次作品",
+          totalChapters: 5,
+          isFavorite: 1,
+          hasNewUpdate: 0,
+          latestEpisodePublishedAt: null,
+          bookmarkChapterIndex: 4,
+          bookmarkScrollProgress: 0.25,
+          lastReadAt: t1,
+          readChapterIds: ["4"],
+          createdAt: t1,
+          updatedAt: t1,
+        };
+        parsed.lastSyncedAt = t1;
+        localStorage.setItem("yommy_mock_gdrive_file", JSON.stringify(parsed));
+        return t1;
+      },
+      {
+        existingNovelId: SAMPLE_NOVEL_ID,
+        newNovelId: narouNovelId,
+        newWorkUrl: narouWorkUrl,
+      },
+    );
+
+    // 3. pullAndMerge() を非同期開始し、Stage 2 HTTP 取得がラッチ到達するまで待機
+    await page.evaluate(() => {
+      const win = window as Stage2LatchWindow;
+      win.__yommyStage2PullFinished = false;
+      void window.__yommyServices!.syncEngine!.pullAndMerge().then(() => {
+        win.__yommyStage2PullFinished = true;
+      });
+    });
+
+    await expect
+      .poll(() =>
+        page.evaluate(
+          () =>
+            (window as Stage2LatchWindow).__yommyStage2LatchStarted ?? false,
+        ),
+      )
+      .toBe(true);
+
+    // 4. ラッチ解放前（Stage 2 未完了のまま）に既存作品の更新がローカル SQLite および本棚 UI へ先行反映されていること
+    const midDbState = await page.evaluate(
+      async ({ existingNovelId, newNovelId }) => {
+        const services = window.__yommyServices!;
+        const win = window as Stage2LatchWindow;
+        const existing =
+          await services.novelRepository.getNovelById(existingNovelId);
+        const added = await services.novelRepository.getNovelById(newNovelId);
+        return {
+          pullFinished: win.__yommyStage2PullFinished ?? false,
+          existing: existing
+            ? {
+                bookmarkChapterIndex: existing.bookmarkChapterIndex,
+                bookmarkScrollProgress: existing.bookmarkScrollProgress,
+                isFavorite: existing.isFavorite,
+                lastReadAt: existing.lastReadAt,
+                updatedAt: existing.updatedAt,
+              }
+            : null,
+          addedExists: added !== null,
+        };
+      },
+      { existingNovelId: SAMPLE_NOVEL_ID, newNovelId: narouNovelId },
+    );
+    expect(midDbState).toEqual({
+      pullFinished: false,
+      existing: {
+        bookmarkChapterIndex: 3,
+        bookmarkScrollProgress: 0.5,
+        isFavorite: true,
+        lastReadAt: stage1Iso,
+        updatedAt: stage1Iso,
+      },
+      addedExists: false,
+    });
+
+    await expect(novelCards).toHaveCount(1);
+    const kakuyomuCard = page.locator('[data-testid="novel-card"]', {
+      hasText: "境界迷宮と異界の魔術師",
+    });
+    await expect(kakuyomuCard.getByTestId("novel-card-bookmark")).toHaveText(
+      "しおり: 第3話",
+    );
+    await expect(
+      kakuyomuCard.getByTestId("novel-card-favorite-button"),
+    ).toHaveAttribute("aria-pressed", "true");
+    expect(
+      await page.evaluate(
+        () => (window as Stage2LatchWindow).__yommyStage2PullFinished ?? false,
+      ),
+    ).toBe(false);
+
+    // 5. Stage 2 ラッチ解放後、新規作品（全 5 話）が SQLite・UI 双方へ補完完了すること
+    await page.evaluate(() => {
+      (window as Stage2LatchWindow).__yommyStage2Release?.();
+    });
+
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            () =>
+              (window as Stage2LatchWindow).__yommyStage2PullFinished ?? false,
+          ),
+        { timeout: 10000 },
+      )
+      .toBe(true);
+
+    await expect(novelCards).toHaveCount(2, { timeout: 10000 });
+    const narouCard = page.locator('[data-testid="novel-card"]', {
+      hasText: "無職転生 - 異世界行ったら本気だす",
+    });
+    await expect(narouCard).toBeVisible();
+    await expect(narouCard.getByTestId("novel-card-bookmark")).toHaveText(
+      "しおり: 第4話",
+    );
+    await expect(
+      narouCard.getByTestId("novel-card-favorite-button"),
+    ).toHaveAttribute("aria-pressed", "true");
+
+    const finalNarouDb = await page.evaluate(async (novelId) => {
+      const services = window.__yommyServices!;
+      const novel = await services.novelRepository.getNovelById(novelId);
+      const ch4 = await services.chapterRepository.getChapter(novelId, 4);
+      return {
+        totalChapters: novel?.totalChapters ?? 0,
+        bookmarkChapterIndex: novel?.bookmarkChapterIndex ?? null,
+        bookmarkScrollProgress: novel?.bookmarkScrollProgress ?? -1,
+        isFavorite: novel?.isFavorite ?? false,
+        ch4IsRead: ch4?.isRead ?? false,
+      };
+    }, narouNovelId);
+    expect(finalNarouDb).toEqual({
+      totalChapters: 5,
+      bookmarkChapterIndex: 4,
+      bookmarkScrollProgress: 0.25,
+      isFavorite: true,
+      ch4IsRead: true,
+    });
+  });
+
+  test("双方向 doPushCurrentState() 実行に伴い、リモート側の新しいお気に入り・しおり・既読変更がローカル SQLite および本棚・詳細 UI へ双方向反映される（R1-30）", async ({
+    page,
+  }) => {
+    const narouNovelId = "narou:n9669bk";
+    const narouWorkUrl = "https://ncode.syosetu.com/n9669bk/";
+
+    // 1. カクヨム（beforeEach シード済み）に加えなろう作品も 30 分前タイムスタンプで同期済み状態にする
+    await page.evaluate(
+      async ({ workUrl, novelId }) => {
+        const services = window.__yommyServices!;
+        const parser = services.parserRegistry.requireParser(workUrl);
+        const parsedIndex = await services.fetchFullNovelIndex!(
+          services.httpClient,
+          parser,
+          workUrl,
+        );
+        await services.novelRepository.upsertNovelWithToc(
+          parsedIndex,
+          new Date().toISOString(),
+        );
+        await services.novelRepository.updateBookmark(novelId, 1, 0);
+        const thirtyMinAgo = new Date(Date.now() - 30 * 60_000).toISOString();
+        await services.databaseAdapter.execute(
+          "UPDATE novels SET last_read_at = ?, updated_at = ? WHERE id = ?",
+          [thirtyMinAgo, thirtyMinAgo, novelId],
+        );
+        await services.syncEngine?.sync();
+      },
+      { workUrl: narouWorkUrl, novelId: narouNovelId },
+    );
+
+    await page.goto("/");
+    await waitForServicesReady(page);
+    await waitForStartupAutoPullSettled(page);
+
+    const kakuyomuCard = page.locator('[data-testid="novel-card"]', {
+      hasText: "境界迷宮と異界の魔術師",
+    });
+    const narouCard = page.locator('[data-testid="novel-card"]', {
+      hasText: "無職転生 - 異世界行ったら本気だす",
+    });
+    await expect(kakuyomuCard).toBeVisible();
+    await expect(narouCard).toBeVisible();
+    await expect(
+      narouCard.getByTestId("novel-card-favorite-button"),
+    ).toHaveAttribute("aria-pressed", "false");
+    await expect(narouCard.getByTestId("novel-card-bookmark")).toHaveText(
+      "しおり: 第1話",
+    );
+
+    // 2. リモート（yommy_mock_gdrive_file）へ別端末による新しい変更（T1 = now - 60s）を設定
+    //    - なろう: お気に入り ON（updatedAt=T1）、第3話・進捗 0.6（lastReadAt=T1）、第1〜3話既読
+    //    - カクヨム: 第3話・進捗 0.4（lastReadAt=T1）、第3話既読（updatedAt は古いまま）
+    const pushCountBefore = await page.evaluate(
+      () => (window as SpyWindow).__yommySyncSpy?.pushCount ?? 0,
+    );
+    const remoteUpdateIso = await page.evaluate(
+      async ({ existingKakuyomuId, existingNarouId }) => {
+        const services = window.__yommyServices!;
+        const t1 = new Date(Date.now() - 60_000).toISOString();
+        const raw = localStorage.getItem("yommy_mock_gdrive_file");
+        if (!raw) throw new Error("yommy_mock_gdrive_file is missing");
+        const parsed = JSON.parse(raw) as {
+          novels: Record<
+            string,
+            {
+              isFavorite: number;
+              updatedAt: string;
+              bookmarkChapterIndex: number | null;
+              bookmarkScrollProgress?: number;
+              lastReadAt: string | null;
+              readChapterIds: string[];
+            }
+          >;
+        };
+        const kakuyomuChapters =
+          await services.chapterRepository.listChaptersByNovelId(
+            existingKakuyomuId,
+          );
+        const ch3Id = kakuyomuChapters.find(
+          (ch) => ch.chapterIndex === 3,
+        )?.remoteChapterId;
+        if (!ch3Id) throw new Error("Kakuyomu chapter 3 missing");
+
+        parsed.novels[existingKakuyomuId].bookmarkChapterIndex = 3;
+        parsed.novels[existingKakuyomuId].bookmarkScrollProgress = 0.4;
+        parsed.novels[existingKakuyomuId].lastReadAt = t1;
+        parsed.novels[existingKakuyomuId].readChapterIds = Array.from(
+          new Set([...parsed.novels[existingKakuyomuId].readChapterIds, ch3Id]),
+        );
+
+        parsed.novels[existingNarouId].isFavorite = 1;
+        parsed.novels[existingNarouId].updatedAt = t1;
+        parsed.novels[existingNarouId].bookmarkChapterIndex = 3;
+        parsed.novels[existingNarouId].bookmarkScrollProgress = 0.6;
+        parsed.novels[existingNarouId].lastReadAt = t1;
+        parsed.novels[existingNarouId].readChapterIds = ["1", "2", "3"];
+
+        localStorage.setItem("yommy_mock_gdrive_file", JSON.stringify(parsed));
+        return t1;
+      },
+      { existingKakuyomuId: SAMPLE_NOVEL_ID, existingNarouId: narouNovelId },
+    );
+
+    // 3. ローカルでカクヨムのみお気に入りトグル → notifyChanged() 経由で doPushCurrentState() のみ発火
+    const kakuyomuFavBtn = kakuyomuCard.getByTestId(
+      "novel-card-favorite-button",
+    );
+    await kakuyomuFavBtn.click();
+    await expect(kakuyomuFavBtn).toHaveAttribute("aria-pressed", "true");
+
+    // 4. Push 完了後にリモート JSON（yommy_mock_gdrive_file）へ双方向マージ結果が保存されること
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            ({ prevPushCount, kakuyomuId, narouId }) => {
+              const spy = (window as SpyWindow).__yommySyncSpy;
+              const raw = localStorage.getItem("yommy_mock_gdrive_file");
+              if (!raw) return null;
+              const parsed = JSON.parse(raw) as {
+                novels?: Record<
+                  string,
+                  {
+                    isFavorite?: number;
+                    bookmarkChapterIndex?: number | null;
+                    bookmarkScrollProgress?: number;
+                    lastReadAt?: string | null;
+                  }
+                >;
+              };
+              const k = parsed.novels?.[kakuyomuId];
+              const n = parsed.novels?.[narouId];
+              if (!k || !n) return null;
+              return {
+                pushed: (spy?.pushCount ?? 0) > prevPushCount,
+                kakuyomuFav: k.isFavorite,
+                kakuyomuBookmark: k.bookmarkChapterIndex,
+                kakuyomuProgress: k.bookmarkScrollProgress,
+                narouFav: n.isFavorite,
+                narouBookmark: n.bookmarkChapterIndex,
+                narouProgress: n.bookmarkScrollProgress,
+              };
+            },
+            {
+              prevPushCount: pushCountBefore,
+              kakuyomuId: SAMPLE_NOVEL_ID,
+              narouId: narouNovelId,
+            },
+          ),
+        { timeout: 10000 },
+      )
+      .toEqual({
+        pushed: true,
+        kakuyomuFav: 1,
+        kakuyomuBookmark: 3,
+        kakuyomuProgress: 0.4,
+        narouFav: 1,
+        narouBookmark: 3,
+        narouProgress: 0.6,
+      });
+
+    // 5. pullAndMerge() を呼ばずとも、doPushCurrentState() の Stage 1 によりローカル SQLite へ双方向反映されていること
+    const localDbAfterPush = await page.evaluate(
+      async ({ kakuyomuId, narouId }) => {
+        const services = window.__yommyServices!;
+        const k = await services.novelRepository.getNovelById(kakuyomuId);
+        const kCh3 = await services.chapterRepository.getChapter(kakuyomuId, 3);
+        const n = await services.novelRepository.getNovelById(narouId);
+        const nChs =
+          await services.chapterRepository.listChaptersByNovelId(narouId);
+        return {
+          kakuyomu: {
+            isFavorite: k?.isFavorite ?? false,
+            bookmarkChapterIndex: k?.bookmarkChapterIndex ?? null,
+            bookmarkScrollProgress: k?.bookmarkScrollProgress ?? -1,
+            lastReadAt: k?.lastReadAt ?? null,
+            ch3IsRead: kCh3?.isRead ?? false,
+          },
+          narou: {
+            isFavorite: n?.isFavorite ?? false,
+            bookmarkChapterIndex: n?.bookmarkChapterIndex ?? null,
+            bookmarkScrollProgress: n?.bookmarkScrollProgress ?? -1,
+            lastReadAt: n?.lastReadAt ?? null,
+            updatedAt: n?.updatedAt ?? null,
+            readIndexes: nChs
+              .filter((ch) => ch.isRead)
+              .map((ch) => ch.chapterIndex),
+          },
+        };
+      },
+      { kakuyomuId: SAMPLE_NOVEL_ID, narouId: narouNovelId },
+    );
+    expect(localDbAfterPush).toEqual({
+      kakuyomu: {
+        isFavorite: true,
+        bookmarkChapterIndex: 3,
+        bookmarkScrollProgress: 0.4,
+        lastReadAt: remoteUpdateIso,
+        ch3IsRead: true,
+      },
+      narou: {
+        isFavorite: true,
+        bookmarkChapterIndex: 3,
+        bookmarkScrollProgress: 0.6,
+        lastReadAt: remoteUpdateIso,
+        updatedAt: remoteUpdateIso,
+        readIndexes: [1, 2, 3],
+      },
+    });
+
+    // 6. 本棚 UI（SCR-01）がリロードなしで自動更新され、作品詳細 UI（SCR-02）にも既読・しおり・お気に入りが反映されていること
+    await expect(
+      narouCard.getByTestId("novel-card-favorite-button"),
+    ).toHaveAttribute("aria-pressed", "true");
+    await expect(narouCard.getByTestId("novel-card-bookmark")).toHaveText(
+      "しおり: 第3話",
+    );
+    await expect(kakuyomuCard.getByTestId("novel-card-bookmark")).toHaveText(
+      "しおり: 第3話",
+    );
+
+    await narouCard.getByTestId("novel-card-select").click();
+    await expect(page).toHaveURL(/\/novels\/narou(%3A|:)n9669bk$/);
+    await expect(page.getByTestId("detail-resume-button")).toHaveText(
+      "続きから読む（第3話）",
+    );
+    await expect(
+      page.getByTestId("detail-favorite-toggle-button"),
+    ).toHaveAttribute("aria-pressed", "true");
+    await expect(
+      page.getByTestId("episode-item").nth(2).getByTestId("episode-read-badge"),
+    ).toBeVisible();
+  });
+
+  test("実効 scroll モード（横書き）での同一話 <20% サイレント適用・>=20% 競合ダイアログ（ページ番号なし）・in-place DOM スクロール復元および R1-12 同値境界再復元が機能する（AC-RD-31, AC-RD-39, R1-30）", async ({
+    page,
+  }) => {
+    // 1. 横書き・連続スクロール設定かつ十分な縦スクロール量が発生するビューポートで第2話を開く
+    await page.setViewportSize({ width: 390, height: 500 });
+    await page.evaluate(async (novelId) => {
+      const services = window.__yommyServices!;
+      await services.settingsRepository.updateReaderSettings({
+        writingMode: "horizontal-tb",
+        pagingMode: "scroll",
+      });
+      await services.novelRepository.updateBookmark(novelId, 2, 0);
+      const past = new Date(Date.now() - 30 * 60_000).toISOString();
+      await services.databaseAdapter.execute(
+        "UPDATE novels SET last_read_at = ?, updated_at = ? WHERE id = ?",
+        [past, past, novelId],
+      );
+      await services.syncEngine?.sync();
+    }, SAMPLE_NOVEL_ID);
+
+    await page.goto(
+      `/novels/${encodeURIComponent(SAMPLE_NOVEL_ID)}/chapters/2`,
+    );
+    await waitForServicesReady(page);
+    const readerView = page.getByTestId("reader-view");
+    await expect(readerView).toBeVisible();
+    await expect(readerView).toHaveAttribute(
+      "data-writing-mode",
+      "horizontal-tb",
+    );
+    await expect(readerView).toHaveAttribute(
+      "data-effective-paging-mode",
+      "scroll",
+    );
+
+    await expect
+      .poll(() =>
+        readerView.evaluate((el) => el.scrollHeight - el.clientHeight),
+      )
+      .toBeGreaterThan(300);
+    const maxScroll = await readerView.evaluate(
+      (el) => el.scrollHeight - el.clientHeight,
+    );
+    expect(await readerView.evaluate((el) => el.scrollTop)).toBe(0);
+
+    await installMockVisibilityClock(page);
+
+    // 2. < 20% ズレ（0.0 -> 0.15）はダイアログ非表示でサイレント適用され、実 DOM scrollTop へ反映されること
+    const iso15 = await page.evaluate(() =>
+      new Date(Date.now() - 120_000).toISOString(),
+    );
+    await setMockRemoteState(page, {
+      bookmarkChapterIndex: 2,
+      bookmarkScrollProgress: 0.15,
+      lastReadAtIso: iso15,
+    });
+    await triggerVisibilityChange(page, "hidden");
+    await triggerVisibilityChange(page, "visible", 65_000);
+
+    await expect
+      .poll(() =>
+        page.evaluate(async (novelId) => {
+          const novel =
+            await window.__yommyServices!.novelRepository.getNovelById(novelId);
+          return {
+            progress: novel?.bookmarkScrollProgress ?? -1,
+            lastReadAt: novel?.lastReadAt ?? null,
+          };
+        }, SAMPLE_NOVEL_ID),
+      )
+      .toEqual({ progress: 0.15, lastReadAt: iso15 });
+    await expect(
+      page.getByTestId("bookmark-conflict-dialog"),
+    ).not.toBeVisible();
+    const expectedScrollTop15 = 0.15 * maxScroll;
+    await expect
+      .poll(() =>
+        readerView.evaluate(
+          (el, expected) =>
+            el.scrollTop > 0 && Math.abs(el.scrollTop - expected) <= 5,
+          expectedScrollTop15,
+        ),
+      )
+      .toBe(true);
+
+    // 3. >= 20% ズレ（0.15 -> 0.75）はページ番号を含まない「第2話（75%）」ラベルで競合ダイアログが表示され、
+    //    「移動する」押下で URL 遷移なしの in-place DOM scrollTop 復元が行われること
+    await advanceMockClock(page, 10_000);
+    const iso75 = await page.evaluate(() =>
+      new Date(Date.now() - 90_000).toISOString(),
+    );
+    await setMockRemoteState(page, {
+      bookmarkChapterIndex: 2,
+      bookmarkScrollProgress: 0.75,
+      lastReadAtIso: iso75,
+    });
+    await triggerVisibilityChange(page, "hidden");
+    await triggerVisibilityChange(page, "visible", 65_000);
+
+    const dialog = page.getByTestId("bookmark-conflict-dialog");
+    await expect(dialog).toBeVisible({ timeout: 10000 });
+    const message = page.getByTestId("bookmark-conflict-message");
+    await expect(message).toContainText("第2話（75%）");
+    await expect(message).toContainText("第2話（15%）");
+    await expect(message).not.toContainText("ページ目");
+    await expect(page.getByTestId("bookmark-conflict-keep-button")).toHaveText(
+      "第2話（15%）のまま読む",
+    );
+    const moveButton = page.getByTestId("bookmark-conflict-move-button");
+    await expect(moveButton).toHaveText("第2話（75%）へ移動する");
+
+    await moveButton.click();
+    await expect(dialog).not.toBeVisible();
+    await expect(page).toHaveURL(
+      /\/novels\/kakuyomu(%3A|:)16817330658027210412\/chapters\/2$/,
+    );
+
+    const expectedScrollTop75 = 0.75 * maxScroll;
+    await expect
+      .poll(() =>
+        readerView.evaluate(
+          (el, expected) =>
+            el.scrollTop > 0 && Math.abs(el.scrollTop - expected) <= 5,
+          expectedScrollTop75,
+        ),
+      )
+      .toBe(true);
+    const dbAfterMove75 = await page.evaluate(async (novelId) => {
+      const novel =
+        await window.__yommyServices!.novelRepository.getNovelById(novelId);
+      return {
+        bookmarkChapterIndex: novel?.bookmarkChapterIndex ?? null,
+        bookmarkScrollProgress: novel?.bookmarkScrollProgress ?? -1,
+        lastReadAt: novel?.lastReadAt ?? null,
+      };
+    }, SAMPLE_NOVEL_ID);
+    expect(dbAfterMove75).toEqual({
+      bookmarkChapterIndex: 2,
+      bookmarkScrollProgress: 0.75,
+      lastReadAt: iso75,
+    });
+
+    // 4. R1-12 同値境界検証:
+    //    initialScrollProgress が 0.75 のままユーザーが先頭（0.0）へ手動スクロールした後、
+    //    再び remoteScrollProgress = 0.75（initialScrollProgress と同値）で競合「移動する」を選択しても、
+    //    scrollRestoreKey インクリメントにより実 DOM scrollTop が 0 から 75% 位置へ確実に再復元されること
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+    );
+    await readerView.evaluate((el) => {
+      el.scrollTop = 0;
+      el.dispatchEvent(new Event("scroll"));
+    });
+    await expect
+      .poll(() =>
+        page.evaluate(async (novelId) => {
+          const novel =
+            await window.__yommyServices!.novelRepository.getNovelById(novelId);
+          return novel?.bookmarkScrollProgress ?? -1;
+        }, SAMPLE_NOVEL_ID),
+      )
+      .toBe(0);
+    expect(await readerView.evaluate((el) => el.scrollTop)).toBe(0);
+
+    await triggerVisibilityChange(page, "hidden");
+    await expect
+      .poll(() =>
+        page.evaluate((novelId) => {
+          const raw = localStorage.getItem("yommy_mock_gdrive_file");
+          if (!raw) return -1;
+          const parsed = JSON.parse(raw) as {
+            novels?: Record<string, { bookmarkScrollProgress?: number }>;
+          };
+          return parsed.novels?.[novelId]?.bookmarkScrollProgress ?? -1;
+        }, SAMPLE_NOVEL_ID),
+      )
+      .toBe(0);
+
+    await advanceMockClock(page, 10_000);
+    const iso75Again = await page.evaluate(() =>
+      new Date(Date.now() - 1_000).toISOString(),
+    );
+    await setMockRemoteState(page, {
+      bookmarkChapterIndex: 2,
+      bookmarkScrollProgress: 0.75,
+      lastReadAtIso: iso75Again,
+    });
+    await triggerVisibilityChange(page, "visible", 65_000);
+
+    await expect(dialog).toBeVisible({ timeout: 10000 });
+    await expect(message).toContainText("第2話（75%）");
+    await expect(message).toContainText("第2話（0%）");
+    await expect(message).not.toContainText("ページ目");
+    expect(await readerView.evaluate((el) => el.scrollTop)).toBe(0);
+
+    await moveButton.click();
+    await expect(dialog).not.toBeVisible();
+    await expect
+      .poll(() =>
+        readerView.evaluate(
+          (el, expected) =>
+            el.scrollTop > 0 && Math.abs(el.scrollTop - expected) <= 5,
+          expectedScrollTop75,
+        ),
+      )
+      .toBe(true);
+    const dbAfterEqualMove = await page.evaluate(async (novelId) => {
+      const novel =
+        await window.__yommyServices!.novelRepository.getNovelById(novelId);
+      return {
+        bookmarkChapterIndex: novel?.bookmarkChapterIndex ?? null,
+        bookmarkScrollProgress: novel?.bookmarkScrollProgress ?? -1,
+        lastReadAt: novel?.lastReadAt ?? null,
+      };
+    }, SAMPLE_NOVEL_ID);
+    expect(dbAfterEqualMove).toEqual({
+      bookmarkChapterIndex: 2,
+      bookmarkScrollProgress: 0.75,
+      lastReadAt: iso75Again,
+    });
   });
 });
