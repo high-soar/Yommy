@@ -1895,4 +1895,190 @@ test.describe("SCN-01: 小説リーダー縦貫通・組版設定・前後話遷
     await expect(readerError).toBeVisible();
     await expect(readerError).toContainText("第3話の取得に失敗しました");
   });
+
+  test("設定画面（SCR-05）で設定保存が失敗した場合に直前値へロールバックし settings-error-alert を表示、復旧後の再操作でエラー解消と永続化が成功すること (AC-ST-07)", async ({
+    page,
+  }) => {
+    type Scn01SettingsErrorWindow = Window & {
+      __yommyOrigUpdateReaderSettings?: NonNullable<
+        typeof window.__yommyServices
+      >["settingsRepository"]["updateReaderSettings"];
+      __yommySettingsSaveFailCount?: number;
+    };
+
+    // 1. 下部タブ「設定」から設定画面（SCR-05: /settings）へ遷移
+    await page.getByTestId("tab-settings").click();
+    await expect(page).toHaveURL("/settings");
+
+    const settingsPage = page.getByTestId("settings-page");
+    const samplePreview = page.getByTestId("sample-text-preview");
+    const themeLight = page.getByTestId("theme-light");
+    const themeDark = page.getByTestId("theme-dark");
+    const fontFamilySelect = page.getByTestId("font-family-select");
+    const settingsErrorAlert = page.getByTestId("settings-error-alert");
+
+    await expect(settingsPage).toBeVisible();
+    await expect(samplePreview).toBeVisible();
+
+    // 変更前の初期UI状態とエラー非表示を確認
+    await expect(themeLight).toHaveAttribute("aria-pressed", "true");
+    await expect(themeDark).toHaveAttribute("aria-pressed", "false");
+    await expect(settingsPage).toHaveAttribute("data-theme", "light");
+    await expect(samplePreview).toHaveAttribute("data-theme", "light");
+    await expect(fontFamilySelect).toHaveValue("biz-ud-mincho");
+    await expect(samplePreview).toHaveAttribute(
+      "data-font-family",
+      "biz-ud-mincho",
+    );
+    await expect(settingsErrorAlert).toHaveCount(0);
+
+    // 2. settingsRepository.updateReaderSettings を一時的に reject するようラップし、try/finally で確実に復元
+    await page.evaluate(() => {
+      const services = window.__yommyServices!;
+      const win = window as Scn01SettingsErrorWindow;
+      const origUpdate = services.settingsRepository.updateReaderSettings.bind(
+        services.settingsRepository,
+      );
+      win.__yommyOrigUpdateReaderSettings = origUpdate;
+      win.__yommySettingsSaveFailCount = 0;
+      services.settingsRepository.updateReaderSettings = async () => {
+        win.__yommySettingsSaveFailCount =
+          (win.__yommySettingsSaveFailCount ?? 0) + 1;
+        throw new Error(
+          `設定の保存に失敗しました（テスト用DBエラー #${win.__yommySettingsSaveFailCount}）`,
+        );
+      };
+    });
+
+    try {
+      // (a) テーマ変更（light -> dark）が永続化失敗した場合のロールバックとアラート表示
+      await themeDark.click();
+
+      await expect
+        .poll(() =>
+          page.evaluate(
+            () =>
+              (window as Scn01SettingsErrorWindow)
+                .__yommySettingsSaveFailCount ?? 0,
+          ),
+        )
+        .toBe(1);
+
+      await expect(settingsErrorAlert).toBeVisible();
+      await expect(settingsErrorAlert).toHaveAttribute("role", "alert");
+      await expect(settingsErrorAlert).toContainText(
+        "設定の保存に失敗しました（テスト用DBエラー #1）",
+      );
+
+      // UI 選択状態およびプレビューが変更前（light）へロールバックされていること
+      await expect(themeLight).toHaveAttribute("aria-pressed", "true");
+      await expect(themeDark).toHaveAttribute("aria-pressed", "false");
+      await expect(settingsPage).toHaveAttribute("data-theme", "light");
+      await expect(samplePreview).toHaveAttribute("data-theme", "light");
+
+      // SQLite 上の値も変更前のまま保持されていること
+      const persistedAfterThemeFail = await page.evaluate(async () => {
+        const settings =
+          await window.__yommyServices!.settingsRepository.getReaderSettings();
+        return {
+          theme: settings.theme,
+          fontFamily: settings.fontFamily,
+        };
+      });
+      expect(persistedAfterThemeFail).toEqual({
+        theme: "light",
+        fontFamily: "biz-ud-mincho",
+      });
+
+      // (b) フォント種別変更（biz-ud-mincho -> klee）が永続化失敗した場合のロールバックとアラート更新
+      await fontFamilySelect.selectOption("klee");
+
+      await expect
+        .poll(() =>
+          page.evaluate(
+            () =>
+              (window as Scn01SettingsErrorWindow)
+                .__yommySettingsSaveFailCount ?? 0,
+          ),
+        )
+        .toBe(2);
+
+      await expect(settingsErrorAlert).toBeVisible();
+      await expect(settingsErrorAlert).toHaveAttribute("role", "alert");
+      await expect(settingsErrorAlert).toContainText(
+        "設定の保存に失敗しました（テスト用DBエラー #2）",
+      );
+
+      await expect(fontFamilySelect).toHaveValue("biz-ud-mincho");
+      await expect(samplePreview).toHaveAttribute(
+        "data-font-family",
+        "biz-ud-mincho",
+      );
+
+      const persistedAfterFontFail = await page.evaluate(async () => {
+        const settings =
+          await window.__yommyServices!.settingsRepository.getReaderSettings();
+        return {
+          theme: settings.theme,
+          fontFamily: settings.fontFamily,
+        };
+      });
+      expect(persistedAfterFontFail).toEqual({
+        theme: "light",
+        fontFamily: "biz-ud-mincho",
+      });
+    } finally {
+      if (!page.isClosed()) {
+        await page.evaluate(() => {
+          const services = window.__yommyServices;
+          const win = window as Scn01SettingsErrorWindow;
+          if (services && win.__yommyOrigUpdateReaderSettings) {
+            services.settingsRepository.updateReaderSettings =
+              win.__yommyOrigUpdateReaderSettings;
+          }
+          delete win.__yommyOrigUpdateReaderSettings;
+          delete win.__yommySettingsSaveFailCount;
+        });
+      }
+    }
+
+    // 3. 元メソッド復元後の再操作ではエラー表示が消え、UI・SQLite ともに正常保存されること
+    await themeDark.click();
+
+    await expect(settingsErrorAlert).toHaveCount(0);
+    await expect(themeDark).toHaveAttribute("aria-pressed", "true");
+    await expect(themeLight).toHaveAttribute("aria-pressed", "false");
+    await expect(settingsPage).toHaveAttribute("data-theme", "dark");
+    await expect(samplePreview).toHaveAttribute("data-theme", "dark");
+
+    await fontFamilySelect.selectOption("klee");
+    await expect(fontFamilySelect).toHaveValue("klee");
+    await expect(samplePreview).toHaveAttribute("data-font-family", "klee");
+
+    await expect
+      .poll(() =>
+        page.evaluate(async () => {
+          const settings =
+            await window.__yommyServices!.settingsRepository.getReaderSettings();
+          return {
+            theme: settings.theme,
+            fontFamily: settings.fontFamily,
+          };
+        }),
+      )
+      .toEqual({
+        theme: "dark",
+        fontFamily: "klee",
+      });
+
+    // リロード後もエラー非表示のまま正常保存値が復元されること
+    await page.reload();
+    await waitForServicesReady(page);
+    await expect(page.getByTestId("settings-error-alert")).toHaveCount(0);
+    await expect(page.getByTestId("theme-dark")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await expect(page.getByTestId("font-family-select")).toHaveValue("klee");
+  });
 });

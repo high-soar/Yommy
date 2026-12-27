@@ -44,9 +44,16 @@ test.describe("SCN-07: 内蔵ブラウザ画面（SCR-04）による目次・本
     await waitForServicesReady(page);
   });
 
-  test("SCN-07-01: 作品詳細（SCR-02）→「内蔵ブラウザで開く」（TR-09）→ SCR-04 で目次 DOM インポート → SCR-02 へ自動遷移（TR-11）し、目次・作品情報が更新反映される E2E 検証", async ({
+  test("SCN-07-01: 作品詳細（SCR-02）→「内蔵ブラウザで開く」（TR-09）→ SCR-04 全画面シェル・下部4タブバー描画（AC-WV-01）・ネイティブWebView起動（AC-WV-03）・目次 DOM インポート → SCR-02 へ自動遷移（TR-11）し、目次・作品情報が更新反映される E2E 検証", async ({
     page,
   }) => {
+    type Scn07WebViewOpenSpyWindow = Window & {
+      __yommyOrigWebViewOpen?: NonNullable<
+        typeof window.__yommyServices
+      >["webViewDomBridge"]["open"];
+      __yommyWebViewOpenCalls?: Array<{ url: string; title?: string }>;
+    };
+
     const sampleWorkUrl = "https://kakuyomu.jp/works/1177354054881162325";
     const novelId = "kakuyomu:1177354054881162325";
 
@@ -111,7 +118,7 @@ test.describe("SCN-07: 内蔵ブラウザ画面（SCR-04）による目次・本
     await expect(openWebviewBtn).toBeVisible();
     await openWebviewBtn.click();
 
-    // 4. 内蔵ブラウザ画面 (SCR-04) への遷移確認
+    // 4. 内蔵ブラウザ画面 (SCR-04) への遷移確認および全画面シェル・下部4タブバー描画検証 (AC-WV-01)
     await expect(page).toHaveURL(
       new RegExp(
         `/browser\\?url=${encodeURIComponent(sampleWorkUrl)}&novelId=${encodeURIComponent(novelId)}`,
@@ -119,9 +126,101 @@ test.describe("SCN-07: 内蔵ブラウザ画面（SCR-04）による目次・本
     );
     const webviewImportPage = page.getByTestId("webview-import-page");
     await expect(webviewImportPage).toBeVisible();
+    await expect(webviewImportPage).toHaveClass(/h-dvh/);
 
+    const hasWindowScroll = await page.evaluate(
+      () => document.documentElement.scrollHeight > window.innerHeight,
+    );
+    expect(hasWindowScroll).toBe(false);
+
+    // 固定ヘッダー・アクションバー・中央プレビュー領域の描画確認
+    await expect(page.getByTestId("browser-back-button")).toBeVisible();
     const urlInput = page.getByTestId("browser-url-input");
+    await expect(urlInput).toBeVisible();
     await expect(urlInput).toHaveValue(sampleWorkUrl);
+    await expect(page.getByTestId("browser-navigate-button")).toBeVisible();
+    const openNativeBrowserBtn = page.getByTestId("open-native-browser-button");
+    await expect(openNativeBrowserBtn).toBeVisible();
+    await expect(openNativeBrowserBtn).toBeEnabled();
+    await expect(page.getByTestId("browser-preview-area")).toBeVisible();
+
+    // 下部共通 4 タブバー（BottomTabBar）が重複なく 1 つ描画され、4 タブ表示・所属タブ（本棚）選択状態であること
+    const bottomTabBars = page.getByTestId("bottom-tab-bar");
+    await expect(bottomTabBars).toHaveCount(1);
+    const scr04BottomTabBar = webviewImportPage.getByTestId("bottom-tab-bar");
+    await expect(scr04BottomTabBar).toBeVisible();
+    await expect(scr04BottomTabBar).toHaveAttribute("role", "tablist");
+
+    const tabBookshelf = scr04BottomTabBar.getByTestId("tab-bookshelf");
+    const tabSearch = scr04BottomTabBar.getByTestId("tab-search");
+    const tabRanking = scr04BottomTabBar.getByTestId("tab-ranking");
+    const tabSettings = scr04BottomTabBar.getByTestId("tab-settings");
+    await expect(tabBookshelf).toBeVisible();
+    await expect(tabSearch).toBeVisible();
+    await expect(tabRanking).toBeVisible();
+    await expect(tabSettings).toBeVisible();
+    await expect(tabBookshelf).toHaveAttribute("aria-selected", "true");
+    await expect(tabSearch).toHaveAttribute("aria-selected", "false");
+    await expect(tabRanking).toHaveAttribute("aria-selected", "false");
+    await expect(tabSettings).toHaveAttribute("aria-selected", "false");
+
+    // 4b. 「内蔵ブラウザで直接操作」（open-native-browser-button）押下で WebViewDomBridge.open() が期待 URL 引数で呼ばれること (AC-WV-03)
+    await page.evaluate(() => {
+      const services = window.__yommyServices!;
+      const win = window as Scn07WebViewOpenSpyWindow;
+      const bridge = services.webViewDomBridge;
+      const origOpen = bridge.open.bind(bridge);
+      win.__yommyOrigWebViewOpen = origOpen;
+      win.__yommyWebViewOpenCalls = [];
+      bridge.open = async (options) => {
+        win.__yommyWebViewOpenCalls!.push({
+          url: options.url,
+          title: options.title,
+        });
+        return origOpen(options);
+      };
+    });
+
+    try {
+      await openNativeBrowserBtn.click();
+
+      await expect
+        .poll(() =>
+          page.evaluate(() => {
+            const win = window as Scn07WebViewOpenSpyWindow;
+            const bridge = window.__yommyServices?.webViewDomBridge as
+              MockWebViewDomBridge | undefined;
+            return {
+              callCount: win.__yommyWebViewOpenCalls?.length ?? 0,
+              calls: win.__yommyWebViewOpenCalls ?? [],
+              isOpened: bridge?.isOpened() ?? false,
+              currentUrl: bridge?.getCurrentOptions()?.url ?? null,
+            };
+          }),
+        )
+        .toEqual({
+          callCount: 1,
+          calls: [{ url: sampleWorkUrl, title: undefined }],
+          isOpened: true,
+          currentUrl: sampleWorkUrl,
+        });
+
+      // Web 環境ではエラーを出さずモックプレビュー領域が維持されること
+      await expect(page.getByTestId("browser-error")).toHaveCount(0);
+      await expect(page.getByTestId("browser-preview-area")).toBeVisible();
+    } finally {
+      if (!page.isClosed()) {
+        await page.evaluate(() => {
+          const services = window.__yommyServices;
+          const win = window as Scn07WebViewOpenSpyWindow;
+          if (services && win.__yommyOrigWebViewOpen) {
+            services.webViewDomBridge.open = win.__yommyOrigWebViewOpen;
+          }
+          delete win.__yommyOrigWebViewOpen;
+          delete win.__yommyWebViewOpenCalls;
+        });
+      }
+    }
 
     // 5. MockWebViewDomBridge に更新された目次 DOM（新版タイトル・新エピソード追加）を設定
     const updatedHtml = `<!doctype html>
