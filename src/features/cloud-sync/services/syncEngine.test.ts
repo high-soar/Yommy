@@ -7085,7 +7085,7 @@ describe("syncEngine", () => {
         getActiveNovelId: () => novelId,
         evaluateRemoteBookmark: () => "apply",
         flushPendingBookmark: flushPendingMock,
-      } as Parameters<SyncEngine["registerActiveReaderHandler"]>[0]);
+      });
 
       // 事前の保留 Push を作成（古い進捗 0.2 時点）
       void engine.notifyChanged(10_000);
@@ -7121,7 +7121,7 @@ describe("syncEngine", () => {
           await novelRepo.updateBookmark(novelId, 1, 0.92);
           void engine.notifyChanged();
         },
-      } as Parameters<SyncEngine["registerActiveReaderHandler"]>[0]);
+      });
 
       await engine.flushDebouncedPush();
       expect(pushFileSpy).toHaveBeenCalledTimes(1);
@@ -7138,7 +7138,7 @@ describe("syncEngine", () => {
         flushPendingBookmark: async () => {
           throw new Error("flush bookmark failed");
         },
-      } as Parameters<SyncEngine["registerActiveReaderHandler"]>[0]);
+      });
 
       void engine.notifyChanged(10_000);
       await engine.flushDebouncedPush();

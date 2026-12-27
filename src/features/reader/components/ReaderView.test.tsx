@@ -2067,13 +2067,7 @@ describe("ReaderView", () => {
           onScrollProgressChange: onProgress,
           scrollRestoreKey: 0,
         };
-        const { rerender } = render(
-          <ReaderView
-            {...(horizontalBaseProps as React.ComponentProps<
-              typeof ReaderView
-            >)}
-          />,
-        );
+        const { rerender } = render(<ReaderView {...horizontalBaseProps} />);
 
         const container = screen.getByTestId("reader-view");
         mockElementDimensions(container, {
@@ -2092,14 +2086,7 @@ describe("ReaderView", () => {
         onProgress.mockClear();
 
         // initialScrollProgress は 0.4 のまま scrollRestoreKey を 0 -> 1 へ更新
-        rerender(
-          <ReaderView
-            {...({
-              ...horizontalBaseProps,
-              scrollRestoreKey: 1,
-            } as React.ComponentProps<typeof ReaderView>)}
-          />,
-        );
+        rerender(<ReaderView {...horizontalBaseProps} scrollRestoreKey={1} />);
         expect(container.scrollTop).toBe(400);
         // プログラム的復元直後の scroll イベントは onScrollProgressChange を発火させないこと
         fireEvent.scroll(container);
@@ -2118,11 +2105,9 @@ describe("ReaderView", () => {
         // 2) 横書き initialScrollProgress=0 境界でも scrollRestoreKey 更新で scrollTop が 0 へ再復元されること
         rerender(
           <ReaderView
-            {...({
-              ...horizontalBaseProps,
-              initialScrollProgress: 0,
-              scrollRestoreKey: 1,
-            } as React.ComponentProps<typeof ReaderView>)}
+            {...horizontalBaseProps}
+            initialScrollProgress={0}
+            scrollRestoreKey={1}
           />,
         );
         act(() => {
@@ -2134,11 +2119,9 @@ describe("ReaderView", () => {
         onProgress.mockClear();
         rerender(
           <ReaderView
-            {...({
-              ...horizontalBaseProps,
-              initialScrollProgress: 0,
-              scrollRestoreKey: 2,
-            } as React.ComponentProps<typeof ReaderView>)}
+            {...horizontalBaseProps}
+            initialScrollProgress={0}
+            scrollRestoreKey={2}
           />,
         );
         expect(container.scrollTop).toBe(0);
@@ -2161,11 +2144,7 @@ describe("ReaderView", () => {
           onScrollProgressChange: onProgress,
           scrollRestoreKey: 2,
         };
-        rerender(
-          <ReaderView
-            {...(verticalBaseProps as React.ComponentProps<typeof ReaderView>)}
-          />,
-        );
+        rerender(<ReaderView {...verticalBaseProps} />);
         act(() => {
           while (rafCallbacks.length > 0) {
             rafCallbacks.shift()?.(0);
@@ -2174,14 +2153,7 @@ describe("ReaderView", () => {
         container.scrollLeft = -850;
         onProgress.mockClear();
 
-        rerender(
-          <ReaderView
-            {...({
-              ...verticalBaseProps,
-              scrollRestoreKey: 3,
-            } as React.ComponentProps<typeof ReaderView>)}
-          />,
-        );
+        rerender(<ReaderView {...verticalBaseProps} scrollRestoreKey={3} />);
         expect(container.scrollLeft).toBe(-400);
         fireEvent.scroll(container);
         expect(onProgress).not.toHaveBeenCalled();

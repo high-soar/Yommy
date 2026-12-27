@@ -2304,15 +2304,15 @@ describe("ReaderPage", () => {
         .spyOn(ReaderViewModule, "ReaderView")
         .mockImplementation(() => null);
 
-      const propsWithKey = {
-        ...createDefaultProps({
-          pagingMode: "scroll",
-          initialScrollProgress: 0.4,
-        }),
-        scrollRestoreKey: 3,
-      } as React.ComponentProps<typeof ReaderPage>;
-
-      render(<ReaderPage {...propsWithKey} />);
+      render(
+        <ReaderPage
+          {...createDefaultProps({
+            pagingMode: "scroll",
+            initialScrollProgress: 0.4,
+            scrollRestoreKey: 3,
+          })}
+        />,
+      );
 
       expect(viewSpy).toHaveBeenCalledWith(
         expect.objectContaining({
