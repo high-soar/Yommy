@@ -6777,125 +6777,281 @@ describe("createCacheScheduler", () => {
     });
 
     it("high 割り込み時は AbortSignal(reason: 'preempted') で中断し先頭再投入して自動再試行すること（呼び出し元 Promise は pending 維持・null 非返却・タイムスタンプ非更新）", async () => {
-      const novel = await seedNovel(novelRepo, chapterRepo, {
-        workId: "rl-high-preempt",
-        chapterCount: 2,
-      });
-      const http = new MockHttpClient();
-      http.setResponse(
-        `https://kakuyomu.jp/works/rl-high-preempt/episodes/ep-1`,
-        async () => ({
-          status: 200,
-          url: "https://kakuyomu.jp/works/rl-high-preempt/episodes/ep-1",
-          headers: {},
-          html: episodeHtml(1),
-        }),
-      );
-      const sched = createCacheScheduler({
-        novelRepository: novelRepo,
-        chapterRepository: chapterRepo,
-        queueRepository: queueRepo,
-        httpClient: http,
-        parserRegistry: createDefaultParserRegistry(),
-        prefetchIntervalMs: 0,
-      });
+      vi.useFakeTimers();
+      try {
+        const baseNow = Date.now();
+        vi.setSystemTime(baseNow);
 
-      const events: string[] = [];
-      const reasons: unknown[] = [];
-      let attempt = 0;
-      let notifyFirstStarted!: () => void;
-      const onFirstStarted = new Promise<void>((r) => {
-        notifyFirstStarted = r;
-      });
-      let resolved = false;
-
-      const taskPromise = sched
-        .runRateLimitedTask(
-          async (signal) => {
-            attempt += 1;
-            const currentAttempt = attempt;
-            events.push(`rl:start:${currentAttempt}`);
-            if (currentAttempt === 1) {
-              return await new Promise<string>((_resolve, reject) => {
-                signal.addEventListener(
-                  "abort",
-                  () => {
-                    reasons.push(signal.reason);
-                    events.push("rl:abort:1");
-                    reject(signal.reason);
-                  },
-                  { once: true },
-                );
-                notifyFirstStarted();
-              });
-            }
-            events.push("rl:done:2");
-            return "retried-ok";
-          },
-          { novelId: novel.id },
-        )
-        .then((v) => {
-          resolved = true;
-          return v;
+        // 第1話はフレッシュキャッシュ済み（high 実行時に HTTP 発生せず lastNetworkRequestCompletedAt 非更新）、
+        // 第2話は未キャッシュ（high 実行時に HTTP 発生し high 完了時刻で lastNetworkRequestCompletedAt 更新）
+        const novel = await seedNovel(novelRepo, chapterRepo, {
+          workId: "rl-high-preempt",
+          chapterCount: 2,
+          cachedIndexes: [1],
+          downloadedAtByIndex: () => new Date(baseNow).toISOString(),
         });
 
-      await onFirstStarted;
+        // 検証 1: high が HTTP 通信を行わない（フレッシュキャッシュ済み）場合、
+        // Task A の中断（attemptSignal.aborted === true）で lastNetworkRequestCompletedAt が更新されず、
+        // prefetchIntervalMs: 1500 設定下でも不要な 1500ms 待機なしで Task B より先に先頭再投入・再試行されること
+        const http1 = new MockHttpClient();
+        const sched1 = createCacheScheduler({
+          novelRepository: novelRepo,
+          chapterRepository: chapterRepo,
+          queueRepository: queueRepo,
+          httpClient: http1,
+          parserRegistry: createDefaultParserRegistry(),
+          prefetchIntervalMs: 1500,
+        });
 
-      const highPromise = sched.enqueuePrefetch({
-        novelId: novel.id,
-        chapterIndexes: [1],
-        priority: "high",
-      });
+        const events1: string[] = [];
+        const timestamps1: Record<string, number> = {};
+        const reasons1: unknown[] = [];
+        let attemptA = 0;
+        let notifyAStarted!: () => void;
+        const onAStarted = new Promise<void>((r) => {
+          notifyAStarted = r;
+        });
+        let resolvedA = false;
 
-      // 中断直後はまだ resolve していない
-      await highPromise;
-      const finalValue = await taskPromise;
-      expect(resolved).toBe(true);
-      expect(finalValue).toBe("retried-ok");
-      expect(attempt).toBe(2);
-      expect(reasons).toEqual(["preempted"]);
-      expect(events).toEqual([
-        "rl:start:1",
-        "rl:abort:1",
-        "rl:start:2",
-        "rl:done:2",
-      ]);
+        const taskAPromise = sched1
+          .runRateLimitedTask(
+            async (signal) => {
+              attemptA += 1;
+              const currentAttempt = attemptA;
+              events1.push(`A:start:${currentAttempt}`);
+              timestamps1[`A:start:${currentAttempt}`] = Date.now();
+              if (currentAttempt === 1) {
+                return await new Promise<string>((_resolve, reject) => {
+                  signal.addEventListener(
+                    "abort",
+                    () => {
+                      reasons1.push(signal.reason);
+                      events1.push("A:abort:1");
+                      reject(signal.reason);
+                    },
+                    { once: true },
+                  );
+                  notifyAStarted();
+                });
+              }
+              events1.push("A:done:2");
+              return "retried-ok";
+            },
+            { novelId: novel.id },
+          )
+          .then((v) => {
+            resolvedA = true;
+            return v;
+          });
 
-      // 中断中に別のタスクが enqueue されても再試行は先頭で先に走る
-      let sleepStarted!: () => void;
-      const onSleepStarted = new Promise<void>((r) => {
-        sleepStarted = r;
-      });
-      const sched2 = createCacheScheduler({
-        novelRepository: novelRepo,
-        chapterRepository: chapterRepo,
-        queueRepository: queueRepo,
-        httpClient: http,
-        parserRegistry: createDefaultParserRegistry(),
-        prefetchIntervalMs: 5000,
-      });
-      const order2: string[] = [];
-      let rl2Calls = 0;
-      await sched2.runRateLimitedTask(async () => "prime");
-      const rlSleepP = sched2.runRateLimitedTask(async () => {
-        rl2Calls += 1;
-        order2.push(`rl:${rl2Calls}`);
-        return "slept-ok";
-      });
-      // prime 直後で sleep 中に入っているタイミングで medium 割り込み
-      setTimeout(() => sleepStarted(), 10);
-      await onSleepStarted;
-      const mediumP = sched2.enqueuePrefetch({
-        novelId: novel.id,
-        chapterIndexes: [2],
-        priority: "medium",
-      });
-      expect(rl2Calls).toBe(0);
-      expect(order2).toEqual([]);
-      sched2.dispose();
-      await Promise.allSettled([rlSleepP, mediumP]);
+        await onAStarted;
+        // 500ms 経過時点で high 割り込み（この時点で lastNetworkRequestCompletedAt === null）
+        await vi.advanceTimersByTimeAsync(500);
 
-      sched.dispose();
+        const highFreshPromise = sched1.enqueuePrefetch({
+          novelId: novel.id,
+          chapterIndexes: [1],
+          priority: "high",
+        });
+
+        // 中断直後は呼び出し元 Promise が pending のままで、直後に後続 Task B を投入する
+        expect(resolvedA).toBe(false);
+        const taskBPromise = sched1.runRateLimitedTask(
+          async () => {
+            events1.push("B:start");
+            timestamps1["B:start"] = Date.now();
+            events1.push("B:done");
+            return "b-ok";
+          },
+          { novelId: novel.id },
+        );
+
+        // high（キャッシュヒット）完了後、lastNetworkRequestCompletedAt は未更新のままなので
+        // 1500ms 待機なしで Task A が即座（baseNow + 500）に先頭再投入・再試行されること
+        await highFreshPromise;
+        await vi.advanceTimersByTimeAsync(0);
+        expect(resolvedA).toBe(true);
+        const finalA = await taskAPromise;
+        expect(finalA).toBe("retried-ok");
+        expect(attemptA).toBe(2);
+        expect(reasons1).toEqual(["preempted"]);
+        expect(timestamps1["A:start:1"]).toBe(baseNow);
+        expect(timestamps1["A:start:2"]).toBe(baseNow + 500);
+        // Task A 再試行完了時点では Task B は 1500ms 待機中のため未開始であること
+        expect(events1).toEqual([
+          "A:start:1",
+          "A:abort:1",
+          "A:start:2",
+          "A:done:2",
+        ]);
+
+        // Task A の正常完了時刻（baseNow + 500）を基準に 1499ms では Task B 未開始、+1ms（1500ms）で開始すること
+        await vi.advanceTimersByTimeAsync(1499);
+        expect(events1).not.toContain("B:start");
+        await vi.advanceTimersByTimeAsync(1);
+        expect(await taskBPromise).toBe("b-ok");
+        expect(timestamps1["B:start"]).toBe(baseNow + 2000);
+        expect(events1).toEqual([
+          "A:start:1",
+          "A:abort:1",
+          "A:start:2",
+          "A:done:2",
+          "B:start",
+          "B:done",
+        ]);
+
+        sched1.dispose();
+
+        // 検証 2: high が実 HTTP 通信を行う（未キャッシュ第2話）場合、
+        // 中断中に投入された Task D より Task C が先頭再投入で先に再試行され、
+        // 再試行タイミングは中断時刻ではなく high 完了時刻 + prefetchIntervalMs(1500ms) 基準となること
+        const t0 = Date.now();
+        const events2: string[] = [];
+        const timestamps2: Record<string, number> = {};
+        let notifyHighHttpStarted!: () => void;
+        const onHighHttpStarted = new Promise<void>((r) => {
+          notifyHighHttpStarted = r;
+        });
+        let releaseHighHttp!: () => void;
+        const highHttpGate = new Promise<void>((r) => {
+          releaseHighHttp = r;
+        });
+
+        const http2 = new MockHttpClient();
+        http2.setResponse(
+          `https://kakuyomu.jp/works/rl-high-preempt/episodes/ep-2`,
+          async () => {
+            events2.push("high:ep2:start");
+            notifyHighHttpStarted();
+            await highHttpGate;
+            events2.push("high:ep2:done");
+            return {
+              status: 200,
+              url: "https://kakuyomu.jp/works/rl-high-preempt/episodes/ep-2",
+              headers: {},
+              html: episodeHtml(2),
+            };
+          },
+        );
+
+        const sched2 = createCacheScheduler({
+          novelRepository: novelRepo,
+          chapterRepository: chapterRepo,
+          queueRepository: queueRepo,
+          httpClient: http2,
+          parserRegistry: createDefaultParserRegistry(),
+          prefetchIntervalMs: 1500,
+        });
+
+        let attemptC = 0;
+        let resolvedC = false;
+        let notifyCStarted!: () => void;
+        const onCStarted = new Promise<void>((r) => {
+          notifyCStarted = r;
+        });
+
+        const taskCPromise = sched2
+          .runRateLimitedTask(
+            async (signal) => {
+              attemptC += 1;
+              const currentAttempt = attemptC;
+              events2.push(`C:start:${currentAttempt}`);
+              timestamps2[`C:start:${currentAttempt}`] = Date.now();
+              if (currentAttempt === 1) {
+                return await new Promise<string>((_resolve, reject) => {
+                  signal.addEventListener(
+                    "abort",
+                    () => {
+                      events2.push("C:abort:1");
+                      reject(signal.reason);
+                    },
+                    { once: true },
+                  );
+                  notifyCStarted();
+                });
+              }
+              events2.push("C:done:2");
+              return "c-retried-ok";
+            },
+            { novelId: novel.id },
+          )
+          .then((v) => {
+            resolvedC = true;
+            return v;
+          });
+
+        await onCStarted;
+        // t0 時点で high 割り込みを発行し、high が HTTP 実行中になるまで待機
+        const highNetPromise = sched2.enqueuePrefetch({
+          novelId: novel.id,
+          chapterIndexes: [2],
+          priority: "high",
+        });
+        await onHighHttpStarted;
+        expect(resolvedC).toBe(false);
+
+        // high 割り込み実行中に後続 Task D を投入
+        const taskDPromise = sched2.runRateLimitedTask(
+          async () => {
+            events2.push("D:start");
+            timestamps2["D:start"] = Date.now();
+            events2.push("D:done");
+            return "d-ok";
+          },
+          { novelId: novel.id },
+        );
+
+        // high の HTTP 応答が 400ms かかって t0 + 400 で完了するシナリオ
+        await vi.advanceTimersByTimeAsync(400);
+        releaseHighHttp();
+        await highNetPromise;
+
+        // high 完了時刻（t0 + 400）基準で 1499ms（t0 + 1899）時点では Task C も Task D も未開始
+        await vi.advanceTimersByTimeAsync(1499);
+        expect(events2).toEqual([
+          "C:start:1",
+          "C:abort:1",
+          "high:ep2:start",
+          "high:ep2:done",
+        ]);
+        expect(resolvedC).toBe(false);
+
+        // +1ms（t0 + 1900 = high 完了 + 1500ms）で先頭再投入された Task C が Task D より先に再試行される
+        await vi.advanceTimersByTimeAsync(1);
+        expect(await taskCPromise).toBe("c-retried-ok");
+        expect(resolvedC).toBe(true);
+        expect(timestamps2["C:start:2"]).toBe(t0 + 1900);
+        expect(events2).toEqual([
+          "C:start:1",
+          "C:abort:1",
+          "high:ep2:start",
+          "high:ep2:done",
+          "C:start:2",
+          "C:done:2",
+        ]);
+
+        // Task C 再試行完了（t0 + 1900）から 1499ms では Task D 未開始、+1ms（t0 + 3400）で開始
+        await vi.advanceTimersByTimeAsync(1499);
+        expect(events2).not.toContain("D:start");
+        await vi.advanceTimersByTimeAsync(1);
+        expect(await taskDPromise).toBe("d-ok");
+        expect(timestamps2["D:start"]).toBe(t0 + 3400);
+        expect(events2).toEqual([
+          "C:start:1",
+          "C:abort:1",
+          "high:ep2:start",
+          "high:ep2:done",
+          "C:start:2",
+          "C:done:2",
+          "D:start",
+          "D:done",
+        ]);
+
+        sched2.dispose();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("medium 割り込み時はスリープ中のみ退避・先頭再配置し、fn(signal) 実行開始後は現試行完了を待つこと", async () => {
