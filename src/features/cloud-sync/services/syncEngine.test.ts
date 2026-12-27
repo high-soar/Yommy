@@ -1143,6 +1143,12 @@ describe("syncEngine", () => {
     });
 
     it("pullAndMerge: ローカルに Tombstone が存在し削除日時がリモート更新日時より新しい場合、リモート作品を復元せずスキップすること", async () => {
+      const baseNow = Date.now();
+      const createdAtIso = new Date(baseNow - 180_000).toISOString();
+      const readAtIso = new Date(baseNow - 120_000).toISOString();
+      const deletedAtMs = baseNow - 60_000;
+      const lastSyncedAtIso = new Date(baseNow - 30_000).toISOString();
+
       const parser = parserRegistry.requireParser(
         "https://kakuyomu.jp/works/16817330658027210412",
       );
@@ -1150,13 +1156,13 @@ describe("syncEngine", () => {
         workIndexHtml,
         "https://kakuyomu.jp/works/16817330658027210412",
       );
-      await novelRepo.upsertNovelWithToc(index, "2026-10-10T00:00:00.000Z");
-      // ローカルで削除
-      await novelRepo.deleteNovel("kakuyomu:16817330658027210412");
+      await novelRepo.upsertNovelWithToc(index, createdAtIso);
+      // ローカルで削除（createdAt / updatedAt より新しい過去時刻の Tombstone）
+      await novelRepo.deleteNovel("kakuyomu:16817330658027210412", deletedAtMs);
 
       const remoteState: YommySyncState = {
         version: 1,
-        lastSyncedAt: "2026-10-31T12:00:00.000Z",
+        lastSyncedAt: lastSyncedAtIso,
         novels: {
           "kakuyomu:16817330658027210412": {
             id: "kakuyomu:16817330658027210412",
@@ -1169,12 +1175,12 @@ describe("syncEngine", () => {
             totalChapters: 3,
             isFavorite: 1,
             hasNewUpdate: 0,
-            latestEpisodePublishedAt: "2026-10-10T10:00:00.000Z",
+            latestEpisodePublishedAt: readAtIso,
             bookmarkChapterIndex: 1,
-            lastReadAt: "2026-10-10T10:00:00.000Z",
+            lastReadAt: readAtIso,
             readChapterIds: [],
-            createdAt: "2026-10-10T00:00:00.000Z",
-            updatedAt: "2026-10-10T00:00:00.000Z", // ローカル削除より古い
+            createdAt: createdAtIso,
+            updatedAt: createdAtIso, // ローカル削除より古い
           },
         },
         deletedNovels: {},
@@ -2345,21 +2351,51 @@ describe("syncEngine", () => {
 
       let pullFileCallCount = 0;
       let pushFileCallCount = 0;
+      let notifyPull1Started!: () => void;
+      const onPull1Started = new Promise<void>((r) => {
+        notifyPull1Started = r;
+      });
+      let releasePull1!: () => void;
+      const pull1Gate = new Promise<void>((r) => {
+        releasePull1 = r;
+      });
+      let notifyPushStarted!: () => void;
+      const onPushStarted = new Promise<void>((r) => {
+        notifyPushStarted = r;
+      });
+      let releasePush!: () => void;
+      const pushGate = new Promise<void>((r) => {
+        releasePush = r;
+      });
+
       vi.spyOn(bridge, "pullFile").mockImplementation(async () => {
         pullFileCallCount++;
-        await new Promise((r) => setTimeout(r, 20));
+        if (pullFileCallCount === 1) {
+          notifyPull1Started();
+          await pull1Gate;
+        }
         return null;
       });
       vi.spyOn(bridge, "pushFile").mockImplementation(async () => {
         pushFileCallCount++;
-        await new Promise((r) => setTimeout(r, 20));
+        notifyPushStarted();
+        await pushGate;
       });
 
-      const [res1, res2, res3] = await Promise.all([
-        engine.sync(),
-        engine.sync(),
-        engine.sync(),
-      ]);
+      const p1 = engine.sync();
+      const p2 = engine.sync();
+      const p3 = engine.sync();
+
+      await onPull1Started;
+      expect(engine.isSyncing).toBe(true);
+      expect(pullFileCallCount).toBe(1);
+
+      releasePull1();
+      await onPushStarted;
+      expect(pushFileCallCount).toBe(1);
+
+      releasePush();
+      const [res1, res2, res3] = await Promise.all([p1, p2, p3]);
 
       expect(pullSpy).toHaveBeenCalledTimes(1);
       expect(pushSpy).toHaveBeenCalledTimes(1);
@@ -2373,21 +2409,73 @@ describe("syncEngine", () => {
 
     it("SyncEngine: pullAndMerge と pushCurrentState が並行実行された場合に排他ロックにより直列化されること", async () => {
       const executionOrder: string[] = [];
+      let pullCalls = 0;
+      let notifyPull1Started!: () => void;
+      const onPull1Started = new Promise<void>((r) => {
+        notifyPull1Started = r;
+      });
+      let releasePull1!: () => void;
+      const pull1Gate = new Promise<void>((r) => {
+        releasePull1 = r;
+      });
+      let notifyPull2Started!: () => void;
+      const onPull2Started = new Promise<void>((r) => {
+        notifyPull2Started = r;
+      });
+      let releasePull2!: () => void;
+      const pull2Gate = new Promise<void>((r) => {
+        releasePull2 = r;
+      });
+      let notifyPushStarted!: () => void;
+      const onPushStarted = new Promise<void>((r) => {
+        notifyPushStarted = r;
+      });
+      let releasePush!: () => void;
+      const pushGate = new Promise<void>((r) => {
+        releasePush = r;
+      });
 
       vi.spyOn(bridge, "pullFile").mockImplementation(async () => {
+        pullCalls += 1;
         executionOrder.push("pullFile:start");
-        await new Promise((r) => setTimeout(r, 20));
+        if (pullCalls === 1) {
+          notifyPull1Started();
+          await pull1Gate;
+        } else {
+          notifyPull2Started();
+          await pull2Gate;
+        }
         executionOrder.push("pullFile:end");
         return null;
       });
 
       vi.spyOn(bridge, "pushFile").mockImplementation(async () => {
         executionOrder.push("pushFile:start");
-        await new Promise((r) => setTimeout(r, 10));
+        notifyPushStarted();
+        await pushGate;
         executionOrder.push("pushFile:end");
       });
 
-      await Promise.all([engine.pullAndMerge(), engine.pushCurrentState()]);
+      const pPull = engine.pullAndMerge();
+      const pPush = engine.pushCurrentState();
+
+      await onPull1Started;
+      await Promise.resolve();
+      expect(executionOrder).toEqual(["pullFile:start"]);
+
+      releasePull1();
+      await onPull2Started;
+      await Promise.resolve();
+      expect(executionOrder).toEqual([
+        "pullFile:start",
+        "pullFile:end",
+        "pullFile:start",
+      ]);
+
+      releasePull2();
+      await onPushStarted;
+      releasePush();
+      await Promise.all([pPull, pPush]);
 
       expect(executionOrder).toEqual([
         "pullFile:start",
@@ -2719,21 +2807,27 @@ describe("syncEngine", () => {
         html: workIndexHtml,
       }));
 
-      // 作品を一度追加して削除（deleted_novels に記録）
+      // 作品を一度追加して削除（deleted_novels に過去時刻で記録: T_created < T_deleted < T_updated < now）
+      const baseNow = Date.now();
+      const createdAtIso = new Date(baseNow - 180_000).toISOString();
+      const deletedAtMs = baseNow - 120_000;
+      const remoteUpdatedAtIso = new Date(baseNow - 60_000).toISOString();
+      const lastSyncedAtIso = new Date(baseNow - 30_000).toISOString();
+
       const parser = parserRegistry.getParser(validUrl)!;
       const index = parser.parseNovelIndex(workIndexHtml, validUrl);
-      await novelRepo.upsertNovelWithToc(index, "2026-10-20T00:00:00.000Z");
-      await novelRepo.deleteNovel(novelId);
+      await novelRepo.upsertNovelWithToc(index, createdAtIso);
+      await novelRepo.deleteNovel(novelId, deletedAtMs);
 
       // ローカル削除日時
       const tombstones = (await novelRepo.getDeletedNovels?.()) ?? [];
       expect(tombstones.length).toBe(1);
-      const deletedAt = tombstones[0].deletedAt;
+      expect(tombstones[0].deletedAt).toBe(deletedAtMs);
 
-      // リモート側のデータ: 作成日は削除前だが、サイト更新により updatedAt が削除時刻より新しい
+      // リモート側のデータ: 作成日は削除前だが、サイト更新により updatedAt が削除時刻より新しい（かつ now 未満の過去時刻）
       const remoteState: YommySyncState = {
         version: 1,
-        lastSyncedAt: new Date().toISOString(),
+        lastSyncedAt: lastSyncedAtIso,
         novels: {
           [novelId]: {
             id: novelId,
@@ -2750,8 +2844,8 @@ describe("syncEngine", () => {
             bookmarkChapterIndex: null,
             lastReadAt: null,
             readChapterIds: [],
-            createdAt: "2026-10-20T00:00:00.000Z", // 削除より前
-            updatedAt: new Date(deletedAt + 10000).toISOString(), // 削除より後
+            createdAt: createdAtIso, // 削除より前
+            updatedAt: remoteUpdatedAtIso, // 削除より後・かつ now 未満
           },
         },
         deletedNovels: {},

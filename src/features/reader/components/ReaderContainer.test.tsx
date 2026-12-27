@@ -720,7 +720,8 @@ describe("ReaderContainer", () => {
       });
 
       await act(async () => {
-        await new Promise((r) => setTimeout(r, 20));
+        await Promise.resolve();
+        await Promise.resolve();
       });
       updateBookmarkSpy.mockClear();
 
@@ -774,7 +775,8 @@ describe("ReaderContainer", () => {
       });
 
       await act(async () => {
-        await new Promise((r) => setTimeout(r, 20));
+        await Promise.resolve();
+        await Promise.resolve();
       });
       updateBookmarkSpy.mockClear();
 
@@ -834,7 +836,10 @@ describe("ReaderContainer", () => {
         window.dispatchEvent(new PopStateEvent("popstate"));
       });
       unmount();
-      await new Promise((r) => setTimeout(r, 30));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
 
       expect(updateBookmarkSpy).not.toHaveBeenCalled();
       pageSpy.mockRestore();
@@ -1947,7 +1952,7 @@ describe("ReaderContainer", () => {
       });
 
       updateBookmarkSpy.mockClear();
-      const remoteTs = new Date(Date.now() + 10_000).toISOString();
+      const remoteTs = new Date(Date.now() - 60_000).toISOString();
       await act(async () => {
         getActiveHandler()?.evaluateRemoteBookmark({
           novelId: sampleNovel.id,
@@ -2045,7 +2050,7 @@ describe("ReaderContainer", () => {
         );
       });
 
-      const remoteTs = new Date(Date.now() + 10_000).toISOString();
+      const remoteTs = new Date(Date.now() - 60_000).toISOString();
       await act(async () => {
         getActiveHandler()?.evaluateRemoteBookmark({
           novelId: sampleNovel.id,
@@ -2127,7 +2132,7 @@ describe("ReaderContainer", () => {
       });
 
       updateBookmarkSpy.mockClear();
-      const remoteTs = new Date(Date.now() + 10_000).toISOString();
+      const remoteTs = new Date(Date.now() - 60_000).toISOString();
       await act(async () => {
         getActiveHandler()?.evaluateRemoteBookmark({
           novelId: sampleNovel.id,
@@ -2216,7 +2221,7 @@ describe("ReaderContainer", () => {
         );
       });
 
-      const remoteTs = new Date(Date.now() + 10_000).toISOString();
+      const remoteTs = new Date(Date.now() - 60_000).toISOString();
       await act(async () => {
         getActiveHandler()?.evaluateRemoteBookmark({
           novelId: sampleNovel.id,
@@ -2322,7 +2327,7 @@ describe("ReaderContainer", () => {
         );
       });
 
-      const remoteTs = new Date(Date.now() + 10_000).toISOString();
+      const remoteTs = new Date(Date.now() - 60_000).toISOString();
       await act(async () => {
         getActiveHandler()?.evaluateRemoteBookmark({
           novelId: sampleNovel.id,
@@ -2433,7 +2438,7 @@ describe("ReaderContainer", () => {
         pageSpy.mock.lastCall?.[0]?.onScrollProgressChange?.(0.5);
       });
       updateBookmarkSpy.mockClear();
-      const remoteTs = new Date(Date.now() + 10_000).toISOString();
+      const remoteTs = new Date(Date.now() - 60_000).toISOString();
       await act(async () => {
         getActiveHandler()?.evaluateRemoteBookmark({
           novelId: sampleNovel.id,

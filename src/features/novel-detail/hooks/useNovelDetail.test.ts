@@ -4220,12 +4220,12 @@ describe("useNovelDetail", () => {
       await queueRepo.enqueueChapters(seeded.id, [
         { chapterIndex: 2, targetUrl: "https://example.com/2" },
       ]);
+      const mutatedDbUpdatedAt = new Date(Date.now() - 60_000).toISOString();
+      expect(mutatedDbUpdatedAt).not.toBe(originalUpdatedAt);
       const origGetById = novelRepo.getNovelById.bind(novelRepo);
       vi.spyOn(novelRepo, "getNovelById").mockImplementation(async (id) => {
         const fetched = await origGetById(id);
-        return fetched
-          ? { ...fetched, updatedAt: "2099-12-31T00:00:00Z" }
-          : null;
+        return fetched ? { ...fetched, updatedAt: mutatedDbUpdatedAt } : null;
       });
 
       act(() => {
@@ -7500,9 +7500,11 @@ describe("useNovelDetail", () => {
       vi.mocked(scheduler.getNovelProgress).mockReturnValue(runningProgress);
       await act(async () => {
         emitProgress(runningProgress);
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        await Promise.resolve();
       });
-      expect(result.current.isBatchCaching).toBe(true);
+      await waitFor(() => {
+        expect(result.current.isBatchCaching).toBe(true);
+      });
 
       const parsed3 = createDefaultParserRegistry()
         .requireParser(`https://kakuyomu.jp/works/${KAKUYOMU_WORK_ID}`)
@@ -7521,7 +7523,6 @@ describe("useNovelDetail", () => {
           totalChapters: 4,
           hasNewUpdate: true,
         });
-        await new Promise((resolve) => setTimeout(resolve, 0));
       });
       await waitFor(() => {
         expect(result.current.chapters).toHaveLength(4);
@@ -7530,17 +7531,22 @@ describe("useNovelDetail", () => {
       expect(result.current.isBatchCaching).toBe(true);
 
       // confirmDeleteNovel 失敗時は完了後に保留されたサイレントリロードが走る
+      let notifyDeleteStarted!: () => void;
+      const onDeleteStarted = new Promise<void>((r) => {
+        notifyDeleteStarted = r;
+      });
       let rejectDelete!: (err: Error) => void;
       vi.spyOn(novelRepo, "deleteNovel").mockImplementationOnce(
         () =>
           new Promise((_, reject) => {
             rejectDelete = reject;
+            notifyDeleteStarted();
           }),
       );
       let delPromise!: Promise<boolean>;
       await act(async () => {
         delPromise = result.current.confirmDeleteNovel();
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        await onDeleteStarted;
       });
       expect(rejectDelete).toBeDefined();
 
@@ -7559,24 +7565,28 @@ describe("useNovelDetail", () => {
       await act(async () => {
         rejectDelete(new Error("削除失敗"));
         expect(await delPromise).toBe(false);
-        await new Promise((resolve) => setTimeout(resolve, 0));
       });
       await waitFor(() => {
         expect(result.current.novel?.bookmarkChapterIndex).toBe(3);
       });
 
       // confirmClearCache 実行中の遅延回収
+      let notifyClearStarted!: () => void;
+      const onClearStarted = new Promise<void>((r) => {
+        notifyClearStarted = r;
+      });
       let resolveClear!: (n: number) => void;
       vi.spyOn(chapterRepo, "deleteCachedBodies").mockImplementationOnce(
         () =>
           new Promise((resolve) => {
             resolveClear = resolve;
+            notifyClearStarted();
           }),
       );
       let clearPromise!: Promise<number>;
       await act(async () => {
         clearPromise = result.current.confirmClearCache({ onlyRead: true });
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        await onClearStarted;
       });
       expect(resolveClear).toBeDefined();
 
@@ -7595,7 +7605,6 @@ describe("useNovelDetail", () => {
       await act(async () => {
         resolveClear(0);
         await clearPromise;
-        await new Promise((resolve) => setTimeout(resolve, 0));
       });
       await waitFor(() => {
         expect(result.current.novel?.bookmarkChapterIndex).toBe(4);

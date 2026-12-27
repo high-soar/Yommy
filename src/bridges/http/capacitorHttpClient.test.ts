@@ -235,17 +235,21 @@ describe("CapacitorHttpClient", () => {
 
     it("通信待機中に signal が abort された場合、即座に処理が中断されること", async () => {
       const controller = new AbortController();
+      let notifyStarted!: () => void;
+      const onStarted = new Promise<void>((r) => {
+        notifyStarted = r;
+      });
+      let resolveHttp!: (res: {
+        status: number;
+        url: string;
+        data: string;
+        headers: Record<string, string>;
+      }) => void;
 
       vi.spyOn(CapacitorHttp, "get").mockImplementationOnce(() => {
+        notifyStarted();
         return new Promise((resolve) => {
-          setTimeout(() => {
-            resolve({
-              status: 200,
-              url: "https://example.com/slow",
-              data: "late",
-              headers: {},
-            });
-          }, 100);
+          resolveHttp = resolve;
         });
       });
 
@@ -254,12 +258,17 @@ describe("CapacitorHttpClient", () => {
         signal: controller.signal,
       });
 
+      await onStarted;
       // 通信の最中に abort を発火
-      setTimeout(() => {
-        controller.abort(new DOMException("通信中中断", "AbortError"));
-      }, 10);
+      controller.abort(new DOMException("通信中中断", "AbortError"));
 
       await expect(fetchPromise).rejects.toThrow("通信中中断");
+      resolveHttp({
+        status: 200,
+        url: "https://example.com/slow",
+        data: "late",
+        headers: {},
+      });
     });
 
     it("正常完了時に abort イベントリスナーが適切に解除されること", async () => {

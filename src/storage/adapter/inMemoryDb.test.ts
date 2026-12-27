@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
   InMemoryDatabaseAdapter,
   initTestDb,
@@ -10,6 +10,10 @@ import {
 describe("InMemoryDatabaseAdapter", () => {
   beforeEach(async () => {
     await resetTestDb();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   describe("初期化とリセット (initTestDb / resetTestDb)", () => {
@@ -250,12 +254,19 @@ describe("InMemoryDatabaseAdapter", () => {
     it("runTransaction 実行中の外部 execute / query が統一 mutex により直列化されること (R3-02)", async () => {
       const adapter = await resetTestDb();
       const events: string[] = [];
-      let txStarted = false;
+      let notifyTxStarted!: () => void;
+      const onTxStarted = new Promise<void>((r) => {
+        notifyTxStarted = r;
+      });
+      let releaseTx!: () => void;
+      const txGate = new Promise<void>((r) => {
+        releaseTx = r;
+      });
 
       const txPromise = adapter.runTransaction(async (tx) => {
         events.push("tx:start");
-        txStarted = true;
-        await new Promise((resolve) => setTimeout(resolve, 30));
+        notifyTxStarted();
+        await txGate;
         await tx.execute(
           `INSERT INTO novels (id, site_type, remote_work_id, canonical_url, title, created_at, updated_at)
            VALUES ('t:outer_sync', 'kakuyomu', 'os', 'https://kakuyomu.jp/works/os', 'タイトルOS', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');`,
@@ -264,9 +275,7 @@ describe("InMemoryDatabaseAdapter", () => {
         return "tx_done";
       });
 
-      while (!txStarted) {
-        await new Promise((resolve) => setTimeout(resolve, 1));
-      }
+      await onTxStarted;
 
       const extQueryPromise = (async () => {
         events.push("extQuery:wait");
@@ -277,6 +286,11 @@ describe("InMemoryDatabaseAdapter", () => {
         return rows;
       })();
 
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(events).toEqual(["tx:start", "extQuery:wait"]);
+
+      releaseTx();
       const [txRes, extRows] = await Promise.all([txPromise, extQueryPromise]);
       expect(txRes).toBe("tx_done");
       expect(extRows).toEqual([{ id: "t:outer_sync" }]);
@@ -291,10 +305,19 @@ describe("InMemoryDatabaseAdapter", () => {
     it("並行する runTransaction が直列化され順序正しく実行されること (R2-07)", async () => {
       const adapter = await resetTestDb();
       const events: string[] = [];
+      let notifyTx1Started!: () => void;
+      const onTx1Started = new Promise<void>((r) => {
+        notifyTx1Started = r;
+      });
+      let releaseTx1!: () => void;
+      const tx1Gate = new Promise<void>((r) => {
+        releaseTx1 = r;
+      });
 
       const tx1 = adapter.runTransaction(async (tx) => {
         events.push("tx1:start");
-        await new Promise((resolve) => setTimeout(resolve, 20));
+        notifyTx1Started();
+        await tx1Gate;
         await tx.execute(
           `INSERT INTO novels (id, site_type, remote_work_id, canonical_url, title, created_at, updated_at)
            VALUES ('t:parallel1', 'kakuyomu', 'p1', 'https://kakuyomu.jp/works/p1', '並行1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');`,
@@ -313,6 +336,11 @@ describe("InMemoryDatabaseAdapter", () => {
         return "res2";
       });
 
+      await onTx1Started;
+      await Promise.resolve();
+      expect(events).toEqual(["tx1:start"]);
+
+      releaseTx1();
       const results = await Promise.all([tx1, tx2]);
       expect(results).toEqual(["res1", "res2"]);
       expect(events).toEqual(["tx1:start", "tx1:end", "tx2:start", "tx2:end"]);
@@ -326,10 +354,19 @@ describe("InMemoryDatabaseAdapter", () => {
     it("先行する runTransaction がエラーでロールバックしても後続の runTransaction が正常に直列実行されること (R2-07)", async () => {
       const adapter = await resetTestDb();
       const events: string[] = [];
+      let notifyFailStarted!: () => void;
+      const onFailStarted = new Promise<void>((r) => {
+        notifyFailStarted = r;
+      });
+      let releaseFail!: () => void;
+      const failGate = new Promise<void>((r) => {
+        releaseFail = r;
+      });
 
       const txFail = adapter.runTransaction(async (tx) => {
         events.push("fail:start");
-        await new Promise((resolve) => setTimeout(resolve, 20));
+        notifyFailStarted();
+        await failGate;
         await tx.execute(
           `INSERT INTO novels (id, site_type, remote_work_id, canonical_url, title, created_at, updated_at)
            VALUES ('t:fail', 'kakuyomu', 'fail', 'https://kakuyomu.jp/works/fail', '失敗', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');`,
@@ -348,6 +385,11 @@ describe("InMemoryDatabaseAdapter", () => {
         return "ok";
       });
 
+      await onFailStarted;
+      await Promise.resolve();
+      expect(events).toEqual(["fail:start"]);
+
+      releaseFail();
       await expect(txFail).rejects.toThrow("意図的エラー");
       const successResult = await txSuccess;
       expect(successResult).toBe("ok");
