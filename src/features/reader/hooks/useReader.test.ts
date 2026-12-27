@@ -5077,14 +5077,26 @@ describe("useReader", () => {
             const success = await result.current.goToChapter(2);
             expect(success).toBe(true);
           });
+
+          // 先行先読みのブロック中は 1.5秒経過しても新先読みが開始されないこと（await previousPromise の直列待機検証）
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(1500);
+          });
           expect(getHtmlCalls).toBe(1);
 
-          // 先行先読みのブロックを解除し、直列化待機を通過させる
+          // 先行先読みのブロックを解除し、直列化待機を通過させて新先読みの 1.5秒待機へ進める
           await act(async () => {
             unblockPrefetch();
             await Promise.resolve();
             await Promise.resolve();
           });
+          expect(getHtmlCalls).toBe(1);
+
+          // 先行先読み完了後、1.5秒経過で後続エピソードの先読みが直列開始されること
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(1500);
+          });
+          expect(getHtmlCalls).toBe(2);
 
           expect(result.current.chapterIndex).toBe(2);
           unmount();

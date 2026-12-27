@@ -1143,6 +1143,12 @@ describe("syncEngine", () => {
     });
 
     it("pullAndMerge: ローカルに Tombstone が存在し削除日時がリモート更新日時より新しい場合、リモート作品を復元せずスキップすること", async () => {
+      const baseNow = Date.now();
+      const createdAtIso = new Date(baseNow - 180_000).toISOString();
+      const readAtIso = new Date(baseNow - 120_000).toISOString();
+      const deletedAtMs = baseNow - 60_000;
+      const lastSyncedAtIso = new Date(baseNow - 30_000).toISOString();
+
       const parser = parserRegistry.requireParser(
         "https://kakuyomu.jp/works/16817330658027210412",
       );
@@ -1150,13 +1156,13 @@ describe("syncEngine", () => {
         workIndexHtml,
         "https://kakuyomu.jp/works/16817330658027210412",
       );
-      await novelRepo.upsertNovelWithToc(index, "2026-10-10T00:00:00.000Z");
-      // ローカルで削除
-      await novelRepo.deleteNovel("kakuyomu:16817330658027210412");
+      await novelRepo.upsertNovelWithToc(index, createdAtIso);
+      // ローカルで削除（createdAt / updatedAt より新しい過去時刻の Tombstone）
+      await novelRepo.deleteNovel("kakuyomu:16817330658027210412", deletedAtMs);
 
       const remoteState: YommySyncState = {
         version: 1,
-        lastSyncedAt: "2026-10-31T12:00:00.000Z",
+        lastSyncedAt: lastSyncedAtIso,
         novels: {
           "kakuyomu:16817330658027210412": {
             id: "kakuyomu:16817330658027210412",
@@ -1169,12 +1175,12 @@ describe("syncEngine", () => {
             totalChapters: 3,
             isFavorite: 1,
             hasNewUpdate: 0,
-            latestEpisodePublishedAt: "2026-10-10T10:00:00.000Z",
+            latestEpisodePublishedAt: readAtIso,
             bookmarkChapterIndex: 1,
-            lastReadAt: "2026-10-10T10:00:00.000Z",
+            lastReadAt: readAtIso,
             readChapterIds: [],
-            createdAt: "2026-10-10T00:00:00.000Z",
-            updatedAt: "2026-10-10T00:00:00.000Z", // ローカル削除より古い
+            createdAt: createdAtIso,
+            updatedAt: createdAtIso, // ローカル削除より古い
           },
         },
         deletedNovels: {},
@@ -2801,21 +2807,27 @@ describe("syncEngine", () => {
         html: workIndexHtml,
       }));
 
-      // 作品を一度追加して削除（deleted_novels に記録）
+      // 作品を一度追加して削除（deleted_novels に過去時刻で記録: T_created < T_deleted < T_updated < now）
+      const baseNow = Date.now();
+      const createdAtIso = new Date(baseNow - 180_000).toISOString();
+      const deletedAtMs = baseNow - 120_000;
+      const remoteUpdatedAtIso = new Date(baseNow - 60_000).toISOString();
+      const lastSyncedAtIso = new Date(baseNow - 30_000).toISOString();
+
       const parser = parserRegistry.getParser(validUrl)!;
       const index = parser.parseNovelIndex(workIndexHtml, validUrl);
-      await novelRepo.upsertNovelWithToc(index, "2026-10-20T00:00:00.000Z");
-      await novelRepo.deleteNovel(novelId);
+      await novelRepo.upsertNovelWithToc(index, createdAtIso);
+      await novelRepo.deleteNovel(novelId, deletedAtMs);
 
       // ローカル削除日時
       const tombstones = (await novelRepo.getDeletedNovels?.()) ?? [];
       expect(tombstones.length).toBe(1);
-      const deletedAt = tombstones[0].deletedAt;
+      expect(tombstones[0].deletedAt).toBe(deletedAtMs);
 
-      // リモート側のデータ: 作成日は削除前だが、サイト更新により updatedAt が削除時刻より新しい
+      // リモート側のデータ: 作成日は削除前だが、サイト更新により updatedAt が削除時刻より新しい（かつ now 未満の過去時刻）
       const remoteState: YommySyncState = {
         version: 1,
-        lastSyncedAt: new Date().toISOString(),
+        lastSyncedAt: lastSyncedAtIso,
         novels: {
           [novelId]: {
             id: novelId,
@@ -2832,8 +2844,8 @@ describe("syncEngine", () => {
             bookmarkChapterIndex: null,
             lastReadAt: null,
             readChapterIds: [],
-            createdAt: "2026-10-20T00:00:00.000Z", // 削除より前
-            updatedAt: new Date(deletedAt + 10000).toISOString(), // 削除より後
+            createdAt: createdAtIso, // 削除より前
+            updatedAt: remoteUpdatedAtIso, // 削除より後・かつ now 未満
           },
         },
         deletedNovels: {},
