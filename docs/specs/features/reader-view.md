@@ -2,8 +2,8 @@
 type: spec-feature
 title: "小説リーダー画面仕様書（SCR-03: Novel Reader）"
 description: "小説本文の全画面（100dvh）縦書き・横書き組版表示、ページめくり（タップ/Kindle様式スワイプ送り）と連続スクロール切替、ハードウェア音量キー操作連携、エピソード端シームレス遷移、上下連動オーバーレイ（ReaderTopOverlay: 作品名・サブタイトル1行固定省略・目次導線 / ReaderBottomOverlay: RTLページシークバー・前後話ナビ・下部タブ）、ルビ・傍点描画、4カラーテーマ・文字サイズ・行間設定の永続化、前後エピソード遷移、未キャッシュ話のオンデマンド取得、既読・しおり・進捗率の自動保存/復元、およびSCN-01統合シナリオの正本仕様。"
-status: "Review (#428)"
-updated: "2026-12-26"
+status: "Review (#433)"
+updated: "2026-12-27"
 tags:
   - reader
   - scr-03
@@ -189,9 +189,9 @@ src/features/reader/
     ├── ReaderContainer.tsx                # 【改修】ServiceProvider / Router / useReader を接続し、目次遷移・タブ遷移・OSバックキー時のしおり保存および競合モーダル表示中の戻る抑止を連携（Container、v1.1 Issue #342）
     ├── ReaderContainer.stories.tsx
     ├── ReaderContainer.test.tsx
-    ├── BookmarkConflictDialog.tsx         # 【新設】他端末クラウド同期しおり競合確認モーダルダイアログ（Presentational、v1.1 Issue #342）
-    ├── BookmarkConflictDialog.stories.tsx # 【新設】Storybookストーリー（表示/解決中/非表示［skip-vrt］）
-    └── BookmarkConflictDialog.test.tsx    # 【新設】単体テスト（Portable Stories）
+    ├── BookmarkConflictDialog.tsx         # 【改修】他端末クラウド同期しおり進捗競合確認モーダルダイアログ（Presentational、v1.1 Issue #342 / v1.5 Issue #418）
+    ├── BookmarkConflictDialog.stories.tsx # 【改修】Storybookストーリー5種（Default・Resolving・SameChapterPaged・ScrollOrDifferentChapter［いずれも vrt-dark 対応］、Closed［skip-vrt］、v1.1 Issue #342 / v1.5 Issue #418 / #429）
+    └── BookmarkConflictDialog.test.tsx    # 【改修】単体テスト（Portable Stories）
 ```
 
 ---
@@ -566,7 +566,7 @@ src/features/reader/
 - **アクションボタン**:
   - 移動ボタン: `data-testid="bookmark-conflict-move-button"`（文言: `{remoteLabel}へ移動する`／進捗情報省略時は `第${remoteChapterIndex}話へ移動する`、`v1.5` Issue #418）。
   - 維持ボタン: `data-testid="bookmark-conflict-keep-button"`（文言: `{currentLabel}のまま読む`／進捗情報省略時は `第${currentChapterIndex}話のまま読む`、`v1.5` Issue #418）。
-- **Storybook / VRT ルール**: `isOpen: false` の非表示ストーリーには `tags: ["skip-vrt"]` を付与し、`isOpen: true`（1280px / 375px）で中央モーダル表示を VRT 検証する。
+- **Storybook / VRT ルール**: `isOpen: false` の非表示ストーリー（`Closed`）には `tags: ["skip-vrt"]` を付与し、可視ストーリー 4 種（`Default`・`Resolving`・`SameChapterPaged`・`ScrollOrDifferentChapter`）には `tags: ["vrt-dark"]` を付与してライト・ダーク双方（1280px / 375px）で中央モーダル表示を VRT 検証する（`v1.5` Issue #418 / #429）。
 - **`ReaderContainer` 連携**: `bookmarkConflict !== null` の間（非同期解決処理完了までを含む）、`ReaderContainer` は `router.blockBackNavigation?.()` を有効化し、Android OS バックキー（`AppBridge`）およびブラウザ `popstate` による離脱とアンマウント時自動 `flushBookmark()` を抑止する。
 
 ---
@@ -669,14 +669,14 @@ export interface UseReaderResult {
 4. **しおり（`bookmark_chapter_index`）と進捗率（`bookmark_scroll_progress`）の復元・自動保存（`SYS-REQ-12`, `TR-06`）**:
    - **エピソード表示開始時**:
      - `targetNovel.bookmarkChapterIndex === targetChapterIndex`（保存済みしおり話と一致する場合）: 保存済みの `targetNovel.bookmarkScrollProgress`（`0.0 〜 1.0`）を `initialScrollProgress` および `scrollProgress` にセットして位置を復元する。実効 `"paged"` モード時は、**ユーザーがページ移動操作（`goToPage` / `nextPage` / `prevPage`）を行うまでの初期レイアウト・フォント計測期間中（`!hasUserChangedPageRef.current`）に呼び出されるすべての `setTotalPages(validTotal)` において**、`targetPage = validTotal > 1 ? Math.round(initialScrollProgress * (validTotal - 1)) + 1 : 1` で現在ページを再算出し復元する（これにより初回仮計測後の `requestAnimationFrame` や `document.fonts.ready` 等による確定総ページ数通知時にも、中間ページが最終ページや先頭ページへ化けることなく正確に復元される：`R1-26`, `AC-RD-20`）。ユーザーが一度でもページ移動操作を行った後（`hasUserChangedPageRef.current === true`）の総ページ数変更時（ウィンドウリサイズ等）は、初期進捗率への巻き戻しを行わず現在ページ位置を維持し範囲外クランプのみ行う。
-     - `targetNovel.bookmarkChapterIndex !== targetChapterIndex`（別話を開いた場合、または前後話遷移 `TR-05` 時）: `initialScrollProgress = 0`, `scrollProgress = 0`, `currentPage = 1` にセットし、通常時は直ちに `novelRepository.updateBookmark(targetNovel.id, targetChapterIndex, 0)` を実行してしおりを現在話の先頭へ更新する。ただし `resolveChapterBody` 前後に `ActiveReaderConflictHandler` 経由でしおり競合を検知している場合（`bookmarkConflictRef.current !== null`、同期前起動直後ケース）は、初期 `updateBookmark` をスキップして他端末のしおり・`last_read_at` を保護する（`v1.5` Issue #418）。
+     - `targetNovel.bookmarkChapterIndex !== targetChapterIndex`（別話を開いた場合、または前後話遷移 `TR-05` 時）: `initialScrollProgress = 0`, `scrollProgress = 0`, `currentPage = 1` にセットし、通常時は直ちに `novelRepository.updateBookmark(targetNovel.id, targetChapterIndex, 0)` を実行してしおりを現在話の先頭へ更新する。ただし `resolveChapterBody` 前後に `ActiveReaderConflictHandler` 経由でしおり競合を検知している場合（`bookmarkConflictRef.current !== null || pendingSameChapterConflictRef.current !== null`、未計測の同一話競合保留中および同期前起動直後ケースを含む）は、初期 `updateBookmark` をスキップして他端末のしおり・`last_read_at` を保護する（`v1.5` Issue #418）。
    - **スクロール／ページめくり操作時・画面ロック時・画面離脱時（`v1.1` Issue #342 / `v1.5` Issue #428 拡張）**:
      - `ReaderView` では `restoreScrollPosition` 実行中に発生するプログラム的な `scroll` イベントを `isRestoringScrollRef` で抑止し、ユーザー操作以外の初期復元で `onScrollProgressChange` が誤発火しないようにする。
      - `useReader` は未 DB 保存の進捗変更フラグ `hasPendingBookmarkRef` を保持し、初期ロード完了時および `goToChapter` 完了時は `false` に初期化する。
      - ユーザースクロール時またはページ遷移時（`goToPage(targetPage)` / `nextPage()` / `prevPage()`）、`hasPendingBookmarkRef.current = true` にセットし、連続スクロール時の SQLite 負荷を抑制するため 300ms デバウンスを介して `novelRepository.updateBookmark(novel.id, chapterIndex, clampedProgress)` で DB へ自動保存し、完了時に `hasPendingBookmarkRef.current = false` へ戻した上で `syncEngine?.notifyChanged()` を呼び出す（`R1-12`）。
-     - **1ページ／1画面完結短文エピソードの完了進捗 `1.0` 自動保存と再計測巻き戻し（`v1.3` Issue #375）**: 本文読み込み完了済み（`chapter?.bodyHtml !== null && !isLoading`）かつ `bookmarkConflictRef.current === null` の状態で、実効 `paged` モードの DOM 計測結果が `totalPages === 1` となった場合、または実効 `scroll` モードで `onSingleScreenContentMeasured(true)`（`maxScroll <= 0`）が通知された場合、現在進捗が末尾未到達（`!isBookmarkAtEnd(scrollProgressRef.current)`）のときに限り、自動保存識別フラグ（`isAutoSingleScreenSavePendingRef.current = true`）を立てて `updateScrollProgress(1)` を実行し `bookmarkScrollProgress = 1.0` を保存する（書き込み完了時にフラグをクリア）。初回仮計測で一時的に短文と判定されデバウンス保留中（`isAutoSingleScreenSavePendingRef.current === true`）の間に後続の `rAF` / `document.fonts.ready` 等で `totalPages > 1`（または `isSingleScreen === false`）へ確定し、かつ未操作（`!hasUserChangedPageRef.current`）の場合は、保留タイマーを即時キャンセルして `isAutoSingleScreenSavePendingRef.current = false`・`hasPendingBookmarkRef.current = false` とし、`scrollProgress` を直前の保存済み進捗（`initialScrollProgressRef.current`）へ巻き戻す。すでに末尾到達済み（`>= 0.99`）として保存済みの短文話を再表示しただけの場合は書き込まず、`hasPendingBookmarkRef.current = false` を維持する（`AC-RD-34` 保護）。
+     - **1ページ／1画面完結短文エピソードの完了進捗 `1.0` 自動保存と再計測巻き戻し（`v1.3` Issue #375）**: 本文読み込み完了済み（`chapter?.bodyHtml !== null && !isLoading`）かつ `bookmarkConflictRef.current === null && pendingSameChapterConflictRef.current === null`（競合ダイアログ表示中および未計測の同一話競合保留中を除く）の状態で、実効 `paged` モードの DOM 計測結果が `totalPages === 1` となった場合、または実効 `scroll` モードで `onSingleScreenContentMeasured(true)`（`maxScroll <= 0`）が通知された場合、現在進捗が末尾未到達（`!isBookmarkAtEnd(scrollProgressRef.current)`）のときに限り、自動保存識別フラグ（`isAutoSingleScreenSavePendingRef.current = true`）を立てて `updateScrollProgress(1)` を実行し `bookmarkScrollProgress = 1.0` を保存する（書き込み完了時にフラグをクリア）。初回仮計測で一時的に短文と判定されデバウンス保留中（`isAutoSingleScreenSavePendingRef.current === true`）の間に後続の `rAF` / `document.fonts.ready` 等で `totalPages > 1`（または `isSingleScreen === false`）へ確定し、かつ未操作（`!hasUserChangedPageRef.current`）の場合は、保留タイマーを即時キャンセルして `isAutoSingleScreenSavePendingRef.current = false`・`hasPendingBookmarkRef.current = false` とし、`scrollProgress` を直前の保存済み進捗（`initialScrollProgressRef.current`）へ巻き戻す。すでに末尾到達済み（`>= 0.99`）として保存済みの短文話を再表示しただけの場合は書き込まず、`hasPendingBookmarkRef.current = false` を維持する（`AC-RD-34` 保護）。
      - 画面ロック・バックグラウンド移行時（`document.visibilityState === "hidden"`）は、単一フライト化した `flushBookmark()` を `ActiveReaderConflictHandler.flushPendingBookmark` として `SyncEngine` へ登録するとともに、`useReader` 側の `hidden` リスナーはローカル SQLite への `flushBookmark()` のみを実行する（`syncEngine.flushDebouncedPush()` は `useBackgroundAutoPull` 側へ一本化し、`SyncEngine.flushDebouncedPush()` 先頭で `activeReaderHandler.flushPendingBookmark()` を先行待機してから単一の `pushCurrentState()` を実行することで、リスナー登録順に依存する古い SQLite 値での先行 Push および二重 Push を防止する：`v1.5` Issue #418 / #428 `R1-15`）。
-     - 競合確認ダイアログ表示中または同一話保留中（`bookmarkConflictRef.current !== null || pendingSameChapterConflictRef.current !== null`）は、300ms デバウンス自動保存・1 ページ／1 画面短文自動保存（`1.0`）・`flushBookmark()` をすべて抑止する（`v1.5` Issue #418）。
+     - 競合確認ダイアログ表示中または未計測の同一話競合保留中（`bookmarkConflictRef.current !== null || pendingSameChapterConflictRef.current !== null`）は、300ms デバウンス自動保存・1 ページ／1 画面短文自動保存（`1.0`）・`flushBookmark()`・`hidden` リスナーによるフラッシュをすべて抑止する（`v1.5` Issue #418）。
      - OS バックキー（`TR-06`）、「← 目次」ボタン、下部オーバーレイ 4 タブ（`TR-01` / `TR-01b`）遷移、およびアンマウント時の `flushBookmark()` では、保留中のデバウンスタイマーをキャンセルした上で、**`hasPendingBookmarkRef.current === true` の場合のみ** `novelRepository.updateBookmark()` および `syncEngine.notifyChanged()` を実行する（同時呼び出しは `activeFlushBookmarkPromiseRef` で単一フライト化）。未保存の進捗変更がない状態（`false`）での離脱時は書き込み・同期通知を一切行わず、別端末が更新した新しい `last_read_at` / しおり話数を保護する。
      - **`updateBookmark` 後の `lastReadAt` メモリ同期（`v1.3` Issue #375）**: `loadInitialData`・`goToChapter`・`persistBookmark` で `novelRepository.updateBookmark()` を実行した後は、DB 上の最新 `last_read_at` を `novel` State および `novelRef.current.lastReadAt` へ必ず同期保持する。
 5. **前後エピソード遷移（`goToChapter(targetChapterIndex, options?: GoToChapterOptions)`、`TR-05`）**:
@@ -833,9 +833,9 @@ Web ブラウザおよび開発環境では、Capacitor ネイティブ SQLite �
   3. 内蔵ブラウザ画面で DOM インポートを実行し、本文保存完了後に自動で `SCR-03: /novels/:novelId/chapters/:chapterIndex` へ遷移（`TR-11`）することを確認。
   4. ローディングスピナーを経て保存された本文が縦書きで描画され、読書が再開できることを確認。
 
-### 7.4 `SCN-05` 関連検証観点（`test/it/scenarios/scn05-cloud-sync.spec.ts`、`v1.1` Issue #342 / `v1.3` Issue #375 / `v1.5` Issue #418）
+### 7.4 `SCN-05` 関連検証観点（`test/it/scenarios/scn05-cloud-sync.spec.ts`、`v1.1` Issue #342 / `v1.3` Issue #375 / `v1.5` Issue #418 / #431）
 
-- リーダー画面（`SCR-03`）表示中の 60 秒クールダウン経過復帰による自動 Pull 発動（60 秒未満非発動）、他端末で閲覧・既読化されたエピソードの既読バッジ同期復元、起動直後同期前に開いた場合の競合確認ダイアログ表示、同一話内 20% 以上ズレ（実効 `"paged"` 時 2 ページ以上差含む）での競合ダイアログ表示（19% ズレ・1 ページ差は非表示自動適用）、2 択操作（`"move"` による途中進捗率復元 / `"keep"` による現在位置採用）および背景タップ・`Escape`・戻る操作抑止、`hidden` 移行時の未保存進捗即時フラッシュ＋`flushDebouncedPush`、ならびに未操作離脱時の他端末しおり保護を一気通貫で回帰検証する（`AC-RD-07`, `AC-RD-30`〜`34`, `AC-RD-39`）。
+- リーダー画面（`SCR-03`）表示中の 60 秒クールダウン経過復帰による自動 Pull 発動（60 秒未満非発動）、他端末で閲覧・既読化されたエピソードの既読バッジ同期復元、起動直後同期前に開いた場合の競合確認ダイアログ表示、同一話内 20% 以上ズレ（実効 `"paged"` 時 2 ページ以上差含む）での競合ダイアログ表示（15% ズレ・1 ページ差は非表示自動適用、19% 境界は UT で担保）および実効 `"scroll"` モード（横書き）での 15% サイレント適用・75% 競合ダイアログ（ページ番号なし）・`"move"` 実 DOM `scrollTop` 復元／同値境界 `scrollRestoreKey` 再復元、2 択操作（`"move"` による途中進捗率復元 / `"keep"` による現在位置採用）および背景タップ・`Escape`・背面 `inert` 属性付与/解除・`Tab` / `Shift+Tab` フォーカストラップ・戻る操作抑止（`AC-RD-32`）、`hidden` 移行時の未保存進捗即時フラッシュ＋`flushDebouncedPush`、ならびに未操作離脱時の他端末しおり保護を一気通貫で回帰検証する（`AC-RD-07`, `AC-RD-30`〜`34`, `AC-RD-39`）。
 - あわせて他端末で保存された `bookmarkScrollProgress`（途中進捗率）の自動 Pull 復元とリーダー表示ページ位置の正確な再現、読書進行・既読更新および実効 `paged` モードでのページ移動（次ページタップ／復元ページからの前ページ戻し操作）に伴うデバウンス自動 Push ペイロード（`bookmarkChapterIndex` / `bookmarkScrollProgress > 0` / 既読配列の整合）と端末 B での復元ページ位置再現、ローカル旧最新話末尾（`progress = 1.0`）・最新 `lastReadAt` 保持状態での Push マージ（`buildMergedSyncNovels`）による新着第3話先頭への自動進行（`totalChapters` 更新・`lastReadAt` 保持）、ならびにリーダー閲覧中に `lastReadAt` 未更新のまま自動 Pull 経由で目次追加・しおり自動進行（`totalChapters` 増加）が発生した際に競合確認モーダルを誤表示せず総話数のみ更新することを検証する（`AC-RD-14`, `AC-RD-20`, `AC-RD-36`）。
 
 ### 7.5 `SCN-04` 関連検証観点（`test/it/scenarios/scn04-prefetch-and-cache.spec.ts`、`v1.2` Issue #344 / `v1.4` Issue #395）
