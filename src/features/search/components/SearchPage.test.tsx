@@ -1,6 +1,6 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, it, expect, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { composeStories } from "@storybook/react";
 import * as stories from "./SearchPage.stories";
 import { SearchPage } from "./SearchPage";
@@ -22,56 +22,65 @@ const {
   WithAdvancedFilters,
 } = composeStories(stories);
 
+function spyAllSearchPageChildren() {
+  return {
+    siteSelectorSpy: vi
+      .spyOn(siteSelectorModule, "SiteSelector")
+      .mockImplementation(() => null),
+    inputBarSpy: vi
+      .spyOn(searchInputBarModule, "SearchInputBar")
+      .mockImplementation(() => null),
+    filterBarSpy: vi
+      .spyOn(searchFilterBarModule, "SearchFilterBar")
+      .mockImplementation(() => null),
+    cardSpy: vi
+      .spyOn(searchNovelCardModule, "SearchNovelCard")
+      .mockImplementation(() => null),
+  };
+}
+
 describe("SearchPage コンポーネント", () => {
+  let childSpies: ReturnType<typeof spyAllSearchPageChildren>;
+
+  beforeEach(() => {
+    childSpies = spyAllSearchPageChildren();
+  });
+
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
   it("Initial ストーリー: 未検索の初期案内UIが表示され、各子コンポーネントへ初期propsが伝播されること", () => {
-    const siteSelectorSpy = vi
-      .spyOn(siteSelectorModule, "SiteSelector")
-      .mockImplementation(() => null);
-    const inputBarSpy = vi
-      .spyOn(searchInputBarModule, "SearchInputBar")
-      .mockImplementation(() => null);
-    const filterBarSpy = vi
-      .spyOn(searchFilterBarModule, "SearchFilterBar")
-      .mockImplementation(() => null);
+    const { siteSelectorSpy, inputBarSpy, filterBarSpy } = childSpies;
 
-    try {
-      render(<Initial />);
+    render(<Initial />);
 
-      expect(screen.getByTestId("search-page")).toBeInTheDocument();
-      expect(siteSelectorSpy).toHaveBeenCalledWith(
-        expect.objectContaining({
-          selectedSite: "kakuyomu",
-          disabled: false,
-        }),
-        undefined,
-      );
-      expect(inputBarSpy).toHaveBeenCalledWith(
-        expect.objectContaining({
-          keyword: "",
-          isLoading: false,
-        }),
-        undefined,
-      );
-      expect(filterBarSpy).toHaveBeenCalledWith(
-        expect.objectContaining({
-          selectedSite: "kakuyomu",
-          disabled: false,
-        }),
-        undefined,
-      );
-      expect(screen.getByTestId("search-initial-state")).toBeInTheDocument();
-      expect(screen.getByTestId("search-initial-state")).toHaveTextContent(
-        "キーワードを入力して小説を検索",
-      );
-    } finally {
-      siteSelectorSpy.mockRestore();
-      inputBarSpy.mockRestore();
-      filterBarSpy.mockRestore();
-    }
+    expect(screen.getByTestId("search-page")).toBeInTheDocument();
+    expect(siteSelectorSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        selectedSite: "kakuyomu",
+        disabled: false,
+      }),
+      undefined,
+    );
+    expect(inputBarSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        keyword: "",
+        isLoading: false,
+      }),
+      undefined,
+    );
+    expect(filterBarSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        selectedSite: "kakuyomu",
+        disabled: false,
+      }),
+      undefined,
+    );
+    expect(screen.getByTestId("search-initial-state")).toBeInTheDocument();
+    expect(screen.getByTestId("search-initial-state")).toHaveTextContent(
+      "キーワードを入力して小説を検索",
+    );
   });
 
   it("Loading ストーリー: 検索中のローディングUIが表示されること", () => {
@@ -84,48 +93,28 @@ describe("SearchPage コンポーネント", () => {
   });
 
   it("LoadingWithItems ストーリー: 既存データが存在してもローディングが最優先で置換表示され、旧一覧が非表示かつ子コンポーネントへローディング中状態が伝播されること (AC-SE-09)", () => {
-    const siteSelectorSpy = vi
-      .spyOn(siteSelectorModule, "SiteSelector")
-      .mockImplementation(() => null);
-    const inputBarSpy = vi
-      .spyOn(searchInputBarModule, "SearchInputBar")
-      .mockImplementation(() => null);
-    const filterBarSpy = vi
-      .spyOn(searchFilterBarModule, "SearchFilterBar")
-      .mockImplementation(() => null);
-    const cardSpy = vi
-      .spyOn(searchNovelCardModule, "SearchNovelCard")
-      .mockImplementation(() => null);
+    const { siteSelectorSpy, inputBarSpy, filterBarSpy, cardSpy } = childSpies;
 
-    try {
-      render(<LoadingWithItems />);
+    render(<LoadingWithItems />);
 
-      expect(screen.getByTestId("search-loading")).toBeInTheDocument();
-      expect(
-        screen.queryByTestId("search-results-list"),
-      ).not.toBeInTheDocument();
-      expect(cardSpy).not.toHaveBeenCalled();
+    expect(screen.getByTestId("search-loading")).toBeInTheDocument();
+    expect(screen.queryByTestId("search-results-list")).not.toBeInTheDocument();
+    expect(cardSpy).not.toHaveBeenCalled();
 
-      // SearchInputBar には isLoading=true（入力欄は有効・送信ボタン無効化は SearchInputBar 側の責務）、
-      // フィルタバー・サイトセレクタへは disabled=true が伝播していること
-      expect(inputBarSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ isLoading: true }),
-        undefined,
-      );
-      expect(filterBarSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ disabled: true }),
-        undefined,
-      );
-      expect(siteSelectorSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ disabled: true }),
-        undefined,
-      );
-    } finally {
-      siteSelectorSpy.mockRestore();
-      inputBarSpy.mockRestore();
-      filterBarSpy.mockRestore();
-      cardSpy.mockRestore();
-    }
+    // SearchInputBar には isLoading=true（入力欄は有効・送信ボタン無効化は SearchInputBar 側の責務）、
+    // フィルタバー・サイトセレクタへは disabled=true が伝播していること
+    expect(inputBarSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ isLoading: true }),
+      undefined,
+    );
+    expect(filterBarSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ disabled: true }),
+      undefined,
+    );
+    expect(siteSelectorSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ disabled: true }),
+      undefined,
+    );
   });
 
   it("Empty ストーリー: 検索結果0件の空状態UIが表示されること", () => {
@@ -138,34 +127,28 @@ describe("SearchPage コンポーネント", () => {
   });
 
   it("WithResults ストーリー: 検索結果カード一覧の props が SearchNovelCard へ渡され「さらに読み込む」ボタンが表示されること", () => {
-    const cardSpy = vi
-      .spyOn(searchNovelCardModule, "SearchNovelCard")
-      .mockImplementation(() => null);
+    const { cardSpy } = childSpies;
 
-    try {
-      render(<WithResults />);
+    render(<WithResults />);
 
-      const list = screen.getByTestId("search-results-list");
-      expect(list).toBeInTheDocument();
+    const list = screen.getByTestId("search-results-list");
+    expect(list).toBeInTheDocument();
 
-      expect(cardSpy).toHaveBeenCalledTimes(2);
-      const firstCardProps = cardSpy.mock.calls.find(
-        (call) => call[0].item.remoteWorkId === "16817330658027210412",
-      )?.[0];
-      expect(firstCardProps?.isRegistered).toBe(false);
+    expect(cardSpy).toHaveBeenCalledTimes(2);
+    const firstCardProps = cardSpy.mock.calls.find(
+      (call) => call[0].item.remoteWorkId === "16817330658027210412",
+    )?.[0];
+    expect(firstCardProps?.isRegistered).toBe(false);
 
-      const secondCardProps = cardSpy.mock.calls.find(
-        (call) => call[0].item.remoteWorkId === "1177354054881162325",
-      )?.[0];
-      expect(secondCardProps?.isRegistered).toBe(true);
+    const secondCardProps = cardSpy.mock.calls.find(
+      (call) => call[0].item.remoteWorkId === "1177354054881162325",
+    )?.[0];
+    expect(secondCardProps?.isRegistered).toBe(true);
 
-      const loadMoreBtn = screen.getByTestId("search-load-more-button");
-      expect(loadMoreBtn).toBeInTheDocument();
-      expect(loadMoreBtn).toBeEnabled();
-      expect(loadMoreBtn).toHaveTextContent("さらに読み込む");
-    } finally {
-      cardSpy.mockRestore();
-    }
+    const loadMoreBtn = screen.getByTestId("search-load-more-button");
+    expect(loadMoreBtn).toBeInTheDocument();
+    expect(loadMoreBtn).toBeEnabled();
+    expect(loadMoreBtn).toHaveTextContent("さらに読み込む");
   });
 
   it("LoadingMore ストーリー: 「さらに読み込む」ボタンがローディング表示かつ非活性であること", () => {
@@ -189,31 +172,21 @@ describe("SearchPage コンポーネント", () => {
   });
 
   it("NarouSelected ストーリー: なろう選択状態が SiteSelector と SearchFilterBar へ伝播されること (AC-SE-10)", () => {
-    const siteSelectorSpy = vi
-      .spyOn(siteSelectorModule, "SiteSelector")
-      .mockImplementation(() => null);
-    const filterBarSpy = vi
-      .spyOn(searchFilterBarModule, "SearchFilterBar")
-      .mockImplementation(() => null);
+    const { siteSelectorSpy, filterBarSpy } = childSpies;
 
-    try {
-      render(<NarouSelected />);
+    render(<NarouSelected />);
 
-      expect(siteSelectorSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ selectedSite: "narou" }),
-        undefined,
-      );
-      expect(filterBarSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ selectedSite: "narou" }),
-        undefined,
-      );
-      expect(screen.getByTestId("search-initial-state")).toHaveTextContent(
-        "小説家になろうに投稿された作品名・著者名・キーワードやジャンルからお好みの小説を見つけることができます。",
-      );
-    } finally {
-      siteSelectorSpy.mockRestore();
-      filterBarSpy.mockRestore();
-    }
+    expect(siteSelectorSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ selectedSite: "narou" }),
+      undefined,
+    );
+    expect(filterBarSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ selectedSite: "narou" }),
+      undefined,
+    );
+    expect(screen.getByTestId("search-initial-state")).toHaveTextContent(
+      "小説家になろうに投稿された作品名・著者名・キーワードやジャンルからお好みの小説を見つけることができます。",
+    );
   });
 
   it("再試行ボタン押下時に onRetry が呼び出されること", async () => {
@@ -357,12 +330,7 @@ describe("SearchPage コンポーネント", () => {
   });
 
   it("親子分離: selectedSite が SiteSelector および SearchFilterBar へ正しく伝播すること (AC-SE-10)", () => {
-    const siteSelectorSpy = vi
-      .spyOn(siteSelectorModule, "SiteSelector")
-      .mockImplementation(() => null);
-    const filterBarSpy = vi
-      .spyOn(searchFilterBarModule, "SearchFilterBar")
-      .mockImplementation(() => null);
+    const { siteSelectorSpy, filterBarSpy } = childSpies;
 
     render(
       <SearchPage
@@ -399,21 +367,10 @@ describe("SearchPage コンポーネント", () => {
       expect.objectContaining({ selectedSite: "narou" }),
       undefined,
     );
-
-    siteSelectorSpy.mockRestore();
-    filterBarSpy.mockRestore();
   });
 
   it("isLoadingMore が true の場合、SiteSelector, SearchInputBar, SearchFilterBar が非活性化されること (R1-01)", () => {
-    const siteSelectorSpy = vi
-      .spyOn(siteSelectorModule, "SiteSelector")
-      .mockImplementation(() => null);
-    const inputBarSpy = vi
-      .spyOn(searchInputBarModule, "SearchInputBar")
-      .mockImplementation(() => null);
-    const filterBarSpy = vi
-      .spyOn(searchFilterBarModule, "SearchFilterBar")
-      .mockImplementation(() => null);
+    const { siteSelectorSpy, inputBarSpy, filterBarSpy } = childSpies;
 
     render(
       <SearchPage
@@ -454,16 +411,10 @@ describe("SearchPage コンポーネント", () => {
       expect.objectContaining({ disabled: true }),
       undefined,
     );
-
-    siteSelectorSpy.mockRestore();
-    inputBarSpy.mockRestore();
-    filterBarSpy.mockRestore();
   });
 
   it("親子分離: SearchNovelCard へ item, onAdd, onSelect が正しく伝播し、コールバック呼び出し時に onSelectCard および onAddNovel が正しく呼び出されること", () => {
-    const cardSpy = vi
-      .spyOn(searchNovelCardModule, "SearchNovelCard")
-      .mockImplementation(() => null);
+    const { cardSpy } = childSpies;
     const handleAddNovel = vi.fn();
     const handleSelectCard = vi.fn();
 
@@ -512,47 +463,30 @@ describe("SearchPage コンポーネント", () => {
 
     cardProps.onAdd();
     expect(handleAddNovel).toHaveBeenCalledWith(sampleSearchItem);
-
-    cardSpy.mockRestore();
   });
 
   it("WithAdvancedFilters ストーリー: 除外キーワードおよび複数ジャンル指定が子コンポーネントへ伝播されていること (v0.8 Issue #264 / AC-SE-11)", () => {
-    const inputBarSpy = vi
-      .spyOn(searchInputBarModule, "SearchInputBar")
-      .mockImplementation(() => null);
-    const filterBarSpy = vi
-      .spyOn(searchFilterBarModule, "SearchFilterBar")
-      .mockImplementation(() => null);
+    const { inputBarSpy, filterBarSpy } = childSpies;
 
-    try {
-      render(<WithAdvancedFilters />);
+    render(<WithAdvancedFilters />);
 
-      expect(inputBarSpy).toHaveBeenCalledWith(
-        expect.objectContaining({
-          keyword: "異世界",
-          excludeKeyword: "ハーレム チート",
-        }),
-        undefined,
-      );
-      expect(filterBarSpy).toHaveBeenCalledWith(
-        expect.objectContaining({
-          selectedGenres: ["fantasy", "action"],
-        }),
-        undefined,
-      );
-    } finally {
-      inputBarSpy.mockRestore();
-      filterBarSpy.mockRestore();
-    }
+    expect(inputBarSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        keyword: "異世界",
+        excludeKeyword: "ハーレム チート",
+      }),
+      undefined,
+    );
+    expect(filterBarSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        selectedGenres: ["fantasy", "action"],
+      }),
+      undefined,
+    );
   });
 
   it("親子分離: excludeKeyword, onChangeExcludeKeyword, selectedGenres が子コンポーネントへ正しく伝播すること (v0.8 Issue #264)", () => {
-    const inputBarSpy = vi
-      .spyOn(searchInputBarModule, "SearchInputBar")
-      .mockImplementation(() => null);
-    const filterBarSpy = vi
-      .spyOn(searchFilterBarModule, "SearchFilterBar")
-      .mockImplementation(() => null);
+    const { inputBarSpy, filterBarSpy } = childSpies;
     const handleExcludeChange = vi.fn();
 
     render(
@@ -598,21 +532,10 @@ describe("SearchPage コンポーネント", () => {
       }),
       undefined,
     );
-
-    inputBarSpy.mockRestore();
-    filterBarSpy.mockRestore();
   });
 
   it("未知の selectedSite（generic）指定時は初期未検索案内文言が汎用表記「小説サイト」へフォールバックすること (R1-14)", () => {
-    const siteSelectorSpy = vi
-      .spyOn(siteSelectorModule, "SiteSelector")
-      .mockImplementation(() => null);
-    const inputBarSpy = vi
-      .spyOn(searchInputBarModule, "SearchInputBar")
-      .mockImplementation(() => null);
-    const filterBarSpy = vi
-      .spyOn(searchFilterBarModule, "SearchFilterBar")
-      .mockImplementation(() => null);
+    const { siteSelectorSpy, inputBarSpy, filterBarSpy } = childSpies;
 
     render(
       <SearchPage

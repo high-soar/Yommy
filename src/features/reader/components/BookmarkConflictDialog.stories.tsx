@@ -30,6 +30,7 @@ type Story = StoryObj<typeof BookmarkConflictDialog>;
  */
 export const Default: Story = {
   name: "デフォルト（しおり競合確認モーダル）",
+  tags: ["vrt-dark"],
 };
 
 /**
@@ -37,6 +38,7 @@ export const Default: Story = {
  */
 export const Resolving: Story = {
   name: "解決処理中（ボタン非活性）",
+  tags: ["vrt-dark"],
   args: {
     isResolving: true,
   },
@@ -47,6 +49,7 @@ export const Resolving: Story = {
  */
 export const SameChapterPaged: Story = {
   name: "同一話・ページめくりモード（ページ番号・進捗率併記）",
+  tags: ["vrt-dark"],
   args: {
     currentChapterIndex: 3,
     remoteChapterIndex: 3,
@@ -63,6 +66,7 @@ export const SameChapterPaged: Story = {
  */
 export const ScrollOrDifferentChapter: Story = {
   name: "別話／スクロールモード（進捗率表示）",
+  tags: ["vrt-dark"],
   args: {
     currentChapterIndex: 10,
     remoteChapterIndex: 15,

@@ -1,6 +1,6 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, it, expect, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { composeStories } from "@storybook/react";
 import * as BottomTabBarModule from "../../../shared/ui/BottomTabBar";
 import * as stories from "./WebViewImportPage.stories";
@@ -9,7 +9,21 @@ import { WebViewImportPage } from "./WebViewImportPage";
 const { Default, UnsupportedUrl, Loading, WithNotice, WithError } =
   composeStories(stories);
 
+function spyAllWebViewImportPageChildren() {
+  return {
+    bottomTabBarSpy: vi
+      .spyOn(BottomTabBarModule, "BottomTabBar")
+      .mockImplementation(() => null),
+  };
+}
+
 describe("WebViewImportPage", () => {
+  let childSpies: ReturnType<typeof spyAllWebViewImportPageChildren>;
+
+  beforeEach(() => {
+    childSpies = spyAllWebViewImportPageChildren();
+  });
+
   afterEach(() => {
     vi.restoreAllMocks();
   });
@@ -41,6 +55,12 @@ describe("WebViewImportPage", () => {
     );
     expect(screen.getByTestId("browser-target-url")).toHaveTextContent(
       "https://kakuyomu.jp/works/16817330658027210412",
+    );
+    expect(childSpies.bottomTabBarSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        activeTab: "bookshelf",
+      }),
+      undefined,
     );
   });
 
@@ -163,9 +183,7 @@ describe("WebViewImportPage", () => {
   });
 
   it("タブバーのコールバックおよび Props が正しく配線され、省略時もエラーが発生しないこと (R1-14)", () => {
-    const bottomTabBarSpy = vi
-      .spyOn(BottomTabBarModule, "BottomTabBar")
-      .mockImplementation(() => null);
+    const { bottomTabBarSpy } = childSpies;
     const onSelectBookshelf = vi.fn();
     const onSelectSearch = vi.fn();
     const onSelectRanking = vi.fn();
@@ -229,8 +247,6 @@ describe("WebViewImportPage", () => {
       lastCallProps.onSelectRanking?.();
       lastCallProps.onSelectSettings?.();
     }).not.toThrow();
-
-    bottomTabBarSpy.mockRestore();
   });
 
   it("isLoading のみ true のときは『読み込み中...』が表示されること", () => {

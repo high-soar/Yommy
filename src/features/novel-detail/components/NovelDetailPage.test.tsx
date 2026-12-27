@@ -1,6 +1,6 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { composeStories } from "@storybook/react";
 import * as stories from "./NovelDetailPage.stories";
 import { NovelDetailPage } from "./NovelDetailPage";
@@ -26,6 +26,47 @@ const {
   WithClearCacheDialog,
   WithClearCacheNotice,
 } = composeStories(stories);
+
+function spyAllNovelDetailPageChildren() {
+  return {
+    headerSpy: vi
+      .spyOn(NovelDetailHeaderModule, "NovelDetailHeader")
+      .mockImplementation(() => null),
+    episodeListSpy: vi
+      .spyOn(EpisodeListModule, "EpisodeList")
+      .mockImplementation(() => null),
+    deleteDialogSpy: vi
+      .spyOn(DeleteConfirmDialogModule, "DeleteConfirmDialog")
+      .mockImplementation(() => null),
+    clearCacheDialogSpy: vi
+      .spyOn(ClearCacheConfirmDialogModule, "ClearCacheConfirmDialog")
+      .mockImplementation(() => null),
+  };
+}
+
+function spyEpisodeTargetQuerySelector(
+  scrollIntoViewImpl: Element["scrollIntoView"] | undefined,
+) {
+  const mockTarget = document.createElement("div");
+  Object.defineProperty(mockTarget, "scrollIntoView", {
+    value: scrollIntoViewImpl,
+    configurable: true,
+    writable: true,
+  });
+  const originalQuerySelector = HTMLElement.prototype.querySelector;
+  const querySelectorSpy = vi
+    .spyOn(HTMLElement.prototype, "querySelector")
+    .mockImplementation(function (this: HTMLElement, selector: string) {
+      if (
+        this.getAttribute("data-testid") === "episode-list-container" &&
+        /^\[data-chapter-index="\d+"\]$/.test(selector)
+      ) {
+        return mockTarget;
+      }
+      return originalQuerySelector.call(this, selector);
+    });
+  return { querySelectorSpy, mockTarget };
+}
 
 const sampleNovel: NovelRecord = {
   id: "kakuyomu:16817330658027210412",
@@ -77,24 +118,24 @@ const sampleChapters: ChapterSummary[] = [
 ];
 
 describe("NovelDetailPage", () => {
+  let childSpies: ReturnType<typeof spyAllNovelDetailPageChildren>;
+
+  beforeEach(() => {
+    childSpies = spyAllNovelDetailPageChildren();
+  });
+
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
   describe("Storybook Stories 検証 (composeStories)", () => {
     it("Default ストーリーで作品ヘッダーと目次一覧が表示され、ローディング・Not Found・削除ダイアログは表示されないこと", () => {
-      const headerSpy = vi
-        .spyOn(NovelDetailHeaderModule, "NovelDetailHeader")
-        .mockImplementation(() => null);
-      const episodeListSpy = vi
-        .spyOn(EpisodeListModule, "EpisodeList")
-        .mockImplementation(() => null);
-      const deleteDialogSpy = vi
-        .spyOn(DeleteConfirmDialogModule, "DeleteConfirmDialog")
-        .mockImplementation(() => null);
-      const clearCacheDialogSpy = vi
-        .spyOn(ClearCacheConfirmDialogModule, "ClearCacheConfirmDialog")
-        .mockImplementation(() => null);
+      const {
+        headerSpy,
+        episodeListSpy,
+        deleteDialogSpy,
+        clearCacheDialogSpy,
+      } = childSpies;
 
       render(<Default />);
 
@@ -127,11 +168,6 @@ describe("NovelDetailPage", () => {
       expect(
         screen.queryByTestId("novel-detail-not-found"),
       ).not.toBeInTheDocument();
-
-      headerSpy.mockRestore();
-      episodeListSpy.mockRestore();
-      deleteDialogSpy.mockRestore();
-      clearCacheDialogSpy.mockRestore();
     });
 
     it("Default ストーリーで画面ルートおよび各話リストコンテナのスクロールクラス構成が適用されていること (AC-ND-02, AC-ND-09)", () => {
@@ -150,12 +186,7 @@ describe("NovelDetailPage", () => {
     });
 
     it("WithBookmark ストーリーで作品情報・しおり情報がヘッダーと目次に反映されること", () => {
-      const headerSpy = vi
-        .spyOn(NovelDetailHeaderModule, "NovelDetailHeader")
-        .mockImplementation(() => null);
-      const episodeListSpy = vi
-        .spyOn(EpisodeListModule, "EpisodeList")
-        .mockImplementation(() => null);
+      const { headerSpy, episodeListSpy } = childSpies;
 
       render(<WithBookmark />);
 
@@ -171,24 +202,15 @@ describe("NovelDetailPage", () => {
         }),
         undefined,
       );
-
-      headerSpy.mockRestore();
-      episodeListSpy.mockRestore();
     });
 
     it("Loading ストーリーでローディング表示になり、ヘッダー・目次・Not Found が非表示であること", () => {
-      const headerSpy = vi
-        .spyOn(NovelDetailHeaderModule, "NovelDetailHeader")
-        .mockImplementation(() => null);
-      const episodeListSpy = vi
-        .spyOn(EpisodeListModule, "EpisodeList")
-        .mockImplementation(() => null);
-      const deleteDialogSpy = vi
-        .spyOn(DeleteConfirmDialogModule, "DeleteConfirmDialog")
-        .mockImplementation(() => null);
-      const clearCacheDialogSpy = vi
-        .spyOn(ClearCacheConfirmDialogModule, "ClearCacheConfirmDialog")
-        .mockImplementation(() => null);
+      const {
+        headerSpy,
+        episodeListSpy,
+        deleteDialogSpy,
+        clearCacheDialogSpy,
+      } = childSpies;
 
       render(<Loading />);
 
@@ -201,20 +223,10 @@ describe("NovelDetailPage", () => {
       expect(episodeListSpy).not.toHaveBeenCalled();
       expect(deleteDialogSpy).not.toHaveBeenCalled();
       expect(clearCacheDialogSpy).not.toHaveBeenCalled();
-
-      headerSpy.mockRestore();
-      episodeListSpy.mockRestore();
-      deleteDialogSpy.mockRestore();
-      clearCacheDialogSpy.mockRestore();
     });
 
     it("NotFound ストーリーで未検出表示と「本棚へ戻る」ボタンが表示され、ヘッダー・目次は非表示であること (AC-ND-07)", () => {
-      const headerSpy = vi
-        .spyOn(NovelDetailHeaderModule, "NovelDetailHeader")
-        .mockImplementation(() => null);
-      const episodeListSpy = vi
-        .spyOn(EpisodeListModule, "EpisodeList")
-        .mockImplementation(() => null);
+      const { headerSpy, episodeListSpy } = childSpies;
 
       render(<NotFound />);
 
@@ -233,15 +245,10 @@ describe("NovelDetailPage", () => {
       ).not.toBeInTheDocument();
       expect(headerSpy).not.toHaveBeenCalled();
       expect(episodeListSpy).not.toHaveBeenCalled();
-
-      headerSpy.mockRestore();
-      episodeListSpy.mockRestore();
     });
 
     it("WithDeleteDialog ストーリーで削除確認ダイアログが表示されること", () => {
-      const deleteDialogSpy = vi
-        .spyOn(DeleteConfirmDialogModule, "DeleteConfirmDialog")
-        .mockImplementation(() => null);
+      const { deleteDialogSpy } = childSpies;
 
       render(<WithDeleteDialog />);
 
@@ -249,27 +256,20 @@ describe("NovelDetailPage", () => {
         expect.objectContaining({ isOpen: true }),
         undefined,
       );
-
-      deleteDialogSpy.mockRestore();
     });
 
     it("Refreshing ストーリーで更新中フラグが NovelDetailHeader へ伝達されること", () => {
-      const headerSpy = vi
-        .spyOn(NovelDetailHeaderModule, "NovelDetailHeader")
-        .mockImplementation(() => null);
+      const { headerSpy } = childSpies;
       render(<Refreshing />);
 
       expect(headerSpy).toHaveBeenCalledWith(
         expect.objectContaining({ isRefreshing: true }),
         undefined,
       );
-      headerSpy.mockRestore();
     });
 
     it("WithError ストーリーでエラーメッセージがヘッダーに反映されること", () => {
-      const headerSpy = vi
-        .spyOn(NovelDetailHeaderModule, "NovelDetailHeader")
-        .mockImplementation(() => null);
+      const { headerSpy } = childSpies;
 
       render(<WithError />);
 
@@ -277,14 +277,10 @@ describe("NovelDetailPage", () => {
         expect.objectContaining({ error: "通信エラーが発生しました" }),
         undefined,
       );
-
-      headerSpy.mockRestore();
     });
 
     it("WithClearCacheDialog ストーリーでキャッシュ整理確認ダイアログが表示されること (AC-ND-21)", () => {
-      const clearCacheDialogSpy = vi
-        .spyOn(ClearCacheConfirmDialogModule, "ClearCacheConfirmDialog")
-        .mockImplementation(() => null);
+      const { clearCacheDialogSpy } = childSpies;
 
       render(<WithClearCacheDialog />);
 
@@ -292,14 +288,10 @@ describe("NovelDetailPage", () => {
         expect.objectContaining({ isOpen: true }),
         undefined,
       );
-
-      clearCacheDialogSpy.mockRestore();
     });
 
     it("WithClearCacheNotice ストーリーでキャッシュ削除完了通知メッセージがヘッダーへ伝達されること (AC-ND-22)", () => {
-      const headerSpy = vi
-        .spyOn(NovelDetailHeaderModule, "NovelDetailHeader")
-        .mockImplementation(() => null);
+      const { headerSpy } = childSpies;
 
       render(<WithClearCacheNotice />);
 
@@ -309,8 +301,6 @@ describe("NovelDetailPage", () => {
         }),
         undefined,
       );
-
-      headerSpy.mockRestore();
     });
   });
 
@@ -371,9 +361,7 @@ describe("NovelDetailPage", () => {
     });
 
     it("親子分離: 通常表示時にヘッダーの各アクションが NovelDetailHeader へ正しく伝達されること", () => {
-      const headerSpy = vi
-        .spyOn(NovelDetailHeaderModule, "NovelDetailHeader")
-        .mockImplementation(() => null);
+      const { headerSpy } = childSpies;
       const onStartFromBeginning = vi.fn();
       const onResumeBookmark = vi.fn();
       const onRefreshToc = vi.fn();
@@ -412,14 +400,10 @@ describe("NovelDetailPage", () => {
 
       passedProps.onOpenDeleteDialog?.();
       expect(onOpenDeleteDialog).toHaveBeenCalledTimes(1);
-
-      headerSpy.mockRestore();
     });
 
     it("親子分離: 目次一覧の onSelectEpisode が EpisodeList へ正しく伝達されること", () => {
-      const episodeListSpy = vi
-        .spyOn(EpisodeListModule, "EpisodeList")
-        .mockImplementation(() => null);
+      const { episodeListSpy } = childSpies;
       const onSelectEpisode = vi.fn();
 
       render(
@@ -439,14 +423,10 @@ describe("NovelDetailPage", () => {
       const passedProps = episodeListSpy.mock.calls[0][0];
       passedProps.onSelectEpisode(1);
       expect(onSelectEpisode).toHaveBeenCalledWith(1);
-
-      episodeListSpy.mockRestore();
     });
 
     it("親子分離: 削除ダイアログの isOpen, onClose, onConfirm が DeleteConfirmDialog へ正しく伝達されること", () => {
-      const dialogSpy = vi
-        .spyOn(DeleteConfirmDialogModule, "DeleteConfirmDialog")
-        .mockImplementation(() => null);
+      const { deleteDialogSpy: dialogSpy } = childSpies;
       const onCloseDeleteDialog = vi.fn();
       const onConfirmDelete = vi.fn();
 
@@ -474,13 +454,12 @@ describe("NovelDetailPage", () => {
 
       passedProps.onConfirm();
       expect(onConfirmDelete).toHaveBeenCalledTimes(1);
-
-      dialogSpy.mockRestore();
     });
 
     it("初回ロード完了時、しおり話数（bookmarkChapterIndex）の要素へ初期スクロール調整が実行されること (AC-ND-08)", () => {
       const scrollIntoViewMock = vi.fn();
-      Element.prototype.scrollIntoView = scrollIntoViewMock;
+      const { querySelectorSpy } =
+        spyEpisodeTargetQuerySelector(scrollIntoViewMock);
 
       const { rerender } = render(
         <NovelDetailPage
@@ -501,6 +480,7 @@ describe("NovelDetailPage", () => {
         />,
       );
 
+      expect(querySelectorSpy).toHaveBeenCalledWith('[data-chapter-index="2"]');
       expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
       expect(scrollIntoViewMock).toHaveBeenCalledWith({
         block: "start",
@@ -510,7 +490,7 @@ describe("NovelDetailPage", () => {
 
     it("しおり未設定（bookmarkChapterIndex: null）の場合、初期スクロール調整が実行されないこと (AC-ND-08)", () => {
       const scrollIntoViewMock = vi.fn();
-      Element.prototype.scrollIntoView = scrollIntoViewMock;
+      spyEpisodeTargetQuerySelector(scrollIntoViewMock);
 
       render(
         <NovelDetailPage
@@ -522,9 +502,23 @@ describe("NovelDetailPage", () => {
       expect(scrollIntoViewMock).not.toHaveBeenCalled();
     });
 
+    it("対象要素に scrollIntoView が定義されていない環境でも例外を投げず安全にスキップされること (AC-ND-08)", () => {
+      const { querySelectorSpy } = spyEpisodeTargetQuerySelector(undefined);
+
+      expect(() => {
+        render(
+          <NovelDetailPage
+            {...defaultPageProps}
+            novel={{ ...sampleNovel, bookmarkChapterIndex: 2 }}
+          />,
+        );
+      }).not.toThrow();
+      expect(querySelectorSpy).toHaveBeenCalledWith('[data-chapter-index="2"]');
+    });
+
     it("同一画面内での目次更新（isRefreshing トグル）時、初期スクロールが再発火しないこと (AC-ND-08)", () => {
       const scrollIntoViewMock = vi.fn();
-      Element.prototype.scrollIntoView = scrollIntoViewMock;
+      spyEpisodeTargetQuerySelector(scrollIntoViewMock);
 
       const { rerender } = render(
         <NovelDetailPage
@@ -559,7 +553,8 @@ describe("NovelDetailPage", () => {
 
     it("別作品へ遷移した（novelId が変化した）場合、フラグがリセットされて新作品のしおりスクロールが実行されること (AC-ND-08)", () => {
       const scrollIntoViewMock = vi.fn();
-      Element.prototype.scrollIntoView = scrollIntoViewMock;
+      const { querySelectorSpy } =
+        spyEpisodeTargetQuerySelector(scrollIntoViewMock);
 
       const { rerender } = render(
         <NovelDetailPage
@@ -568,6 +563,7 @@ describe("NovelDetailPage", () => {
         />,
       );
 
+      expect(querySelectorSpy).toHaveBeenCalledWith('[data-chapter-index="2"]');
       expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
 
       // 別作品（id: kakuyomu:2）へ遷移
@@ -578,14 +574,13 @@ describe("NovelDetailPage", () => {
         />,
       );
 
+      expect(querySelectorSpy).toHaveBeenCalledWith('[data-chapter-index="1"]');
       expect(scrollIntoViewMock).toHaveBeenCalledTimes(2);
     });
 
     describe("未取得話一括キャッシュ関連の連携・非ブロッキング操作制御 (AC-ND-11, AC-ND-13, Issue #344)", () => {
       it("BatchCaching ストーリーで一括キャッシュ状態が NovelDetailHeader へ伝達され、各話リストコンテナは操作ブロック（pointer-events-none / opacity-80）されないこと (Issue #344)", () => {
-        const headerSpy = vi
-          .spyOn(NovelDetailHeaderModule, "NovelDetailHeader")
-          .mockImplementation(() => null);
+        const { headerSpy } = childSpies;
 
         render(<BatchCaching />);
 
@@ -599,14 +594,10 @@ describe("NovelDetailPage", () => {
         const container = screen.getByTestId("episode-list-container");
         expect(container.className).not.toContain("pointer-events-none");
         expect(container.className).not.toContain("opacity-80");
-
-        headerSpy.mockRestore();
       });
 
       it("BatchCachingWithFailures ストーリーで一括キャッシュ失敗件数が NovelDetailHeader へ伝達されること (AC-ND-25)", () => {
-        const headerSpy = vi
-          .spyOn(NovelDetailHeaderModule, "NovelDetailHeader")
-          .mockImplementation(() => null);
+        const { headerSpy } = childSpies;
 
         render(<BatchCachingWithFailures />);
 
@@ -618,30 +609,20 @@ describe("NovelDetailPage", () => {
           }),
           undefined,
         );
-
-        headerSpy.mockRestore();
       });
 
       it("ResumePending ストーリーで pendingCacheCount=2 が NovelDetailHeader へ伝達されること (AC-ND-24)", () => {
-        const headerSpy = vi
-          .spyOn(NovelDetailHeaderModule, "NovelDetailHeader")
-          .mockImplementation(() => null);
+        const { headerSpy } = childSpies;
         render(<ResumePending />);
 
         expect(headerSpy).toHaveBeenCalledWith(
           expect.objectContaining({ pendingCacheCount: 2 }),
           undefined,
         );
-        headerSpy.mockRestore();
       });
 
       it("RetryFailed ストーリーで failedCacheCount=1 が NovelDetailHeader へ、failedChapterIndexes=[2] が EpisodeList へ伝達されること (AC-ND-25)", () => {
-        const headerSpy = vi
-          .spyOn(NovelDetailHeaderModule, "NovelDetailHeader")
-          .mockImplementation(() => null);
-        const episodeListSpy = vi
-          .spyOn(EpisodeListModule, "EpisodeList")
-          .mockImplementation(() => null);
+        const { headerSpy, episodeListSpy } = childSpies;
         render(<RetryFailed />);
 
         expect(headerSpy).toHaveBeenCalledWith(
@@ -657,27 +638,20 @@ describe("NovelDetailPage", () => {
           }),
           undefined,
         );
-        headerSpy.mockRestore();
-        episodeListSpy.mockRestore();
       });
 
       it("AllCached ストーリーで isAllCached=true が NovelDetailHeader へ伝達されること (AC-ND-13)", () => {
-        const headerSpy = vi
-          .spyOn(NovelDetailHeaderModule, "NovelDetailHeader")
-          .mockImplementation(() => null);
+        const { headerSpy } = childSpies;
         render(<AllCached />);
 
         expect(headerSpy).toHaveBeenCalledWith(
           expect.objectContaining({ isAllCached: true }),
           undefined,
         );
-        headerSpy.mockRestore();
       });
 
       it("親子分離: isBatchCaching === true のときでも EpisodeList の onSelectEpisode 呼び出しが親コールバックへ透過伝達されること (Issue #344)", () => {
-        const episodeListSpy = vi
-          .spyOn(EpisodeListModule, "EpisodeList")
-          .mockImplementation(() => null);
+        const { episodeListSpy } = childSpies;
         const onSelectEpisode = vi.fn();
 
         render(
@@ -708,16 +682,12 @@ describe("NovelDetailPage", () => {
         const passedProps = episodeListSpy.mock.calls[0][0];
         passedProps.onSelectEpisode(1);
         expect(onSelectEpisode).toHaveBeenCalledWith(1);
-
-        episodeListSpy.mockRestore();
       });
     });
 
     describe("本文キャッシュ整理ダイアログ連携 (AC-ND-21, AC-ND-22, TR-19)", () => {
       it("isClearCacheDialogOpen === true のとき ClearCacheConfirmDialog へ isOpen=true が伝達されること (AC-ND-21)", () => {
-        const dialogSpy = vi
-          .spyOn(ClearCacheConfirmDialogModule, "ClearCacheConfirmDialog")
-          .mockImplementation(() => null);
+        const { clearCacheDialogSpy: dialogSpy } = childSpies;
 
         render(
           <NovelDetailPage
@@ -730,14 +700,10 @@ describe("NovelDetailPage", () => {
           expect.objectContaining({ isOpen: true }),
           undefined,
         );
-
-        dialogSpy.mockRestore();
       });
 
       it("isClearCacheDialogOpen が false または未定義のとき ClearCacheConfirmDialog へ isOpen=false が伝達されること", () => {
-        const dialogSpy = vi
-          .spyOn(ClearCacheConfirmDialogModule, "ClearCacheConfirmDialog")
-          .mockImplementation(() => null);
+        const { clearCacheDialogSpy: dialogSpy } = childSpies;
 
         render(
           <NovelDetailPage
@@ -750,14 +716,10 @@ describe("NovelDetailPage", () => {
           expect.objectContaining({ isOpen: false }),
           undefined,
         );
-
-        dialogSpy.mockRestore();
       });
 
       it("親子分離: NovelDetailHeader の onOpenClearCacheDialog が正しく伝達されること", () => {
-        const headerSpy = vi
-          .spyOn(NovelDetailHeaderModule, "NovelDetailHeader")
-          .mockImplementation(() => null);
+        const { headerSpy } = childSpies;
         const onOpenClearCacheDialog = vi.fn();
 
         render(
@@ -777,14 +739,10 @@ describe("NovelDetailPage", () => {
         const passedProps = headerSpy.mock.calls[0][0];
         passedProps.onOpenClearCacheDialog?.();
         expect(onOpenClearCacheDialog).toHaveBeenCalledTimes(1);
-
-        headerSpy.mockRestore();
       });
 
       it("親子分離: ClearCacheConfirmDialog の onConfirm が正しく伝達されること (AC-ND-21)", () => {
-        const dialogSpy = vi
-          .spyOn(ClearCacheConfirmDialogModule, "ClearCacheConfirmDialog")
-          .mockImplementation(() => null);
+        const { clearCacheDialogSpy: dialogSpy } = childSpies;
         const onConfirmClearCache = vi.fn();
 
         render(
@@ -809,14 +767,10 @@ describe("NovelDetailPage", () => {
 
         passedProps.onConfirm({ onlyRead: false });
         expect(onConfirmClearCache).toHaveBeenCalledWith({ onlyRead: false });
-
-        dialogSpy.mockRestore();
       });
 
       it("親子分離: ClearCacheConfirmDialog の onClose が正しく伝達されること", () => {
-        const dialogSpy = vi
-          .spyOn(ClearCacheConfirmDialogModule, "ClearCacheConfirmDialog")
-          .mockImplementation(() => null);
+        const { clearCacheDialogSpy: dialogSpy } = childSpies;
         const onCloseClearCacheDialog = vi.fn();
 
         render(
@@ -838,14 +792,10 @@ describe("NovelDetailPage", () => {
         const passedProps = dialogSpy.mock.calls[0][0];
         passedProps.onClose();
         expect(onCloseClearCacheDialog).toHaveBeenCalledTimes(1);
-
-        dialogSpy.mockRestore();
       });
 
       it("親子分離: onCloseClearCacheDialog が省略された場合でも安全に no-op 処理されること", () => {
-        const dialogSpy = vi
-          .spyOn(ClearCacheConfirmDialogModule, "ClearCacheConfirmDialog")
-          .mockImplementation(() => null);
+        const { clearCacheDialogSpy: dialogSpy } = childSpies;
 
         render(
           <NovelDetailPage
@@ -856,14 +806,10 @@ describe("NovelDetailPage", () => {
 
         const passedProps = dialogSpy.mock.calls[0][0];
         expect(() => passedProps.onClose()).not.toThrow();
-
-        dialogSpy.mockRestore();
       });
 
       it("親子分離: onConfirmClearCache が省略された場合でも安全に no-op 処理されること", () => {
-        const dialogSpy = vi
-          .spyOn(ClearCacheConfirmDialogModule, "ClearCacheConfirmDialog")
-          .mockImplementation(() => null);
+        const { clearCacheDialogSpy: dialogSpy } = childSpies;
 
         render(
           <NovelDetailPage
@@ -874,14 +820,10 @@ describe("NovelDetailPage", () => {
 
         const passedProps = dialogSpy.mock.calls[0][0];
         expect(() => passedProps.onConfirm({ onlyRead: false })).not.toThrow();
-
-        dialogSpy.mockRestore();
       });
 
       it("refreshMessage にキャッシュ削除完了メッセージが設定された場合、NovelDetailHeader へ伝達されること (AC-ND-22)", () => {
-        const headerSpy = vi
-          .spyOn(NovelDetailHeaderModule, "NovelDetailHeader")
-          .mockImplementation(() => null);
+        const { headerSpy } = childSpies;
 
         render(
           <NovelDetailPage
@@ -896,14 +838,10 @@ describe("NovelDetailPage", () => {
           }),
           undefined,
         );
-
-        headerSpy.mockRestore();
       });
 
       it("onToggleFavorite が指定された場合、NovelDetailHeader へコールバックが正しく伝搬されること (Issue #266, R1-04)", () => {
-        const headerSpy = vi
-          .spyOn(NovelDetailHeaderModule, "NovelDetailHeader")
-          .mockImplementation(() => null);
+        const { headerSpy } = childSpies;
         const onToggleFavorite = vi.fn();
 
         render(
@@ -923,17 +861,10 @@ describe("NovelDetailPage", () => {
         const passedProps = headerSpy.mock.calls[0][0];
         passedProps.onToggleFavorite?.();
         expect(onToggleFavorite).toHaveBeenCalledTimes(1);
-
-        headerSpy.mockRestore();
       });
 
       it("pendingCacheCount, failedCacheCount が NovelDetailHeader へ、failedChapterIndexes が EpisodeList へ正しく伝搬されること (AC-ND-24, AC-ND-25)", () => {
-        const headerSpy = vi
-          .spyOn(NovelDetailHeaderModule, "NovelDetailHeader")
-          .mockImplementation(() => null);
-        const episodeListSpy = vi
-          .spyOn(EpisodeListModule, "EpisodeList")
-          .mockImplementation(() => null);
+        const { headerSpy, episodeListSpy } = childSpies;
 
         render(
           <NovelDetailPage
@@ -958,15 +889,10 @@ describe("NovelDetailPage", () => {
           }),
           undefined,
         );
-
-        headerSpy.mockRestore();
-        episodeListSpy.mockRestore();
       });
 
       it("onOpenWebView が指定された場合、NovelDetailHeader へコールバックが渡され canonicalUrl で呼び出されること (Issue #269, TR-09, AC-ND-26)", () => {
-        const headerSpy = vi
-          .spyOn(NovelDetailHeaderModule, "NovelDetailHeader")
-          .mockImplementation(() => null);
+        const { headerSpy } = childSpies;
         const onOpenWebView = vi.fn();
 
         render(
@@ -986,8 +912,6 @@ describe("NovelDetailPage", () => {
         const passedProps = headerSpy.mock.calls[0][0];
         passedProps.onOpenWebView?.();
         expect(onOpenWebView).toHaveBeenCalledWith(sampleNovel.canonicalUrl);
-
-        headerSpy.mockRestore();
       });
     });
   });
