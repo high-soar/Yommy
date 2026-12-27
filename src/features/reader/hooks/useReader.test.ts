@@ -12676,5 +12676,144 @@ describe("useReader", () => {
         scheduler.dispose();
       }
     });
+
+    it("R1-12: scrollRestoreKey が初期値 0 から同一話 in-place move・非競合同期（subscribePullCompleted）・サイレント自動反映で同値進捗でも単調増加すること", async () => {
+      // 1) 同一話 in-place move & subscribePullCompleted 非競合同一話進捗同期（remoteScrollProgress === initialScrollProgress）
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        await settingsRepo.updateReaderSettings({
+          writingMode: "horizontal-tb",
+          pagingMode: "scroll",
+        });
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 3,
+          cachedCount: 3,
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: 0.4,
+        });
+        const t1 = new Date(Date.now() - 120_000).toISOString();
+        const t2 = new Date(Date.now() - 60_000).toISOString();
+        const t3 = new Date(Date.now() - 30_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+        const mock = createSyncEngineMock();
+
+        const { result, unmount } = renderHook(
+          () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
+          {
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              syncEngine: mock.syncEngine,
+            }),
+          },
+        );
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+        const getScrollRestoreKey = () =>
+          (result.current as unknown as { scrollRestoreKey?: number })
+            .scrollRestoreKey;
+
+        expect(result.current.initialScrollProgress).toBe(0.4);
+        expect(getScrollRestoreKey()).toBe(0);
+
+        // ユーザーが 0.85 へスクロールした後に remoteScrollProgress=0.4（initialScrollProgress と同値）で競合 -> move
+        act(() => {
+          void result.current.updateScrollProgress(0.85);
+        });
+        act(() => {
+          expect(
+            mock.getActiveHandler()?.evaluateRemoteBookmark({
+              novelId: seeded.id,
+              remoteChapterIndex: 1,
+              remoteScrollProgress: 0.4,
+              remoteLastReadAt: t2,
+              remoteTotalChapters: 3,
+              localChapterIndex: 1,
+              localScrollProgress: 0.85,
+              localLastReadAt: t1,
+            }),
+          ).toBe("conflict");
+        });
+        await act(async () => {
+          expect(await result.current.resolveBookmarkConflict("move")).toBe(
+            true,
+          );
+        });
+        expect(result.current.initialScrollProgress).toBe(0.4);
+        expect(getScrollRestoreKey()).toBe(1);
+
+        // 続けて非競合の同一話進捗同期（同値 0.4, 新しい lastReadAt=t3）で scrollRestoreKey が 2 へ増加
+        await novelRepo.updateBookmark(seeded.id, 1, 0.4);
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t3 });
+        await act(async () => {
+          mock.getPullListener()?.({ pulled: true, mergedNovels: 1 });
+        });
+        await waitFor(() => expect(result.current.novel?.lastReadAt).toBe(t3));
+        expect(result.current.initialScrollProgress).toBe(0.4);
+        expect(getScrollRestoreKey()).toBe(2);
+        unmount();
+      }
+
+      // 2) 非競合サイレント自動反映（setTotalPages 時のページ差 < 2）でも同値進捗で scrollRestoreKey が増加すること
+      {
+        const db = await resetTestDb();
+        const novelRepo = new SqlNovelRepository(db);
+        const chapterRepo = new SqlChapterRepository(db);
+        const settingsRepo = new SqlSettingsRepository(db);
+        const seeded = await seedNovelWithChapters(novelRepo, chapterRepo, {
+          chapterCount: 3,
+          cachedCount: 3,
+          bookmarkChapterIndex: 1,
+          bookmarkScrollProgress: 0.1,
+        });
+        const t1 = new Date(Date.now() - 120_000).toISOString();
+        const t2 = new Date(Date.now() - 30_000).toISOString();
+        await novelRepo.updateSyncMetadata?.(seeded.id, { lastReadAt: t1 });
+        const mock = createSyncEngineMock();
+
+        const { result, unmount } = renderHook(
+          () => useReader({ novelId: seeded.id, chapterIndex: 1 }),
+          {
+            wrapper: createWrapper({
+              novelRepository: novelRepo,
+              chapterRepository: chapterRepo,
+              settingsRepository: settingsRepo,
+              syncEngine: mock.syncEngine,
+            }),
+          },
+        );
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
+        const getScrollRestoreKey = () =>
+          (result.current as unknown as { scrollRestoreKey?: number })
+            .scrollRestoreKey;
+        expect(getScrollRestoreKey()).toBe(0);
+
+        act(() => {
+          expect(
+            mock.getActiveHandler()?.evaluateRemoteBookmark({
+              novelId: seeded.id,
+              remoteChapterIndex: 1,
+              remoteScrollProgress: 0.35,
+              remoteLastReadAt: t2,
+              remoteTotalChapters: 3,
+              localChapterIndex: 1,
+              localScrollProgress: 0.1,
+              localLastReadAt: t1,
+            }),
+          ).toBe("conflict");
+        });
+
+        await act(async () => {
+          result.current.setTotalPages(2);
+        });
+        await waitFor(() => expect(result.current.novel?.lastReadAt).toBe(t2));
+        expect(result.current.initialScrollProgress).toBe(0.35);
+        expect(getScrollRestoreKey()).toBe(1);
+        unmount();
+      }
+    });
   });
 });
