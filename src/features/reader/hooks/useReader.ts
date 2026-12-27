@@ -282,8 +282,10 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
     null,
   );
   const isInitialLoadReadyRef = useRef<boolean>(false);
-  const pendingPreInitConflictCandidateRef =
-    useRef<ReaderConflictCandidate | null>(null);
+  const pendingPreInitConflictCandidateRef = useRef<{
+    candidate: ReaderConflictCandidate;
+    remoteMs: number;
+  } | null>(null);
   const hasMeasuredTotalPagesRef = useRef<boolean>(false);
   const activeFlushBookmarkPromiseRef = useRef<Promise<void> | null>(null);
 
@@ -432,15 +434,38 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
 
   const evaluateRemoteBookmark = useCallback(
     (candidate: ReaderConflictCandidate): ActiveReaderConflictAction => {
-      // 初期ロード確定前（settings / getNovelById 完了前）は誤比較を防ぎ最新候補をバッファして保護 (R1-03)
-      if (!isInitialLoadReadyRef.current) {
+      // 初期ロード確定前（settings / getNovelById 完了前、または novelId 切替直後の未再ロード窓）は
+      // リモートが確実に古い・同値・不正日時・自己生成日時の場合は即 "apply" を返して pendingConflictBookmarks 汚染を防ぎ、
+      // 新しい（または localLastReadAt 未確定の）候補のみバッファして "conflict" 保護する (R1-03, PR #435 R1)
+      if (
+        !isInitialLoadReadyRef.current ||
+        novelRef.current?.id !== candidate.novelId
+      ) {
+        const remoteLastReadAt = candidate.remoteLastReadAt;
+        if (
+          !remoteLastReadAt ||
+          selfGeneratedReadAtSetRef.current.has(remoteLastReadAt)
+        ) {
+          return "apply";
+        }
+        const remoteMs = Date.parse(remoteLastReadAt);
+        if (!Number.isFinite(remoteMs)) {
+          return "apply";
+        }
+        const localMs = parseTimestampMs(candidate.localLastReadAt);
+        if (Number.isFinite(localMs) && remoteMs <= localMs) {
+          return "apply";
+        }
         const existing = pendingPreInitConflictCandidateRef.current;
         if (
           !existing ||
-          parseTimestampMs(candidate.remoteLastReadAt) >
-            parseTimestampMs(existing.remoteLastReadAt)
+          existing.candidate.novelId !== candidate.novelId ||
+          remoteMs > existing.remoteMs
         ) {
-          pendingPreInitConflictCandidateRef.current = candidate;
+          pendingPreInitConflictCandidateRef.current = {
+            candidate,
+            remoteMs,
+          };
         }
         return "conflict";
       }
@@ -709,7 +734,12 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
     if (prevNovelIdRef.current !== novelId) {
       prevNovelIdRef.current = novelId;
       isInitialLoadReadyRef.current = false;
-      pendingPreInitConflictCandidateRef.current = null;
+      if (
+        pendingPreInitConflictCandidateRef.current?.candidate.novelId !==
+        novelId
+      ) {
+        pendingPreInitConflictCandidateRef.current = null;
+      }
       sessionBaselineLastReadAtRef.current = null;
       selfGeneratedReadAtSetRef.current.clear();
       pendingSameChapterConflictRef.current = null;
@@ -1123,9 +1153,10 @@ export function useReader(options: UseReaderOptions = {}): UseReaderResult {
         isInitialLoadReadyRef.current = true;
 
         // 初期ロード確定前にバッファされたリモート候補を再評価 (R1-03)
-        const bufferedCandidate = pendingPreInitConflictCandidateRef.current;
+        const bufferedEntry = pendingPreInitConflictCandidateRef.current;
         pendingPreInitConflictCandidateRef.current = null;
-        if (bufferedCandidate) {
+        if (bufferedEntry) {
+          const bufferedCandidate = bufferedEntry.candidate;
           if (bufferedCandidate.novelId !== targetNovel.id) {
             syncEngine?.clearPendingConflictBookmark?.(
               bufferedCandidate.novelId,

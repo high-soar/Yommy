@@ -1624,6 +1624,12 @@ export class SyncEngine {
     }
 
     const run = (async () => {
+      if (this.debounceTimer !== null) {
+        clearTimeout(this.debounceTimer);
+        this.debounceTimer = null;
+        this.hasUnsyncedChanges = true;
+      }
+
       if (this.activeReaderHandler?.flushPendingBookmark) {
         try {
           await this.activeReaderHandler.flushPendingBookmark();
