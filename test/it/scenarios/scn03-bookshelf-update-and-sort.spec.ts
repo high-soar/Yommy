@@ -35,85 +35,106 @@ test.describe("SCN-03: 本棚自動更新チェック・NEW表示/解除・手�
         window.__yommyServices.isReady,
     );
 
-    await page.evaluate(async () => {
-      const services = window.__yommyServices!;
-      const sampleUrl = "https://kakuyomu.jp/works/16817330658027210412";
-      const response = await services.httpClient.getHtml({ url: sampleUrl });
-      const parser = services.parserRegistry.requireParser(sampleUrl);
-      const parsedIndex = parser.parseNovelIndex(response.html, sampleUrl);
+    // 過去方向相対タイムライン（novel2CreatedAt < novel2UpdatedAt < novel2LastReadAt < twoHoursAgo < seedNow）
+    const baseNow = Date.now();
+    const novel2CreatedAt = new Date(baseNow - 8 * 86_400_000).toISOString();
+    const novel2UpdatedAt = new Date(baseNow - 2 * 86_400_000).toISOString();
+    const novel2LastReadAt = new Date(baseNow - 1 * 86_400_000).toISOString();
+    const twoHoursAgo = new Date(baseNow - 2 * 3_600_000).toISOString();
+    const seedNow = new Date(baseNow).toISOString();
 
-      // 初回は 2 話分のみとして登録
-      const partialIndex = {
-        ...parsedIndex,
-        totalChapters: 2,
-        chapters: parsedIndex.chapters.slice(0, 2),
-      };
-      await services.novelRepository.upsertNovelWithToc(
-        partialIndex,
-        new Date().toISOString(),
-      );
+    await page.evaluate(
+      async ({
+        novel2CreatedAt,
+        novel2UpdatedAt,
+        novel2LastReadAt,
+        twoHoursAgo,
+        seedNow,
+      }) => {
+        const services = window.__yommyServices!;
+        const sampleUrl = "https://kakuyomu.jp/works/16817330658027210412";
+        const response = await services.httpClient.getHtml({ url: sampleUrl });
+        const parser = services.parserRegistry.requireParser(sampleUrl);
+        const parsedIndex = parser.parseNovelIndex(response.html, sampleUrl);
 
-      // 作品1の last_checked_at および updated_at を 2時間前（自動更新チェック対象: 1時間以上経過）に設定、has_new_update = 0 に設定 (R2-05)
-      const work1Id = `${parsedIndex.siteType}:${parsedIndex.remoteWorkId}`;
-      const twoHoursAgo = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
-      await services.databaseAdapter.execute(
-        "UPDATE novels SET last_checked_at = ?, updated_at = ?, has_new_update = 0 WHERE id = ?",
-        [twoHoursAgo, twoHoursAgo, work1Id],
-      );
+        // 初回は 2 話分のみとして登録
+        const partialIndex = {
+          ...parsedIndex,
+          totalChapters: 2,
+          chapters: parsedIndex.chapters.slice(0, 2),
+        };
+        await services.novelRepository.upsertNovelWithToc(
+          partialIndex,
+          seedNow,
+        );
 
-      // 作品2を直接 DB に登録（50音順で作品1より前になるタイトル: "あいうえおの冒険"）
-      const novel2Id = "kakuyomu:16817330658027210002";
-      const now = new Date().toISOString();
-      await services.databaseAdapter.execute(
-        `INSERT INTO novels (
-          id, site_type, remote_work_id, canonical_url, title, author, synopsis,
-          total_chapters, cached_chapters, bookmark_chapter_index, bookmark_scroll_progress,
-          is_favorite, has_new_update, latest_episode_published_at, last_checked_at, last_read_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          novel2Id,
-          "kakuyomu",
-          "16817330658027210002",
-          "https://kakuyomu.jp/works/16817330658027210002",
-          "あいうえおの冒険",
-          "作者A",
-          "あいうえおの冒険あらすじ",
-          5,
-          1,
-          1,
-          0,
-          0,
-          0,
-          "2026-10-27T00:00:00Z",
-          now, // 直近チェック済みのため自動更新対象外
-          "2026-10-28T00:00:00Z",
-          "2026-10-20T00:00:00Z",
-          "2026-10-27T00:00:00Z",
-        ],
-      );
+        // 作品1の last_checked_at および updated_at を 2時間前（自動更新チェック対象: 1時間以上経過）に設定、has_new_update = 0 に設定 (R2-05)
+        const work1Id = `${parsedIndex.siteType}:${parsedIndex.remoteWorkId}`;
+        await services.databaseAdapter.execute(
+          "UPDATE novels SET last_checked_at = ?, updated_at = ?, has_new_update = 0 WHERE id = ?",
+          [twoHoursAgo, twoHoursAgo, work1Id],
+        );
 
-      // 作品2の第1話を登録
-      await services.databaseAdapter.execute(
-        `INSERT INTO chapters (
-          id, novel_id, chapter_index, remote_chapter_id, part_title, title, url,
-          body_html, byte_size, is_read, published_at, downloaded_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          `${novel2Id}:1`,
-          novel2Id,
-          1,
-          "1",
-          null,
-          "第1話 はじまり",
-          "https://kakuyomu.jp/works/16817330658027210002/episodes/1",
-          "<p>冒険が始まる。</p>",
-          100,
-          0,
-          "2026-10-27T00:00:00Z",
-          now,
-        ],
-      );
-    });
+        // 作品2を直接 DB に登録（50音順で作品1より前になるタイトル: "あいうえおの冒険"）
+        const novel2Id = "kakuyomu:16817330658027210002";
+        await services.databaseAdapter.execute(
+          `INSERT INTO novels (
+            id, site_type, remote_work_id, canonical_url, title, author, synopsis,
+            total_chapters, cached_chapters, bookmark_chapter_index, bookmark_scroll_progress,
+            is_favorite, has_new_update, latest_episode_published_at, last_checked_at, last_read_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            novel2Id,
+            "kakuyomu",
+            "16817330658027210002",
+            "https://kakuyomu.jp/works/16817330658027210002",
+            "あいうえおの冒険",
+            "作者A",
+            "あいうえおの冒険あらすじ",
+            5,
+            1,
+            1,
+            0,
+            0,
+            0,
+            novel2UpdatedAt,
+            seedNow, // 直近チェック済みのため自動更新対象外
+            novel2LastReadAt,
+            novel2CreatedAt,
+            novel2UpdatedAt,
+          ],
+        );
+
+        // 作品2の第1話を登録
+        await services.databaseAdapter.execute(
+          `INSERT INTO chapters (
+            id, novel_id, chapter_index, remote_chapter_id, part_title, title, url,
+            body_html, byte_size, is_read, published_at, downloaded_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            `${novel2Id}:1`,
+            novel2Id,
+            1,
+            "1",
+            null,
+            "第1話 はじまり",
+            "https://kakuyomu.jp/works/16817330658027210002/episodes/1",
+            "<p>冒険が始まる。</p>",
+            100,
+            0,
+            novel2UpdatedAt,
+            seedNow,
+          ],
+        );
+      },
+      {
+        novel2CreatedAt,
+        novel2UpdatedAt,
+        novel2LastReadAt,
+        twoHoursAgo,
+        seedNow,
+      },
+    );
 
     // 3. ページをリロードして本棚を開く（自動更新チェックが走り、作品1に NEW バッジが表示される）
     await page.reload();
@@ -247,7 +268,7 @@ test.describe("SCN-03: 本棚自動更新チェック・NEW表示/解除・手�
     await reloadedSortSelect.selectOption("latest_published");
     await expect(reloadedSortSelect).toHaveValue("latest_published");
     const pubCards = page.getByTestId("novel-card");
-    // latest_episode_published_at: あいうえおの冒険 (2026-10-27) > 境界迷宮 (2026-01-04)
+    // latest_episode_published_at: あいうえおの冒険 (novel2UpdatedAt: 2日前) > 境界迷宮 (フィクスチャ 2026-01-04)
     await expect(pubCards.nth(0).getByTestId("novel-card-title")).toHaveText(
       "あいうえおの冒険",
     );
@@ -271,7 +292,7 @@ test.describe("SCN-03: 本棚自動更新チェック・NEW表示/解除・手�
     await reloadedSortSelect.selectOption("created_at");
     await expect(reloadedSortSelect).toHaveValue("created_at");
     const createdCards = page.getByTestId("novel-card");
-    // created_at: 境界迷宮（ステップ2でシード登録）> あいうえおの冒険 (2026-10-20)
+    // created_at: 境界迷宮（ステップ2でシード登録: seedNow）> あいうえおの冒険 (novel2CreatedAt: 8日前)
     await expect(
       createdCards.nth(0).getByTestId("novel-card-title"),
     ).toHaveText("境界迷宮と異界の魔術師");
@@ -294,7 +315,7 @@ test.describe("SCN-03: 本棚自動更新チェック・NEW表示/解除・手�
     const work1BeforeRefresh = updatedAtBeforeManualRefresh.find(
       (r) => r.id === "kakuyomu:16817330658027210412",
     );
-    expect(work2BeforeRefresh?.updated_at).toBe("2026-10-27T00:00:00Z");
+    expect(work2BeforeRefresh?.updated_at).toBe(novel2UpdatedAt);
     expect(work1BeforeRefresh?.updated_at).toBeTruthy();
 
     const refreshButton = page.getByTestId("bookshelf-refresh-button");
@@ -332,7 +353,7 @@ test.describe("SCN-03: 本棚自動更新チェック・NEW表示/解除・手�
     expect(Date.now() - checkedTime).toBeLessThan(30000);
     // 手動一括更新チェック（upsertNovelWithToc）前後で updated_at が変化しないこと (R1-01 / R2-05)
     expect(work1AfterRefresh?.updated_at).toBe(work1BeforeRefresh?.updated_at);
-    expect(work2AfterRefresh?.updated_at).toBe("2026-10-27T00:00:00Z");
+    expect(work2AfterRefresh?.updated_at).toBe(novel2UpdatedAt);
 
     // =========================================================================
     // 8. 本棚カードおよび作品詳細ヘッダーでのお気に入り（★）登録・解除と画面間連動 (AC-BS-14, AC-ND-23, HO-32, R2-05, R2-19)
@@ -407,7 +428,7 @@ test.describe("SCN-03: 本棚自動更新チェック・NEW表示/解除・手�
     });
     expect(work2FavRow?.is_favorite).toBe(1);
     expect(Date.parse(work2FavRow!.updated_at)).toBeGreaterThan(
-      Date.parse("2026-10-27T00:00:00Z"),
+      Date.parse(novel2UpdatedAt),
     );
 
     // ブラウザ戻るで本棚へ復帰し、作品2カードのお気に入り状態が ★（aria-pressed=true）になっていることを確認
