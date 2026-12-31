@@ -307,12 +307,35 @@ Milestone `v1.4`（Issue `#394`, `#395`, `#408`, `#409〜#412`）で検出され
 3. **リーダー内次話遷移（`goToChapter`）時の `clearNewUpdate` 同期（`No. 564`: `R1-15` 再発防止）**:
    - リーダー（`SCR-03`）閲覧中にバックグラウンド更新等で新着話が追加され `hasNewUpdate: true` となった後、`useReader.goToChapter` でそのまま新着話へ遷移し本文表示・既読更新を完了した際は、`lastGoToChapterIndexRef` による `loadInitialData` スキップ経路に依存せず `isMountedRef.current` ガード付きで `novelRepository.clearNewUpdate` と `hasNewUpdate = false` State 同期を完遂し、作品詳細未経由での本棚直接復帰時に `NEW` バッジが残留する不整合を防止すること。
 4. **OS ダーク配色対応 UI の `vrt-dark` VRT 網羅・親テスト全直下子分離＆ `ServiceProvider` 初期化収束・相対タイムライン（`T1 < T2 < now`）・IT Promise ラッチ決定論化（`No. 567〜571`: `R1-12, R1-14, R1-16, R1-17, R1-23` 再発防止）**:
-   - `@media (prefers-color-scheme: dark)` 等で OS ダーク配色へ連動する UI コンポーネントでは、対象 Storybook Story に `tags: ["vrt-dark"]` を付与し、`test/vrt/vrt.spec.ts` の `page.emulateMedia({ colorScheme: "dark" })`（`finally` で `"light"` 復元＋孤児検知ガード登録）によるライト/ダーク双方の VRT 検証を必須とすること。
+   - `@media (prefers-color-scheme: dark)` 等で OS ダーク配色へ連動する UI コンポーネントでは、対象 Storybook Story に `tags: ["vrt-dark"]` を付与し、`test/vrt/vrt.spec.ts` の `page.emulateMedia({ colorScheme: "dark" })`（`finally` で `"light"` 復元＋孤児検知ガード登録）によるライト/ダーク双方の VRT 検証を必須とすること（既存の未付与 `dark:*` コンポーネント群は新規追加・改修時に段階適用し、無関係コンポーネントへの一括付与でスナップショット差分を肥大化させないこと）。
    - 親・Container 単体テスト（`App.test.tsx`, `WebViewImportContainer.test.tsx` 等）では新規・既存を問わず**全テストケース**で直下子コンポーネントへ `.mockImplementation(() => null)` スパイ（`spyAllAppChildren()` 等の共通ヘルパー化を推奨）および `ServiceProvider` 非同期初期化の `waitFor` 完了待機を適用すること。
    - 時間比較 UT の固定カレンダー未来日付（Time-bomb）を排して `Date.now()` 基準の過去方向相対タイムライン（`T1 < T2 < now`）に統一し、Playwright IT の固定 `setTimeout`・未使用 DB 取得・`if (box)` 暗黙スキップを明示的 Promise ラッチおよび `expect(box).not.toBeNull()` へ置換すること。
 5. **多段階優先度変更時の全正本横断同期・`status: "Review (#N)"` 徹底・Squash マージ確定後祖先 SHA のみ台帳記録（`No. 546〜554, 566, 572〜585`: `R1-03〜10, R1-13, R1-18〜22` 再発防止）**:
    - スケジューラ優先度追加や横断的契約変更時は `docs/specs/` 全冊（`db-schema.md` 状態遷移・`architecture.md`・`features/*.md`・`screen-transitions.md` の `TR` / `AC` / `SCN` / `related_tests`）を横断検索して同期漏れを根絶し、原因 `D` 同期修正を行った正本は Step 3 完了前まで `status: "Review (#N)"` を維持すること。
    - `bug-and-handover-log.md` への SHA 記載は Squash マージ完了後に `git merge-base --is-ancestor <SHA> origin/main` を満たす確定祖先 SHA のみとし（マージ前の一時コミット SHA を残さない）、原因 `D` への `設計同期コミット：<SHA>` 併記およびテーブルセル内パイプ記号（`|`）禁止を徹底すること。
+
+### 3.13 StrictMode 初期化隔離・2段階同期調停・リーダー初期競合窓保護・決定論テスト徹底規約（v1.5 Kaizen）
+
+Milestone `v1.5`（Issue `#418`, `#426`, `#427〜#433`）で検出された `<React.StrictMode>` 初期化競合・2 段階クラウド同期の調停/暫定保護漏れ・リーダー初期ロード窓とモード切替での競合判定不整合・実時間タイマー/未来日付残存・親 UT 分離漏れ・IT 決定論化/台帳運用の不備（`No. 587〜656`）を再発防止するため、以下を実装・テスト標準として義務付けます。
+
+1. **`ServiceProvider` の `await` 後アンマウント遮断・`dispose()`/`useMemo` 安定化および `App.tsx` `TR-13` 終了ガード（`No. 609, 610, 616`: `R1-16, R1-28` 再発防止）**:
+   - `ServiceProvider` 等の非同期 DB / リポジトリ初期化では、各 `await`（ネイティブ SQLite・インメモリ DB・スキーマ初期化）直後に必ず `if (!isMounted) return;` を配置して旧インスタンスからの `ownedCacheSchedulerRef` 登録・`window.__yommyServices` 上書き（Split-Brain DB）を遮断し、再初期化時は旧 `CacheScheduler` を `dispose()` して作り直すこと。あわせて `App.tsx` 等から渡す `services` オブジェクトは `useMemo` で参照を安定化すること。
+   - `App.tsx` の `TR-13` 2 回バックキー終了（`flushDebouncedPush` 最大 2 秒待機）では、`useEffect` ローカルのキャンセルフラグと `isExitingRef` で 3 回目押下による多重 Push / `exitApp()` およびアンマウント・ルーター差替時の残留ロック・タイマー漏れを確実に防止すること。
+2. **`SyncEngine` 2 段階同期調停・暫定保護（`out_of_range_provisional` vs `reader_conflict`）・`flushDebouncedPush` 単一 Push・`pushFile` 失敗時通知（`No. 587, 589, 592, 595〜598, 611〜615, 617, 623, 624`: `R1-01, R1-02, R1-05, R1-14, R1-15, R1-17, R1-29` 再発防止）**:
+   - `pendingConflictBookmarks` には登録種別（`reader_conflict` / `out_of_range_provisional`）を持たせ、範囲外暫定保護は Stage 2 失敗・`isOlderThanLocal`・ローカル進捗逆転時に確実に精算解除し、古いリモート値での Drive 上書き巻き戻しを根絶すること。
+   - 実行中 Stage 2 への後続 `pullAndMerge()` / `sync()` 合流では `inFlightStage2NovelIds` スキップによる早期解決を避け、`Map<string, Promise<void>>` で進行中 Promise を追跡して完了待機すること（`runExclusive` 待ち中の `AbortSignal` 競合・`pushFile` 失敗時の `finally` 通知＆ Stage 2 起動・Stage 1 Tombstone 削除件数の `appliedLocalChangesCount` 加算・`lastPullCompletedAt` の Stage 1 完了直後更新を含む）。
+   - `flushDebouncedPush()` は `await flushPendingBookmark()` 前に `debounceTimer` をクリアして先行古い Push と二重 Push を防ぎ、`visibilitychange -> "hidden"` 時のリスナー登録順を「しおり保存→保留 Push フラッシュ」に収束させること。また範囲外目次補完は `CacheScheduler.refreshNovelIndex` を経由して優先度調停に統一すること。
+3. **`useReader` 初期ロード窓保護・`scrollRestoreKey` 同値再復元・`"keep"` 順序・DB 保存完了後クリア（`No. 588, 591, 600〜603, 619〜622, 625, 626`: `R1-03, R1-06, R1-12, R1-13` 再発防止）**:
+   - 基準時刻（`sessionBaselineLastReadAtRef`）や `novelId` 切替・設定読込の完了前に到達した Pull Stage 1 は、既定 `"paged"` / 初期進捗 `0` と比較して偽陽性競合・`"scroll"` 永久デッドロックを起こさないようバッファし、非 newer なリモート候補は即時 `"apply"`、初期化完了・モード切替・`goToChapter` 時に保留競合を必ず再評価・解除すること。
+   - 同一話 `"move"`（in-place 復元）や非競合同期で `remoteScrollProgress === initialScrollProgress` となる境界に備え、`ReaderView` の復元 `useEffect` 依存配列に明示トークン（`scrollRestoreKey`）を含めること。
+   - 非競合サイレント自動反映・競合 `"keep"` 解決では「DB 書込完了（`updateBookmark`）→ `clearPendingConflictBookmark` → `syncEngine.notifyChanged()`」の順序を厳守し、書込前の保護解除や通知先行による競合・巻き戻しを遮断すること。
+4. **全テストでの実時間 `setTimeout`・間接未来日付排除と `*Page.test.tsx` 完全親子分離（`No. 599, 604, 628〜633`: `R1-18, R1-32, R1-33, R1-37` 再発防止）**:
+   - 単体テストでは実時間スリープ待機（`setTimeout(r, 10)` 等）および固定未来日（`"2099-12-31"`）・間接未来相対時刻（`deletedAt + 10000` 等を含む `Date.now() + Δ`）を禁止し、Fake Timers・明示的 Promise ラッチ・過去方向相対タイムライン（`T1 < T2 < now`）へ統一すること。
+   - 全 `*Page.test.tsx`・Container UT を含む親コンポーネント単体テストで直下子 `.mockImplementation(() => null)` と `<ServiceProvider>` 初期化 `waitFor` 収束を徹底し、新規・改修の OS ダーク配色 UI には `tags: ["vrt-dark"]` を付与すること。
+5. **結合テストの起動時同期収束・仮想時計ベースライン・受入条件実体検証・台帳 SHA 機械検証（`No. 605〜608, 618, 627, 634〜656`: `R1-04, R1-07〜11, R1-19〜27, R1-30, R1-31, R1-34〜36, R1-38` 再発防止）**:
+   - `SCN-05` 等の仮想時計 IT では導入直後にベースライン Pull 同期を完了させ（後方時刻ズレ分岐での誤発火防止）、`hidden` 移行や `TR-13` 終了フラッシュ検証では起動時自動 Pull および `flushDebouncedPush()` 完了を `expect.poll` で待機してからモック切替・アサートを行うこと（非発動確認も `authCheckCount === authCheckResolvedCount` 待機後に `pullCount` 不変を検証）。
+   - 正本仕様書で E2E 検証対象と宣言した `AC-xx`（`AC-RD-32` の `inert`/`Tab` トラップ、`AC-ST-07`、`AC-NR-05`、`AC-WV-01`/`03` 等）は実体アサーションを漏れなく実装し、`SCN-03` 等の固定カレンダー日付も相対タイムラインへ統一すること。
+   - PR 記述・正本更新時は廃止済みメソッド名・旧クールダウン表記（`5分`）・`PR #N` 欠落・`related_specs` 双方向非対称を横断点検し、バグ台帳へ記録する全コミット SHA は Squash マージ確定後の `git merge-base --is-ancestor <SHA> origin/main` 機械検証を通過したもののみ（Step 2 是正 PR 記録は Step 3 補記と明記）とすること。
 
 ---
 
