@@ -90,7 +90,7 @@ docs/
     │   ├── v1.2-non-blocking-priority-cache-scheduler-log.md # Milestone v1.2 非ブロッキング一括キャッシュ/優先度スケジューラ バグ記録（No. 447〜490）＆ 申し送りアーカイブ
     │   ├── v1.3-release-automation-and-bookmark-advance-log.md # Milestone v1.3 リリース自動化/最新話末尾しおり新着自動進行 バグ記録（No. 491〜545）＆ 申し送りアーカイブ
     │   ├── v1.4-reader-seekbar-and-background-update-queue-log.md # Milestone v1.4 リーダーシークバーUX/バックグラウンド更新キュー統合 バグ記録（No. 546〜586）＆ 申し送りアーカイブ
-    │   └── v1.5-cloud-sync-conflict-and-lifecycle-timing-log.md # Milestone v1.5 クラウド同期進捗競合選択/ライフサイクル同期タイミング改善 バグ記録（No. 587〜656）＆ 申し送りアーカイブ
+    │   └── v1.5-cloud-sync-conflict-and-lifecycle-timing-log.md # Milestone v1.5 クラウド同期進捗競合選択/ライフサイクル同期タイミング改善 バグ記録（No. 587〜660）＆ 申し送りアーカイブ
     └── reports/                       # ミニリリース Milestone ごとの品質分析・改善（Kaizen）レポート格納先
         ├── phase3-poc.md              # Phase 3 PoC 品質分析・改善レポート
         ├── v0.1-mvp.md                # Milestone v0.1（カクヨム MVP）品質分析・改善レポート

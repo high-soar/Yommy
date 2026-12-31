@@ -114,13 +114,13 @@ related_tests: []
 > - **Milestone `v1.2`（非ブロッキング一括キャッシュ ＆ 優先度スケジューラ統合、No. 447〜490）**: [docs/quality/archive/v1.2-non-blocking-priority-cache-scheduler-log.md](archive/v1.2-non-blocking-priority-cache-scheduler-log.md)
 > - **Milestone `v1.3`（リリース自動化 ＆ 最新話末尾しおり新着自動進行、No. 491〜545）**: [docs/quality/archive/v1.3-release-automation-and-bookmark-advance-log.md](archive/v1.3-release-automation-and-bookmark-advance-log.md)
 > - **Milestone `v1.4`（リーダーシークバーUX ＆ バックグラウンド更新キュー統合、No. 546〜586）**: [docs/quality/archive/v1.4-reader-seekbar-and-background-update-queue-log.md](archive/v1.4-reader-seekbar-and-background-update-queue-log.md)
-> - **Milestone `v1.5`（クラウド同期進捗競合選択 ＆ ライフサイクル同期タイミング改善、No. 587〜656）**: [docs/quality/archive/v1.5-cloud-sync-conflict-and-lifecycle-timing-log.md](archive/v1.5-cloud-sync-conflict-and-lifecycle-timing-log.md)
+> - **Milestone `v1.5`（クラウド同期進捗競合選択 ＆ ライフサイクル同期タイミング改善、No. 587〜660）**: [docs/quality/archive/v1.5-cloud-sync-conflict-and-lifecycle-timing-log.md](archive/v1.5-cloud-sync-conflict-and-lifecycle-timing-log.md)
 
-次期作業中の **Milestone `v1.6`** で検出されたバグ記録は、本表へ No. 657 より連番で記入します。
+次期作業中の **Milestone `v1.6`** で検出されたバグ記録は、本表へ No. 661 より連番で記入します。
 
 | No. | Issue / PR | 検出フェーズ・手段 | 成果物区分 (`製品コード` / `支援成果物`) | 対象箇所 | 原因 (`L`/`S`/`D`/`B`/`A`) | 不備の概要と是正内容（原因 `D` は設計書同期コミット併記） |
 | :-: | :--------: | :----------------- | :--------------------------------------: | :------- | :------------------------: | :-------------------------------------------------------- |
-| 657 |     -      | -                  |                    -                     | -        |             -              | （Milestone `v1.6` 以降の不備を No. 657 より連番で記入）  |
+| 661 |     -      | -                  |                    -                     | -        |             -              | （Milestone `v1.6` 以降の不備を No. 661 より連番で記入）  |
 
 ---
 
@@ -365,17 +365,17 @@ related_tests: []
   - **OS ダーク配色 `vrt-dark` VRT 網羅・親テスト全直下子分離＆ `ServiceProvider` 収束・相対タイムライン・IT Promise ラッチ決定論化（`No. 567〜571`: `R1-12, R1-14, R1-16, R1-17, R1-23` 再発防止）**: `@media (prefers-color-scheme: dark)` 対応 UI への `vrt-dark` VRT 撮影、親・Container UT 全ケースへの直下子 `.mockImplementation(() => null)` 共通ヘルパー適用・`ServiceProvider` `waitFor` 収束、LWW UT 固定未来日付の相対タイムライン（`T1 < T2 < now`）置換、および IT 固定 `setTimeout` / `if (box)` の Promise ラッチ・`expect(box).not.toBeNull()` 統一を徹底。
   - **多段階優先度変更時の全正本横断同期・`status: "Review (#N)"` 徹底・Squash マージ確定後祖先 SHA のみ台帳記録（`No. 546〜554, 566, 572〜585`: `R1-03〜10, R1-13, R1-18〜22` 再発防止）**: 横断的契約変更時の `docs/specs/` 全冊照合と `status: "Review (#N)"` 維持、`bug-and-handover-log.md` への `git merge-base --is-ancestor <SHA> origin/main` 確定祖先 SHA のみ記載・原因 `D` 同期 SHA 併記・`|` 禁止を定着。
 
-### Milestone `v1.5`: クラウド同期進捗競合選択 ＆ ライフサイクル同期タイミング改善（対象 Issue: #418, #426, #427〜#433、記録 No. 587〜656）
+### Milestone `v1.5`: クラウド同期進捗競合選択 ＆ ライフサイクル同期タイミング改善（対象 Issue: #418, #426, #427〜#433、記録 No. 587〜660）
 
 - **アーカイブ記録**: [docs/quality/archive/v1.5-cloud-sync-conflict-and-lifecycle-timing-log.md](archive/v1.5-cloud-sync-conflict-and-lifecycle-timing-log.md)
 - **詳細分析レポート**: [docs/quality/reports/v1.5-cloud-sync-conflict-and-lifecycle-timing.md](reports/v1.5-cloud-sync-conflict-and-lifecycle-timing.md)
 - **製品コード不備件数**: **25 件**（うち MK1 PR 独立レビュー検出: 4 件［`No. 595〜598` on PR `#423`］、MK2 既存 UT 回帰: 1 件［`No. 600` on PR `#424`］、MK2 PR 独立レビュー検出: 3 件［`No. 601〜603` on PR `#424`］、Milestone 横断レビュー Round 1 検出: 13 件［`No. 609〜615, 619〜624` on `#426` → PR `#434, #435`］、Step 2 PR 独立レビュー検出: 4 件［`No. 616, 617, 625, 626` on PR `#434, #435`］、CI 検出・Android 実機検証（`HO-44`: `2026-12-31` `A-1〜A-5, B-1〜B-4`）・リリース後流出: **0 件**、実機前 DRE **100%**［6 期連続］）
-- **支援成果物不備件数**: **45 件**（要望設計 PR 独立レビュー検出: 8 件［`No. 587〜594` on PR `#419`］、MK1/MK2/IT PR 独立レビュー検出: 6 件［`No. 599, 604, 605〜608` on PR `#423〜#425`］、Milestone 横断レビュー Round 1 検出: 26 件［`No. 628〜631, 634〜655` on `#426` → PR `#436〜#440`］、Step 2 PR 独立レビュー検出: 5 件［`No. 618, 627, 632, 633, 656` on PR `#434, #435, #437, #440`］）
-- **原因分類内訳（Milestone `v1.5` 単体 70 件）**: `D`: 31 件（製品 11 / 支援 20） / `A`: 20 件（製品 11 / 支援 9） / `L`: 16 件（製品 2 / 支援 14） / `B`: 2 件（製品 0 / 支援 2） / `S`: 1 件（製品 1 / 支援 0）（計 70 件、Phase 3 からの累計 656 件：製品 229 件 / 支援 427 件）
+- **支援成果物不備件数**: **49 件**（要望設計 PR 独立レビュー検出: 8 件［`No. 587〜594` on PR `#419`］、MK1/MK2/IT PR 独立レビュー検出: 6 件［`No. 599, 604, 605〜608` on PR `#423〜#425`］、Milestone 横断レビュー Round 1 検出: 26 件［`No. 628〜631, 634〜655` on `#426` → PR `#436〜#440`］、Step 2 PR 独立レビュー検出: 5 件［`No. 618, 627, 632, 633, 656` on PR `#434, #435, #437, #440`］、Step 3 PR 独立レビュー検出: 4 件［`No. 657〜660` on PR `#441`］）
+- **原因分類内訳（Milestone `v1.5` 単体 74 件）**: `D`: 31 件（製品 11 / 支援 20） / `A`: 20 件（製品 11 / 支援 9） / `L`: 20 件（製品 2 / 支援 18） / `B`: 2 件（製品 0 / 支援 2） / `S`: 1 件（製品 1 / 支援 0）（計 74 件、Phase 3 からの累計 660 件：製品 229 件 / 支援 431 件）
 - **申し送り事項（`HO-44`）清算**: `HO-44`（`#418` Android 実機 2 端末／休止復帰における進捗競合ダイアログ選択・60 秒自動 Pull・`hidden`/終了時 Push フラッシュ）は `2026-12-31` Android 実機検証（`main` `f1007cb` / Actions APK Run `#52403662809` / Google Drive `app-debug.apk`、`A-1〜A-5, B-1〜B-4` 全項目 OK・不具合 0 件）にて完了精算し、`Open` 残高は **0 件**。
 - **プロセス・ガイドライン・スキル改善アクション（Kaizen 5 施策、`testing.md` §3.13 / `c-ut-workflow` へ反映）**:
-  - **`ServiceProvider` `await` 後アンマウント遮断・`dispose()`/`useMemo` 安定化＆ `App.tsx` `TR-13` 終了ガード（`No. 609, 610, 616`: `R1-16, R1-28` 再発防止）**: `<React.StrictMode>` 下 Split-Brain DB 防止のため各 `await` 直後 `if (!isMounted) return;`・再初期化時 `dispose()`・`services` `useMemo` 化を徹底し、`TR-13` 終了処理は effect ローカルフラグ＋`isExitingRef` で多重実行・タイマー漏れを遮断。
-  - **`SyncEngine` 2 段階同期調停・暫定保護区分精算・`flushDebouncedPush` 単一 Push・`pushFile` 失敗時通知（`No. 587, 589, 592, 595〜598, 611〜615, 617, 623, 624`: `R1-01, R1-02, R1-05, R1-14, R1-15, R1-17, R1-29` 再発防止）**: `out_of_range_provisional` と `reader_conflict` の分離精算、Stage 2 `Map` 合流待機、`flushDebouncedPush` 事前 `debounceTimer` クリア、`pushFile` 失敗時 `finally` 通知＆ Tombstone 件数加算、`refreshNovelIndex` 経由統一。
-  - **`useReader` 初期ロード窓保護・`scrollRestoreKey` 同値再復元・`"keep"` 順序・DB 保存完了後クリア（`No. 588, 591, 600〜603, 619〜622, 625, 626`: `R1-03, R1-06, R1-12, R1-13` 再発防止）**: 基準時刻確定前バッファ＆非 newer 即 `"apply"`、モード切替・`goToChapter` 時再評価、`scrollRestoreKey` による同値再復元、および「DB 書込完了 → `clearPendingConflictBookmark` → `notifyChanged`」順序厳守。
+  - **`ServiceProvider` `await` 後アンマウント遮断・`dispose()`/`useMemo` 安定化＆ `App.tsx` `TR-13` 終了ガード（`No. 609, 610, 616`: `R1-16, R1-28` 再発防止）**: `<React.StrictMode>` 下 Split-Brain DB 防止のため各 `await` 直後 `if (!isMounted) { await safeCloseDatabaseAdapter(adapter); return; }`・再初期化時 `dispose()`・`services` `useMemo` 化を徹底し、`TR-13` 終了処理は `useEffect` ローカル変数（`isEffectActive`, `isExiting`, `exitFlushTimer`, `resolveExitFlushTimeout`）とクリーンアップ解決で多重実行・タイマー漏れを遮断。
+  - **`SyncEngine` 2 段階同期調停・暫定保護区分精算・`flushDebouncedPush` 単一 Push・`pushFile` 失敗時通知（`No. 587, 589, 592, 595〜598, 611〜615, 617, 623, 624`: `R1-01, R1-02, R1-05, R1-14, R1-15, R1-17, R1-29` 再発防止）**: `out_of_range_provisional` と `reader_conflict` の分離精算（Stage 2 失敗時は保護維持）、Stage 2 `Map<string, Promise<boolean>>` 合流待機、`flushDebouncedPush` 事前 `debounceTimer` クリア＆ `flushPendingBookmark` 待機単一 Push、`pushFile` 失敗時 `finally` 通知＆ Tombstone 件数加算、`refreshNovelIndex` 経由統一。
+  - **`useReader` 初期ロード窓保護・`scrollRestoreKey` 同値再復元・`"keep"` 順序・DB 保存完了後クリア（`No. 588, 591, 600〜603, 619〜622, 625, 626`: `R1-03, R1-06, R1-12, R1-13` 再発防止）**: 基準時刻確定前バッファ＆非 newer 即 `"apply"`、モード切替・`goToChapter` 時再評価、`scrollRestoreKey` による同値再復元、および非競合反映（`updateBookmark` → `updateSyncMetadata` → `clearPendingConflictBookmark`）／`"keep"` 解決（＋ `notifyChanged`）の順序厳守。
   - **実時間 `setTimeout`・間接未来日付排除と `*Page.test.tsx` 完全親子分離（`No. 599, 604, 628〜633`: `R1-18, R1-32, R1-33, R1-37` 再発防止）**: UT での実時間スリープ・固定/間接未来時刻（`deletedAt + 10000` 等）排除、全 `*Page.test.tsx` の直下子 `.mockImplementation(() => null)` と `<ServiceProvider>` 収束、および新規/改修 `dark:*` UI の `vrt-dark` 付与（既存未付与は `testing.md §3.12` 通り改修時段階適用）。
   - **IT 起動時同期収束・仮想時計ベースライン・受入条件実体検証・台帳 SHA 機械検証（`No. 605〜608, 618, 627, 634〜656`: `R1-04, R1-07〜11, R1-19〜27, R1-30, R1-31, R1-34〜36, R1-38` 再発防止）**: 仮想時計ベースライン Pull・`hidden`/`TR-13` 待機・宣言済み `AC-xx` 実体アサーション・固定日付排除、および正本/PR/台帳の横断整合と `git merge-base --is-ancestor` 機械検証。
